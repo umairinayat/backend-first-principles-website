@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transactions and Operations in Practice | System Design Visualized</title>
+<meta name="description" content="Sagas, two-phase commit, cache write policies, eviction policies, deployment strategies and autoscaling, all simulated.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Transactions and Operations in Practice | System Design Visualized">
+<meta property="og:description" content="Sagas, two-phase commit, cache write policies, eviction policies, deployment strategies and autoscaling, all simulated.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class="active"><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Transactions and Operations in Practice</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 16 of 20</div><h1>Transactions and Operations in Practice</h1><p class="tagline">Sagas, two-phase commit, cache write policies, eviction policies, deployment strategies and autoscaling, all simulated.</p>
+<div class="chips"><a href="#saga">Sagas and Compensating Transactions</a><a href="#two-phase-commit">Two-Phase Commit (2PC)</a><a href="#write-policies">Cache Write Policies: Through, Back, Around</a><a href="#eviction-compare">Eviction Policies Compared: LRU, LFU, FIFO</a><a href="#deploy-strategies">Deployment Strategies: Rolling, Blue-Green, Canary</a><a href="#autoscaling-sim">Autoscaling Under a Traffic Spike</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="saga">
+  <h2><a class="anchor" href="#saga" aria-hidden="true">#</a>Sagas and Compensating Transactions</h2>
+  <p class="sd-sum">A saga runs a business transaction as a series of local transactions in different services. If a step fails, the saga runs compensating actions for the steps already done, in reverse order. Pick which step fails and watch the rollback.</p>
+  <div class="viz" data-viz="saga"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Each step commits locally and publishes an event (or reports to an orchestrator).</li><li>On failure, completed steps are undone by compensations (refund, release stock), not by a database rollback.</li><li>Steps and compensations must be idempotent: messages can be redelivered.</li><li>Intermediate states are visible to other users (no isolation), so design for it: &quot;pending&quot; statuses.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">No distributed locks; each service keeps its own database.</li><li class="con">Complex failure handling; temporary inconsistency; some actions cannot be undone (an email sent).</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Orders, bookings, payments across microservices.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Put non-reversible steps (sending emails, shipping) last.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/16-error-handling-and-fault-tolerant-systems.html">Ch. 16: Error Handling and Fault-Tolerant Systems</a></p>
+</section>
+<section class="sd-concept" id="two-phase-commit">
+  <h2><a class="anchor" href="#two-phase-commit" aria-hidden="true">#</a>Two-Phase Commit (2PC)</h2>
+  <p class="sd-sum">Two-phase commit makes several databases commit or abort together. A coordinator first asks everyone to prepare (and promise to commit), then tells everyone the decision. Its weakness: if the coordinator dies at the wrong moment, participants are stuck holding locks.</p>
+  <div class="viz" data-viz="twopc"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Phase 1 (prepare): each participant writes its changes durably, locks rows, and votes yes or no.</li><li>Phase 2 (commit/abort): if all voted yes, the coordinator logs COMMIT and tells everyone; any no means ABORT.</li><li>A participant that voted yes cannot decide on its own: it must wait for the coordinator (&quot;in doubt&quot;).</li><li>Replicating the coordinator with consensus (as Spanner does) removes the blocking problem.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Atomic across resources; strong consistency.</li><li class="con">Blocking on coordinator failure; locks held across network round trips; slow.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Inside distributed databases (Spanner, CockroachDB), XA transactions; avoid across microservices.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Contrast with sagas: 2PC = atomic but blocking; saga = available but eventually consistent.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a> · <a href="../chapters/16-error-handling-and-fault-tolerant-systems.html">Ch. 16: Error Handling and Fault-Tolerant Systems</a></p>
+</section>
+<section class="sd-concept" id="write-policies">
+  <h2><a class="anchor" href="#write-policies" aria-hidden="true">#</a>Cache Write Policies: Through, Back, Around</h2>
+  <p class="sd-sum">When data changes, where does the write go first? Write-through updates cache and database together; write-back updates only the cache and flushes later; write-around skips the cache. Send writes and reads, then crash the cache to see the trade-offs.</p>
+  <div class="viz" data-viz="writepolicy"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Write-through: every write hits both; reads are always fresh; writes are slower.</li><li>Write-back (write-behind): fast writes to cache, batched flush to DB; data lost if the cache dies before flushing.</li><li>Write-around: write only the DB (and invalidate the cache); the next read misses once.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Choose per workload: consistency (through), write speed (back), avoiding cache pollution (around).</li><li class="con">Write-back risks loss; write-through adds latency; write-around has a cold read.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Write-through for user profiles; write-back for counters and metrics; write-around for write-once logs.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Most web apps use cache-aside with invalidation on write, close to write-around.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/13-caching-for-backend-engineers.html">Ch. 13: Caching for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="eviction-compare">
+  <h2><a class="anchor" href="#eviction-compare" aria-hidden="true">#</a>Eviction Policies Compared: LRU, LFU, FIFO</h2>
+  <p class="sd-sum">When the cache is full, which entry goes? Run the same request stream through three policies side by side and compare hit ratios, including a scan that pollutes LRU.</p>
+  <div class="viz" data-viz="evict"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>FIFO: evict the oldest inserted; simple, ignores popularity.</li><li>LRU: evict the least recently used; adapts to recency but a one-off scan flushes hot items.</li><li>LFU: evict the least frequently used; keeps long-term favourites but slow to adapt to new trends.</li><li>Modern caches blend them: W-TinyLFU (Caffeine), Redis allkeys-lfu, ARC.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">The right policy can raise hit ratio substantially for the same memory.</li><li class="con">No policy wins on every workload.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Pick LRU by default; LFU-style when popularity is stable and scans happen.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention scan resistance as the reason databases use variants like LRU-K or clock-sweep.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/13-caching-for-backend-engineers.html">Ch. 13: Caching for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="deploy-strategies">
+  <h2><a class="anchor" href="#deploy-strategies" aria-hidden="true">#</a>Deployment Strategies: Rolling, Blue-Green, Canary</h2>
+  <p class="sd-sum">Releasing a new version to a fleet always risks a bad build. Strategies differ in how many users see a bad version, how fast you can roll back, and how much extra capacity you need. Deploy a buggy v2 with each strategy.</p>
+  <div class="viz" data-viz="deploy"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Rolling: replace servers in small batches; no extra capacity; rollback is another rolling deploy.</li><li>Blue-green: start a full copy (green), switch traffic at once; instant rollback; double capacity briefly.</li><li>Canary: send a small percentage to v2, compare metrics, then expand; smallest blast radius.</li><li>Feature flags decouple deploying code from releasing features.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Safe, frequent releases.</li><li class="con">Old and new versions run together: APIs and DB schemas must be backward compatible.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Canary for high-traffic services; blue-green when instant switch is needed; rolling as a default.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Expand/contract database migrations make every strategy safe.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="autoscaling-sim">
+  <h2><a class="anchor" href="#autoscaling-sim" aria-hidden="true">#</a>Autoscaling Under a Traffic Spike</h2>
+  <p class="sd-sum">Autoscalers add servers when load rises, but new servers take time to boot. Watch a spike hit, see latency rise while capacity catches up, and compare reactive scaling with a warm buffer and scheduled scaling.</p>
+  <div class="viz" data-viz="autoscale"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Target tracking: keep average CPU near a target (e.g. 60%).</li><li>Lag: metric window + decision + boot + warm-up, often 2–5 minutes.</li><li>Headroom (lower target) or pre-warmed pools absorb the spike while scaling happens.</li><li>Scale in slowly (cool-down) to avoid flapping.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Pay for what you use; handle growth automatically.</li><li class="con">Too slow for sudden spikes without headroom; cold starts.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Stateless web tiers, workers scaled on queue depth.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>For known events (sales, match days), schedule scaling in advance.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="ai-systems.html"><small>← Previous</small><strong>AI and LLM Systems</strong></a>
+  <a class="pager-card next" href="advanced-ai.html"><small>Next →</small><strong>Advanced: AI Infrastructure</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#saga">Sagas and Compensating Transactions</a></li><li><a href="#two-phase-commit">Two-Phase Commit (2PC)</a></li><li><a href="#write-policies">Cache Write Policies: Through, Back, Around</a></li><li><a href="#eviction-compare">Eviction Policies Compared: LRU, LFU, FIFO</a></li><li><a href="#deploy-strategies">Deployment Strategies: Rolling, Blue-Green, Canary</a></li><li><a href="#autoscaling-sim">Autoscaling Under a Traffic Spike</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

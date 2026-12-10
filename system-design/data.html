@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data and Storage | System Design Visualized</title>
+<meta name="description" content="Where data lives, how it is copied, split, cached and found.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Data and Storage | System Design Visualized">
+<meta property="og:description" content="Where data lives, how it is copied, split, cached and found.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class="active"><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Data and Storage</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 3 of 20</div><h1>Data and Storage</h1><p class="tagline">Where data lives, how it is copied, split, cached and found.</p>
+<div class="chips"><a href="#sql-nosql">SQL vs NoSQL</a><a href="#indexing">Indexes</a><a href="#replication">Replication</a><a href="#quorum">Quorums (N, W, R)</a><a href="#sharding">Partitioning (Sharding)</a><a href="#consistent-hashing">Consistent Hashing</a><a href="#caching-strategies">Caching Strategies</a><a href="#eviction">Cache Eviction Policies</a><a href="#bloom-filter">Bloom Filters</a><a href="#object-storage">Object Storage and Direct Uploads</a><a href="#search">Search and Inverted Indexes</a><a href="#geospatial">Geospatial Indexing</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="sql-nosql">
+  <h2><a class="anchor" href="#sql-nosql" aria-hidden="true">#</a>SQL vs NoSQL</h2>
+  <p class="sd-sum">Relational databases give you schemas, joins and transactions. NoSQL families trade some of that for specific strengths: flexible documents, huge write throughput, simple key access, or graph traversal.</p>
+  
+  <div class="table-wrap"><table><thead><tr><th>Type</th><th>Examples</th><th>Strengths</th><th>Watch out for</th></tr></thead><tbody><tr><td>Relational</td><td>Postgres, MySQL</td><td>Joins, ACID, constraints, mature tooling</td><td>Scaling writes needs sharding</td></tr><tr><td>Key-value</td><td>Redis, DynamoDB</td><td>Very fast lookups by key, easy to scale</td><td>Queries limited to the key</td></tr><tr><td>Document</td><td>MongoDB, Firestore</td><td>Flexible nested records</td><td>Joins and cross-document transactions are weaker</td></tr><tr><td>Wide-column</td><td>Cassandra, ScyllaDB, Bigtable</td><td>Massive write throughput, time series</td><td>Design tables around queries; eventual consistency</td></tr><tr><td>Graph</td><td>Neo4j</td><td>Relationship traversal</td><td>Niche; harder to scale</td></tr><tr><td>Search</td><td>Elasticsearch, OpenSearch</td><td>Full-text relevance, aggregations</td><td>Not a source of truth</td></tr></tbody></table></div>
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Start from access patterns: what queries, how often, how consistent.</li><li>Postgres covers most needs well into millions of users (JSONB, full-text search, extensions).</li><li>Polyglot persistence: use more than one store when needs differ.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Choosing well removes whole classes of scaling problems.</li><li class="con">Each extra database is more to operate, back up and secure.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Default to a relational database; add specialised stores for proven needs.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Justify the choice from requirements, e.g. &quot;write-heavy time series with simple key access, so Cassandra&quot;.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a></p>
+</section>
+<section class="sd-concept" id="indexing">
+  <h2><a class="anchor" href="#indexing" aria-hidden="true">#</a>Indexes</h2>
+  <p class="sd-sum">An index is a sorted structure (usually a B-tree) that lets the database find rows without scanning the whole table. Move the slider to see how full scans grow linearly while index lookups barely grow.</p>
+  <div class="viz" data-viz="index"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>B-tree pages hold hundreds of keys, so even a billion rows need only 4–5 levels.</li><li>Composite indexes follow the leftmost-prefix rule.</li><li>Covering indexes answer a query without touching the table.</li><li>Every index slows writes and uses storage.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Turns O(n) scans into O(log n) lookups.</li><li class="con">Slower inserts and updates; more disk and memory.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Index columns used in WHERE, JOIN and ORDER BY of frequent queries; verify with EXPLAIN.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>LSM-tree stores (Cassandra, RocksDB) trade read cost for very fast writes; mention it for write-heavy designs.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a></p>
+</section>
+<section class="sd-concept" id="replication">
+  <h2><a class="anchor" href="#replication" aria-hidden="true">#</a>Replication</h2>
+  <p class="sd-sum">Replicas keep copies of data on several machines for read scaling, lower latency and failover. Synchronous replication waits for replicas (safe, slower); asynchronous replication returns early (fast, but replicas lag).</p>
+  <div class="viz" data-viz="replication"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Leader-follower: one node takes writes and streams them to followers.</li><li>Multi-leader: several nodes accept writes (multi-region); conflicts must be resolved.</li><li>Leaderless: clients write to and read from several replicas with quorums (Dynamo, Cassandra).</li><li>Failover promotes a follower when the leader dies; async replication can lose the last writes.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Read scaling, geographic locality, high availability.</li><li class="con">Replication lag causes stale reads; failover is complex.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Read-heavy workloads and any database that must survive a machine failure.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention read-your-writes: route a user’s reads to the leader for a few seconds after they write.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="quorum">
+  <h2><a class="anchor" href="#quorum" aria-hidden="true">#</a>Quorums (N, W, R)</h2>
+  <p class="sd-sum">In leaderless replication, each value is stored on N replicas. A write succeeds after W acknowledge; a read asks R. If W + R &gt; N, every read overlaps at least one replica with the latest write.</p>
+  <div class="viz" data-viz="quorum"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Typical: N=3, W=2, R=2.</li><li>W=N, R=1 makes reads fast but writes fragile; W=1, R=N the reverse.</li><li>Read repair and anti-entropy (Merkle trees) fix stale replicas in the background.</li><li>Sloppy quorums and hinted handoff keep writes available during failures.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Tunable consistency vs availability per operation.</li><li class="con">Even with quorums, concurrent writes need conflict resolution (last-write-wins, vector clocks).</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Highly available key-value and wide-column stores.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>State the failure tolerance: N=3, W=2 survives one node being down for writes.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="sharding">
+  <h2><a class="anchor" href="#sharding" aria-hidden="true">#</a>Partitioning (Sharding)</h2>
+  <p class="sd-sum">Sharding splits data across machines so each holds a fraction. The shard key decides everything: a bad key creates hot spots. Insert sequential and random keys under each strategy and watch the load.</p>
+  <div class="viz" data-viz="sharding"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Range partitioning: contiguous key ranges per shard; great for range scans, prone to hot spots.</li><li>Hash partitioning: hash(key) mod shards; even spread, but range queries hit every shard.</li><li>Directory-based: a lookup service maps keys to shards; flexible but another component.</li><li>Cross-shard joins and transactions are expensive; design so most queries hit one shard.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Scales writes and storage beyond one machine.</li><li class="con">Rebalancing, cross-shard queries, hot keys, operational complexity.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> When a single primary can no longer handle write volume or data size.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Pick the shard key from the dominant query (e.g. user_id for a per-user app) and discuss celebrity hot keys.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="consistent-hashing">
+  <h2><a class="anchor" href="#consistent-hashing" aria-hidden="true">#</a>Consistent Hashing</h2>
+  <p class="sd-sum">With hash(key) mod N, adding one server moves almost every key. Consistent hashing places servers and keys on a ring; each key belongs to the next server clockwise, so adding a server moves only about 1/N of the keys.</p>
+  <div class="viz" data-viz="hashring"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Hash servers and keys onto the same ring (0 to 2³²).</li><li>A key belongs to the first server clockwise from it.</li><li>Virtual nodes give each server many positions for an even spread.</li><li>Used by Dynamo, Cassandra, Memcached clients, CDNs and load balancers.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Minimal data movement when nodes join or leave.</li><li class="con">Uneven load without virtual nodes; hot keys still hot.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Distributed caches and partitioned stores where nodes come and go.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Quantify it: going from 4 to 5 nodes moves ~20% of keys with a ring vs ~80% with modulo.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="caching-strategies">
+  <h2><a class="anchor" href="#caching-strategies" aria-hidden="true">#</a>Caching Strategies</h2>
+  <p class="sd-sum">Caches keep hot data in memory. The strategy decides who writes to the cache and when, which in turn decides how stale data can be and what happens on failure.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["app","Application",140,190,"svc"],["cache","Cache",450,90,"cache"],["db","Database",450,300,"db"]],"scenarios":[{"name":"Cache-aside","steps":[["app","cache","get(k)","The application checks the cache."],["cache","app","miss","","err"],["app","db","read","Reads the database itself…"],["db","app","value",""],["app","cache","set(k, TTL)","…and fills the cache. On writes: update the DB, then delete the key.","async"]]},{"name":"Write-through","steps":[["app","cache","write","Writes go to the cache…"],["cache","db","write (sync)","…which writes to the database before acknowledging."],["db","cache","ok","","ok"],["cache","app","ok","Cache always fresh; writes slower.","ok"]]},{"name":"Write-back","steps":[["app","cache","write","Writes land only in the cache."],["cache","app","ok","Very fast acknowledgement.","ok"],["cache","db","flush later","Flushed in batches later. If the cache dies first, data is lost.","async"]]},{"name":"Write-around","steps":[["app","db","write","Writes skip the cache entirely."],["app","cache","get(k)","Only data that is read gets cached (via cache-aside)."],["cache","app","miss","Avoids filling the cache with data nobody reads.","err"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Cache-aside is the most common and most forgiving.</li><li>Invalidation: TTLs, delete-on-write, or events from the database (CDC).</li><li>Stampede protection: request coalescing, locks, jittered TTLs.</li><li>Layers: browser, CDN, application memory, Redis, database buffer cache.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Massive read speedups; protects the database.</li><li class="con">Staleness, invalidation bugs, cold starts, memory cost.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Read-heavy data that tolerates brief staleness.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Always say how the cache is invalidated and what happens when it is empty.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/13-caching-for-backend-engineers.html">Ch. 13: Caching for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="eviction">
+  <h2><a class="anchor" href="#eviction" aria-hidden="true">#</a>Cache Eviction Policies</h2>
+  <p class="sd-sum">When a cache is full, something must go. Access items below and compare which item each policy evicts.</p>
+  <div class="viz" data-viz="lru"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>LRU: evict the least recently used item; good default.</li><li>LFU: evict the least frequently used; keeps long-term favourites.</li><li>FIFO: evict the oldest inserted; simple but ignores usage.</li><li>Redis offers allkeys-lru, allkeys-lfu, volatile-ttl and others.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">The right policy raises hit ratio without more memory.</li><li class="con">Bad fit for the access pattern evicts exactly what you need next.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> LRU for most workloads; LFU when a stable set of items is popular for a long time.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Be ready to implement LRU with a hash map plus a doubly linked list (O(1) get and put).</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/13-caching-for-backend-engineers.html">Ch. 13: Caching for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="bloom-filter">
+  <h2><a class="anchor" href="#bloom-filter" aria-hidden="true">#</a>Bloom Filters</h2>
+  <p class="sd-sum">A Bloom filter answers &quot;is this item in the set?&quot; with no false negatives and occasional false positives, using a tiny bit array and a few hash functions.</p>
+  <div class="viz" data-viz="bloom"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Adding an item sets k bits chosen by k hash functions.</li><li>Checking: if any of the k bits is 0, the item is definitely absent.</li><li>If all are 1, it is probably present (bits may have been set by other items).</li><li>More bits and well-chosen k lower the false-positive rate; items cannot be removed (use a counting filter for that).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Very small memory; constant-time checks.</li><li class="con">False positives; no deletion in the basic form.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Avoid disk reads for missing keys (LSM trees), username availability checks, crawler &quot;seen URL&quot; sets, malicious URL lists.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Use it as a fast negative filter in front of an expensive lookup, not as the source of truth.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/15-full-text-search-with-elasticsearch.html">Ch. 15: Full-Text Search with Elasticsearch</a></p>
+</section>
+<section class="sd-concept" id="object-storage">
+  <h2><a class="anchor" href="#object-storage" aria-hidden="true">#</a>Object Storage and Direct Uploads</h2>
+  <p class="sd-sum">Files belong in object storage (S3, R2, GCS), not on app servers. Clients upload directly with pre-signed URLs; your database records which files exist.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["c","Browser",100,190,"client"],["api","API",380,80,"svc"],["db","Database",650,80,"db"],["s3","Object storage",380,310,"db"],["cdn","CDN",650,310,"cdn"]],"scenarios":[{"name":"Upload and serve","steps":[["c","api","POST /uploads","Ask permission to upload."],["api","db","insert pending","Record intent before any bytes move."],["api","c","pre-signed POST","A signed, short-lived URL with size and type limits."],["c","s3","upload bytes","Bytes go straight to storage; your servers never touch them."],["c","api","complete",""],["api","s3","HEAD","Verify the object exists with the right size."],["api","db","mark ready","","ok"],["cdn","s3","fetch once","Downloads go through a CDN in front of the private bucket."],["cdn","c","cached file","Served from the edge.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Objects are immutable key + bytes + metadata in flat buckets.</li><li>Multipart uploads for large files; lifecycle rules for cleanup.</li><li>Erasure coding gives very high durability.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Practically infinite, durable, cheap, HTTP-native.</li><li class="con">No in-place edits, millisecond latency, egress costs.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Images, video, backups, logs, data lake files.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Keep only metadata (key, size, owner) in the database and reference the object key.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/24-object-storage-part-one.html">Ch. 24: Object Storage, Part One</a> · <a href="../chapters/25-object-storage-part-two.html">Ch. 25: Object Storage, Part Two</a></p>
+</section>
+<section class="sd-concept" id="search">
+  <h2><a class="anchor" href="#search" aria-hidden="true">#</a>Search and Inverted Indexes</h2>
+  <p class="sd-sum">Search engines map each term to the documents containing it, then rank matches. Type a query to see which documents the index returns.</p>
+  <div class="viz" data-viz="inverted"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Analysis: tokenize, lowercase, remove stop words, stem.</li><li>Inverted index: term → list of document IDs (postings).</li><li>Ranking with BM25 and boosts; filters and facets narrow results.</li><li>Keep the database as the source of truth and sync the index asynchronously (CDC or queues).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Fast relevance-ranked full-text search, typo tolerance, facets.</li><li class="con">Another system to sync; eventual consistency between DB and index.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Product search, logs, autocomplete, anything with free text.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Explain how the index stays in sync with the database and what happens when it lags.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/15-full-text-search-with-elasticsearch.html">Ch. 15: Full-Text Search with Elasticsearch</a></p>
+</section>
+<section class="sd-concept" id="geospatial">
+  <h2><a class="anchor" href="#geospatial" aria-hidden="true">#</a>Geospatial Indexing</h2>
+  <p class="sd-sum">To find nearby drivers or restaurants, divide the map into cells with short codes. Nearby points share code prefixes. Click anywhere on the grid to search the cell and its neighbours.</p>
+  <div class="viz" data-viz="geohash"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Geohash interleaves latitude and longitude bits into a base-32 string; longer strings mean smaller cells.</li><li>Quadtrees subdivide dense areas further, adapting to population density.</li><li>Always search the 8 neighbouring cells too; a point near a border can be close but in another cell.</li><li>PostGIS, Redis GEO commands and Elasticsearch geo queries implement this for you.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Turns 2-D proximity into fast prefix lookups.</li><li class="con">Edge effects at cell borders; uneven density needs adaptive cells.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Ride sharing, delivery, maps, &quot;near me&quot; search.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention updating driver locations every few seconds in memory (Redis) rather than in the main database.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="edge.html"><small>← Previous</small><strong>Networking and the Edge</strong></a>
+  <a class="pager-card next" href="messaging.html"><small>Next →</small><strong>Async and Messaging</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#sql-nosql">SQL vs NoSQL</a></li><li><a href="#indexing">Indexes</a></li><li><a href="#replication">Replication</a></li><li><a href="#quorum">Quorums (N, W, R)</a></li><li><a href="#sharding">Partitioning (Sharding)</a></li><li><a href="#consistent-hashing">Consistent Hashing</a></li><li><a href="#caching-strategies">Caching Strategies</a></li><li><a href="#eviction">Cache Eviction Policies</a></li><li><a href="#bloom-filter">Bloom Filters</a></li><li><a href="#object-storage">Object Storage and Direct Uploads</a></li><li><a href="#search">Search and Inverted Indexes</a></li><li><a href="#geospatial">Geospatial Indexing</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Networking and Protocols | System Design Visualized</title>
+<meta name="description" content="The layers, handshakes and protocols every request rides on.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Networking and Protocols | System Design Visualized">
+<meta property="og:description" content="The layers, handshakes and protocols every request rides on.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class="active"><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Networking and Protocols</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 8 of 20</div><h1>Networking and Protocols</h1><p class="tagline">The layers, handshakes and protocols every request rides on.</p>
+<div class="chips"><a href="#osi-model">The OSI Model and Encapsulation</a><a href="#tcp-udp">TCP vs UDP</a><a href="#handshakes">TCP and TLS Handshakes</a><a href="#http-versions">HTTP/1.1 vs HTTP/2 vs HTTP/3</a><a href="#api-styles">REST vs GraphQL vs gRPC</a><a href="#checksums">Checksums and Data Integrity</a><a href="#latency-throughput">Latency vs Throughput: Batching</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="osi-model">
+  <h2><a class="anchor" href="#osi-model" aria-hidden="true">#</a>The OSI Model and Encapsulation</h2>
+  <p class="sd-sum">Network communication is organised in layers. On the way down, each layer wraps the data from the layer above in its own header; on the way up, each layer unwraps it. Step a request through all seven layers and watch the packet grow.</p>
+  <div class="viz" data-viz="osi"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Layer 7 Application (HTTP, DNS), 6 Presentation (encoding, TLS), 5 Session.</li><li>Layer 4 Transport (TCP/UDP): ports, ordering, retransmission.</li><li>Layer 3 Network (IP): addresses and routing between networks.</li><li>Layer 2 Data link (Ethernet, Wi-Fi): frames between neighbouring devices (MAC addresses).</li><li>Layer 1 Physical: bits as electrical, optical or radio signals.</li><li>The practical TCP/IP model merges these into four layers: application, transport, internet, link.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">A shared vocabulary: &quot;L4 load balancer&quot;, &quot;L7 firewall&quot;.</li><li class="con">Real protocols blur the boundaries (TLS, QUIC).</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> When reasoning about what a component can see: an L4 balancer sees IPs and ports; an L7 proxy sees URLs and headers.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Know which layer each component works at; it explains what it can route on.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/05-understanding-http-for-backend-engineers.html">Ch. 5: Understanding HTTP for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="tcp-udp">
+  <h2><a class="anchor" href="#tcp-udp" aria-hidden="true">#</a>TCP vs UDP</h2>
+  <p class="sd-sum">TCP delivers a reliable, ordered byte stream by numbering packets, acknowledging them and retransmitting losses. UDP just sends datagrams: no handshake, no ordering, no retries. Send packets over a lossy network and compare what each application receives, and when.</p>
+  <div class="viz" data-viz="tcpudp"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>TCP: three-way handshake, sequence numbers, acknowledgements, retransmission timeouts, flow and congestion control.</li><li>Head-of-line blocking: one lost TCP segment holds back every later byte until it is retransmitted.</li><li>UDP: each datagram is independent; the application deals with loss and order (or does not care).</li><li>QUIC (HTTP/3) builds reliable, multiplexed streams on top of UDP.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">TCP: correctness for free. UDP: lowest latency, no connection state.</li><li class="con">TCP: latency under loss, handshake cost. UDP: you must handle loss yourself.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> TCP for APIs, databases and files; UDP for live video, voice, games, DNS and QUIC.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>For a video call, a late frame is useless: dropping it (UDP) beats waiting for it (TCP).</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/05-understanding-http-for-backend-engineers.html">Ch. 5: Understanding HTTP for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="handshakes">
+  <h2><a class="anchor" href="#handshakes" aria-hidden="true">#</a>TCP and TLS Handshakes</h2>
+  <p class="sd-sum">Before the first byte of an HTTPS request, the client and server exchange several round trips to set up a connection and agree on encryption keys. Fewer round trips mean faster first requests, especially far from the server.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["c","Client",130,190,"client"],["s","Server",650,190,"svc"]],"scenarios":[{"name":"TCP + TLS 1.2","steps":[["c","s","SYN","TCP round trip 1: the client asks to open a connection."],["s","c","SYN-ACK",""],["c","s","ACK + ClientHello","TLS starts: supported ciphers and a random value."],["s","c","ServerHello + certificate","The server proves its identity with a certificate signed by a trusted CA."],["c","s","key exchange + Finished","Round trip 3: both sides derive the same session keys."],["s","c","Finished","","ok"],["c","s","GET / (encrypted)","Only now can the request go: 3 round trips before data.","ok"]]},{"name":"TCP + TLS 1.3","steps":[["c","s","SYN","TCP handshake as before."],["s","c","SYN-ACK",""],["c","s","ACK + ClientHello + key share","TLS 1.3 sends a key share immediately (guessing the group)."],["s","c","ServerHello + key share + cert + Finished","One TLS round trip completes the handshake.","ok"],["c","s","GET / (encrypted)","2 round trips before data. Resumed sessions can even send data in the first flight (0-RTT).","ok"]]},{"name":"QUIC (HTTP/3)","steps":[["c","s","Initial: QUIC + TLS 1.3 hello","QUIC runs over UDP and combines the transport and TLS handshakes."],["s","c","handshake complete","One round trip for a new connection.","ok"],["c","s","GET / (encrypted)","Streams are independent: a lost packet only stalls its own stream. Connections survive IP changes (Wi-Fi to mobile).","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Each round trip costs the network latency: ~150 ms across an ocean.</li><li>Connection reuse (keep-alive, pooling) pays the handshake once.</li><li>CDNs terminate TLS close to users to make handshakes short.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">TLS 1.3 and QUIC cut setup latency substantially.</li><li class="con">0-RTT data can be replayed; only use it for idempotent requests.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Whenever latency for new connections matters: mobile apps, global users.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Answer &quot;why is the first request slow?&quot; with DNS + TCP + TLS round trips.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/05-understanding-http-for-backend-engineers.html">Ch. 5: Understanding HTTP for Backend Engineers</a> · <a href="../chapters/20-backend-security.html">Ch. 20: Backend Security</a></p>
+</section>
+<section class="sd-concept" id="http-versions">
+  <h2><a class="anchor" href="#http-versions" aria-hidden="true">#</a>HTTP/1.1 vs HTTP/2 vs HTTP/3</h2>
+  <p class="sd-sum">Loading a page means fetching many resources. HTTP/1.1 sends them one at a time per connection; HTTP/2 multiplexes them over one TCP connection; HTTP/3 multiplexes over QUIC. A single lost packet affects each very differently. Toggle packet loss and compare when each resource finishes.</p>
+  <div class="viz" data-viz="hol"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>HTTP/1.1: one request at a time per connection; browsers open ~6 connections per host to compensate.</li><li>HTTP/2: binary frames, many streams on one connection, header compression (HPACK), but TCP-level head-of-line blocking.</li><li>HTTP/3: streams over QUIC/UDP, so loss on one stream does not block others; faster handshakes.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">HTTP/2 and /3 reduce connections and latency for many small resources.</li><li class="con">HTTP/2 can be worse than several HTTP/1.1 connections on very lossy networks; HTTP/3 needs UDP to be allowed.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Enable HTTP/2 everywhere; HTTP/3 via your CDN or proxy for mobile and lossy networks.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Name the problem precisely: application-level HOL (HTTP/1.1) vs transport-level HOL (TCP under HTTP/2).</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/05-understanding-http-for-backend-engineers.html">Ch. 5: Understanding HTTP for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="api-styles">
+  <h2><a class="anchor" href="#api-styles" aria-hidden="true">#</a>REST vs GraphQL vs gRPC</h2>
+  <p class="sd-sum">Three popular ways to design APIs. REST exposes resources over HTTP; GraphQL lets clients ask for exactly the fields they need in one query; gRPC calls typed remote functions over HTTP/2 with compact binary messages.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["app","Mobile app",110,190,"client"],["api","API layer",380,190,"lb"],["u","Users",660,70,"svc"],["p","Posts",660,190,"svc"],["c","Comments",660,310,"svc"]],"scenarios":[{"name":"REST","steps":[["app","api","GET /users/7","One request per resource."],["api","app","full user (40 fields)","Over-fetching: the screen needs only name and avatar."],["app","api","GET /users/7/posts","Another round trip."],["api","app","posts",""],["app","api","GET /posts/91/comments","Under-fetching forces more round trips: slow on mobile networks.","err"],["api","app","comments","","ok"]]},{"name":"GraphQL","steps":[["app","api","query { user { name, posts { … } } }","One request describes exactly the shape needed."],["api","u","resolve user","Resolvers fetch each field…","async"],["api","p","resolve posts","","async"],["api","c","resolve comments (batched)","Use DataLoader-style batching to avoid N+1 queries.","async"],["api","app","exact JSON shape","One round trip, no over-fetching. Caching and rate limiting are harder (one endpoint, variable cost).","ok"]]},{"name":"gRPC","steps":[["app","api","UserService.GetProfile(7)","A generated client calls a typed method defined in a .proto file."],["api","u","GetUser (protobuf)","Service-to-service calls are compact binary messages over HTTP/2."],["u","api","User","","ok"],["api","p","StreamPosts (server stream)","Built-in streaming in both directions.","async"],["api","app","Profile","Fast and strongly typed; browsers need gRPC-Web or a gateway.","ok"]]}]}</script></div>
+  <div class="table-wrap"><table><thead><tr><th></th><th>REST</th><th>GraphQL</th><th>gRPC</th></tr></thead><tbody><tr><td>Transport</td><td>HTTP + JSON</td><td>HTTP + JSON (one endpoint)</td><td>HTTP/2 + Protobuf</td></tr><tr><td>Contract</td><td>OpenAPI (optional)</td><td>Schema (required)</td><td>.proto (required)</td></tr><tr><td>Strengths</td><td>Simple, cacheable, universal</td><td>Flexible queries, fewer round trips</td><td>Speed, types, streaming</td></tr><tr><td>Weak spots</td><td>Over/under-fetching</td><td>Caching, query cost, complexity</td><td>Browser support, human readability</td></tr><tr><td>Typical use</td><td>Public APIs</td><td>Product UIs with varied screens</td><td>Internal microservices</td></tr></tbody></table></div>
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>All three need versioning, auth, rate limits and good error models.</li><li>Many companies use REST or GraphQL at the edge and gRPC inside.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Choosing per audience gives the best of each.</li><li class="con">Running several styles means several toolchains.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> REST for public APIs; GraphQL for complex front ends; gRPC between services.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention the N+1 problem whenever GraphQL comes up.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/11-complete-rest-api-design.html">Ch. 11: Complete REST API Design</a> · <a href="../chapters/28-openapi.html">Ch. 28: OpenAPI</a></p>
+</section>
+<section class="sd-concept" id="checksums">
+  <h2><a class="anchor" href="#checksums" aria-hidden="true">#</a>Checksums and Data Integrity</h2>
+  <p class="sd-sum">Bits flip on disks, in memory and on the wire. A checksum is a small fingerprint sent with data so the receiver can detect corruption. Corrupt a message and see which checksums notice.</p>
+  <div class="viz" data-viz="checksum"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>The sender computes a checksum (CRC32, Adler-32, a cryptographic hash) and sends it with the data.</li><li>The receiver recomputes it; a mismatch means the data changed.</li><li>Simple sums miss reordered bytes; CRCs catch common error patterns; cryptographic hashes also resist deliberate tampering (with a key: HMAC).</li><li>Used by TCP/IP, Ethernet, ZFS, Kafka, S3 uploads, database pages and backups.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Cheap detection of silent corruption.</li><li class="con">Detects but does not repair (pair with replicas or erasure coding); non-cryptographic checksums do not stop attackers.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Every storage and network layer; verify uploads end to end.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Say where the checksum is computed and checked: end-to-end beats per-hop.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/24-object-storage-part-one.html">Ch. 24: Object Storage, Part One</a></p>
+</section>
+<section class="sd-concept" id="latency-throughput">
+  <h2><a class="anchor" href="#latency-throughput" aria-hidden="true">#</a>Latency vs Throughput: Batching</h2>
+  <p class="sd-sum">Latency is how long one operation takes; throughput is how many complete per second. Batching (group commit, bulk inserts, Kafka producer batches, Nagle’s algorithm) raises throughput by sharing fixed costs, at the price of waiting. Change the batch size and arrival rate.</p>
+  <div class="viz" data-viz="batching"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Every flush has a fixed cost (an fsync, a network round trip) plus a per-item cost.</li><li>Bigger batches amortise the fixed cost: throughput rises.</li><li>Each item waits for its batch to fill or a timer to fire: latency rises.</li><li>Most systems use &quot;batch up to N items or T milliseconds, whichever comes first&quot;.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Huge throughput gains for small items.</li><li class="con">Added latency; larger failure blast radius per batch.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Database writes, log shipping, message producers, network sends.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Kafka producers expose exactly this trade-off: batch.size and linger.ms.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="architecture.html"><small>← Previous</small><strong>Architecture Patterns</strong></a>
+  <a class="pager-card next" href="security-identity.html"><small>Next →</small><strong>Security and Identity</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#osi-model">The OSI Model and Encapsulation</a></li><li><a href="#tcp-udp">TCP vs UDP</a></li><li><a href="#handshakes">TCP and TLS Handshakes</a></li><li><a href="#http-versions">HTTP/1.1 vs HTTP/2 vs HTTP/3</a></li><li><a href="#api-styles">REST vs GraphQL vs gRPC</a></li><li><a href="#checksums">Checksums and Data Integrity</a></li><li><a href="#latency-throughput">Latency vs Throughput: Batching</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

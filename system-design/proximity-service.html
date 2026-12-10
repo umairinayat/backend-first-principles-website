@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Design Proximity Service (Yelp / Nearby Places) | System Design Case Study</title>
+<meta name="description" content="Find restaurants and businesses near a location, ranked and filtered, for hundreds of millions of searches.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Design Proximity Service (Yelp / Nearby Places) | System Design Case Study">
+<meta property="og:description" content="Find restaurants and businesses near a location, ranked and filtered, for hundreds of millions of searches.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class="active"><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <a href="case-studies.html">Case studies</a> / <span>Proximity Service (Yelp / Nearby Places)</span></nav>
+<header class="module-head"><div class="eyebrow">Case study 13 of 62 <span class="lvl lvl-medium">Medium</span></div><h1>Design Proximity Service (Yelp / Nearby Places)</h1><p class="tagline">Find restaurants and businesses near a location, ranked and filtered, for hundreds of millions of searches.</p></header>
+<article class="prose sd-case">
+<h2 id="requirements">1. Requirements</h2>
+<div class="sd-cols"><div><h4>Functional</h4><ul><li>Search businesses within a radius of a point, with filters.</li><li>View business details and reviews.</li><li>Business owners add and edit listings.</li></ul></div><div><h4>Non-functional</h4><ul><li>Searches in under ~100 ms.</li><li>Read-heavy (searches ≫ edits); edits can take minutes to appear.</li><li>Global coverage, uneven density (cities vs rural).</li></ul></div></div>
+<h2 id="estimates">2. Estimates</h2>
+<div class="table-wrap"><table><tbody><tr><td>Businesses</td><td><strong>200 M</strong></td></tr><tr><td>Searches</td><td><strong>5 k/s average, 25 k/s peak</strong></td></tr><tr><td>Geo index</td><td><strong>IDs + geohash fit in memory (a few GB)</strong></td></tr></tbody></table></div>
+<h2 id="api">3. API</h2>
+<figure class="code"><div class="code-bar"><span>Endpoints</span><button class="copy" type="button">Copy</button></div><pre><code>GET /search?lat=&amp;lng=&amp;radius=500&amp;category=cafe
+GET /businesses/{id}
+POST /businesses (owners)</code></pre></figure>
+<h2 id="data">4. Data model</h2>
+<ul><li><code>businesses table (source of truth) with lat/lng</code></li><li><code>Geo index: geohash → business IDs, or a quadtree held in memory on read replicas</code></li><li><code>Details cached; reviews in a separate service</code></li></ul>
+<h2 id="architecture">5. Architecture</h2>
+<p>Press Play to follow the main flows through the system. Use the tabs to switch flows.</p>
+</article>
+<div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["u","User",70,190,"client"],["lb","Load balancer",240,190,"lb"],["ls","Location service",430,120],["geo","Geo index (geohash)",650,60,"cache"],["bs","Business service",430,300],["db","Business DB + replicas",650,300,"db"]],"scenarios":[{"name":"Nearby search","steps":[["u","lb","cafes within 500 m",""],["lb","ls","search",""],["ls","geo","cell + 8 neighbours (precision 6)","Pick a geohash precision matching the radius; include neighbouring cells to avoid edge misses."],["geo","ls","120 candidate IDs",""],["ls","bs","details for top 20","Filter by exact distance, then rank by distance, rating and relevance."],["bs","db","cached lookup",""],["ls","u","results","","ok"]]}]}</script></div>
+<article class="prose sd-case">
+<h2 id="deep-dives">6. Deep dives and trade-offs</h2>
+<h3>Index choice</h3><p>Geohash (simple prefix lookups, works in Redis/Postgres) vs quadtree (adapts to density, built in memory) vs Google S2 cells.</p>
+<h3>Read scaling</h3><p>The geo index is small and read-only between rebuilds: replicate it widely and keep it in memory.</p>
+<h3>Updates</h3><p>Business edits go to the database; the index is refreshed in batches (nightly or every few minutes).</p>
+<h3>Dense areas</h3><p>Expand the search to more cells or lower precision until enough results are found.</p>
+</article>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="job-scheduler.html"><small>← Previous case</small><strong>Distributed Job Scheduler</strong></a>
+  <a class="pager-card next" href="auth-system.html"><small>Next case →</small><strong>Authentication System and SSO</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">On this page</div><ol><li><a href="#requirements">Requirements</a></li><li><a href="#estimates">Estimates</a></li><li><a href="#api">API</a></li><li><a href="#data">Data model</a></li><li><a href="#architecture">Architecture</a></li><li><a href="#deep-dives">Deep dives</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 9: Validations and Transformations | Backend Engineering from First Principles</title>
+<meta name="description" content="In which we find the exact place in a backend where incoming data must be checked, see what goes wrong when it isn’t, meet the kinds of validation, learn why transformation belongs beside it, and settle the frontend-versus-backend question for good.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Chapter 9: Validations and Transformations | Backend Engineering from First Principles">
+<meta property="og:description" content="In which we find the exact place in a backend where incoming data must be checked, see what goes wrong when it isn’t, meet the kinds of validation, learn why transformation belongs beside it, and settle the frontend-versus-backend question for good.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="chapter" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" open>
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class="active"><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" >
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="../modules/module-2-request-lifecycle.html">Module 2: HTTP and the Request Lifecycle</a> / <span>Chapter 9</span></nav>
+<header class="chapter-head">
+  <div class="eyebrow">Chapter Nine</div>
+  <h1>Validations and <span>Transformations</span></h1>
+  <blockquote class="epigraph"><p>“Frontend validation is for user experience. Backend validation is for security.”</p><cite>— from this chapter</cite></blockquote>
+  <p class="blurb">In which we find the exact place in a backend where incoming data must be checked, see what goes wrong when it isn’t, meet the kinds of validation, learn why transformation belongs beside it, and settle the frontend-versus-backend question for good.</p>
+  <div class="meta"><span>⏱ 9 min read</span><span>▤ 15 sections</span><button class="mark-done" data-ch="9" type="button">Mark as complete</button></div>
+</header>
+<article class="prose">
+<h2 id="a-small-topic-that-matters"><a class="anchor" href="#a-small-topic-that-matters" aria-hidden="true">#</a>A Small Topic That Matters</h2>
+<p>This chapter is about a set of <strong>rules and guidelines</strong> to keep in mind while designing APIs, mostly concerned with <strong>data integrity</strong> and <strong>security</strong>. It is not a large or complicated topic, but it is essential. Get it wrong, and every other part of your backend inherits the damage.</p>
+<h2 id="where-validation-lives"><a class="anchor" href="#where-validation-lives" aria-hidden="true">#</a>Where Validation Lives</h2>
+<p>To see where validation belongs, recall the layered structure most backends follow, from the bottom up:</p>
+<div class="table-wrap"><table><thead><tr><th>Layer</th><th>Responsibility</th></tr></thead><tbody><tr><td>Repository (bottom)</td><td>Database connections and queries: inserts, deletes, reads. A relational database, Redis, any persistent storage.</td></tr><tr><td>Service</td><td>Business logic: calling one or more repository methods, sending notifications, emails, webhook calls, storing data.</td></tr><tr><td>Controller (top)</td><td>Calls the right service method for this API and returns its result over HTTP. Handles <strong>HTTP concerns</strong>: success and error codes, response format, and <strong>validation</strong>.</td></tr></tbody></table></div>
+<p>The controller is kept separate so that all <strong>HTTP-related logic</strong> lives in its own layer: it deals with data coming in from clients and going out to them. A typical call goes: request → <strong>route matching</strong> → controller → service → (perhaps) repository → result back to the client.</p>
+<p>So where exactly do validation and transformation happen? <strong>After the route is matched</strong> and the controller method is chosen, but <strong>before any significant logic runs</strong>: before calling a service, before touching the database.</p>
+<figure class="diagram"><img src="../assets/img/ch9_where.png" alt="Figure 9.1 — Validation is the gate between routing and logic" loading="lazy"><figcaption>Figure 9.1 — Validation is the gate between routing and logic</figcaption></figure>
+<h2 id="the-validation-pipeline"><a class="anchor" href="#the-validation-pipeline" aria-hidden="true">#</a>The Validation Pipeline</h2>
+<p>Clients all over the world send you data in many forms: <strong>JSON payloads</strong>, <strong>query parameters</strong>, <strong>path parameters</strong>, <strong>headers</strong>. Before any of it enters your system, you must make sure it is in <strong>exactly the format you expect</strong>.</p>
+<p>Say the requirement is: the body must contain a field <strong>name</strong>, which is a <strong>string</strong> of <strong>5 to 100 characters</strong>. The <strong>validation pipeline</strong>, usually a <strong>reusable middleware or utility</strong> that you give a <strong>schema</strong>, checks it step by step:</p>
+<ol><li>Is <code>name</code> present? If not: "name is required."</li><li>Is it a <strong>string</strong>, not an array or a boolean? If not: a type error.</li><li>Is its length between 5 and 100? A whole paragraph is too long; two characters is too short. Either way: an error.</li></ol>
+<p>Errors go back to the client <strong>immediately</strong>, with messages you can customise.</p>
+<h2 id="what-happens-without-it"><a class="anchor" href="#what-happens-without-it" aria-hidden="true">#</a>What Happens Without It</h2>
+<p>Now suppose there is <strong>no validation</strong>, and a client sends <code>{ "name": 0 }</code>. That value flows through the controller, into the service, into the repository, which runs an <strong>INSERT</strong> into a <code>books</code> table. That table was created with a constraint: column <code>name</code>, type <strong>TEXT NOT NULL</strong> in Postgres.</p>
+<p><strong>Postgres validates types</strong>, so the query <strong>fails</strong>. Depending on your error handling, the client gets a <strong>500 Internal Server Error</strong>: "something went wrong on the server." For a simple form submission, that is a <strong>very poor user experience</strong>.</p>
+<p>With validation at the entry point, you would instead have returned <strong>400 Bad Request</strong>: "your data doesn’t satisfy our constraints; retry in the correct format." And you avoid <strong>unexpected states</strong>: the system doesn’t break under input it never expected.</p>
+<figure class="diagram"><img src="../assets/img/ch9_story.png" alt="Figure 9.2 — The same bad input, with and without validation" loading="lazy"><figcaption>Figure 9.2 — The same bad input, with and without validation</figcaption></figure>
+<h2 id="demo-syntactic-validation"><a class="anchor" href="#demo-syntactic-validation" aria-hidden="true">#</a>Demo: Syntactic Validation</h2>
+<p>For these demos I use <strong>Insomnia</strong>, an API client, against a server on localhost. I send <strong>POST /api/validate/syntactic</strong> with an <strong>empty JSON body</strong>. The response is an <strong>array of errors</strong>: <code>email</code>, <code>phone</code> and <code>date</code> are all <strong>required</strong>.</p>
+<p>Next I send a random string for the email, a <strong>number</strong> for the phone, and a date. Two errors come back: <strong>"invalid email format,"</strong> and for phone, <strong>"expected string, received number."</strong> I fix the email to something like <code>test@test.com</code> and make the phone a string, and the response is <strong>200 OK</strong>.</p>
+<aside class="note"><div class="note-title">Note — error messages as documentation</div><p>Here is a bonus insight. Validation error messages double as <strong>documentation</strong>. Hit an API with an empty body, and its errors tell you exactly which fields it expects and what values they take, even if nobody wrote any docs.</p></aside>
+<h2 id="the-kinds-of-validation"><a class="anchor" href="#the-kinds-of-validation" aria-hidden="true">#</a>The Kinds of Validation</h2>
+<p>This isn’t a strict taxonomy, and there are more, but these are the kinds you will meet most.</p>
+<figure class="diagram"><img src="../assets/img/ch9_types.png" alt="Figure 9.3 — Four kinds of validation" loading="lazy"><figcaption>Figure 9.3 — Four kinds of validation</figcaption></figure>
+<h3 id="syntactic-validation">Syntactic validation</h3>
+<p>Does the value follow the required <strong>structure</strong>, or <strong>syntax</strong>? An <strong>email</strong> needs a local part, the <strong>@</strong> character, a domain name and a <strong>top-level domain</strong> (<code>.org</code>, <code>.co</code>, <code>.in</code>; thousands exist). A <strong>phone number</strong> needs a <strong>country code</strong> followed by the right number of digits for that country, say ten. A <strong>date</strong> needs a particular format, such as <strong>year-month-day</strong>.</p>
+<h3 id="semantic-validation">Semantic validation</h3>
+<p>Does the value <strong>make sense</strong>? A <strong>date of birth</strong> can’t be in the <strong>future</strong>: if today is 11 January 2025, then 13 January 2025 is invalid. An <strong>age</strong> of 365 makes no sense, at least not yet; allow something like <strong>1 to 120</strong>.</p>
+<h3 id="type-validation">Type validation</h3>
+<p>Is the value the correct <strong>data type</strong>: a string, a number, a boolean, an array, or a nested JSON object containing those types?</p>
+<h3 id="complex-validation">Complex validation</h3>
+<p>Some rules depend on <strong>relationships</strong> between fields, or on <strong>conditions</strong>. A <strong>password confirmation</strong> must equal the password. A <strong>partner</strong> field is required <strong>only if</strong> <code>married</code> is true. Validation can be as <strong>strict or loose</strong>, and as <strong>specific</strong>, as your requirements need.</p>
+<h2 id="transformation"><a class="anchor" href="#transformation" aria-hidden="true">#</a>Transformation</h2>
+<p><strong>Transformation</strong> means running operations on incoming data to convert it into the <strong>format the server needs</strong>. It can happen before validation, after it, or as a default step. Validation and transformation are usually combined into <strong>one pipeline</strong>, so that all input-handling logic lives in <strong>one place</strong>, and you don’t have to hunt through files for the requirements and operations applied to each request.</p>
+<h3 id="the-query-parameter-example">The query-parameter example</h3>
+<p>Consider <code>GET /bookmarks?page=2&amp;limit=20</code>. The rules: <code>page</code> is a <strong>number</strong> greater than 0 and less than 500; <code>limit</code> is a number greater than 0 and less than 10,000.</p>
+<p>Here is the catch: <strong>query-parameter values always arrive as strings</strong>. <code>page</code> arrives as <code>"2"</code>, so the rule "must be a number" fails, even though the client did nothing wrong. The solution is for the server to <strong>cast</strong> the string to a number (force one type into another) and <strong>then</strong> apply the validation rules. That step is <strong>transformation</strong>.</p>
+<figure class="diagram"><img src="../assets/img/ch9_transform.png" alt="Figure 9.4 — Transforming before validating" loading="lazy"><figcaption>Figure 9.4 — Transforming before validating</figcaption></figure>
+<h2 id="more-demos"><a class="anchor" href="#more-demos" aria-hidden="true">#</a>More Demos</h2>
+<h3 id="semantic">Semantic</h3>
+<p>An empty body returns two errors: <code>dateOfBirth</code> is required, and <code>age</code> expected a number. I provide a date of birth of <code>1995-06-12</code> and an age of <strong>43</strong>: success, and the values are echoed back. I change the year to <strong>2026</strong>: "date of birth cannot be in the future." I change the age to <strong>430</strong>: "number must be less than or equal to 120." (A one-year-old won’t be using the API, but 1 to 120 is the logical range.)</p>
+<h3 id="complex">Complex</h3>
+<p>The fields are <code>password</code>, <code>passwordConfirmation</code> and <code>married</code>. I send two different password strings and <code>married: false</code>. Errors: <strong>"passwords don’t match"</strong> on the confirmation, and <strong>"string must contain at least 8 characters"</strong> on the password. I fix the length and make them match: success. Then I set <code>married: true</code>: <strong>"partner name is required when married is true."</strong> I add <code>partner</code>: success. It is called complex because the constraints depend on <strong>relationships between fields</strong> and on <strong>conditions</strong>, driven by what the service layer needs.</p>
+<h3 id="transformation-2">Transformation</h3>
+<p>I send an email in <strong>mixed upper and lower case</strong>, a phone number <strong>without a +</strong>, and a date in one format. The response shows the email converted to <strong>all lowercase</strong>, the phone <strong>prefixed with +</strong>, and the date returned in a <strong>different format</strong>. The server transformed the data for the <strong>convenience and requirements of the service layer</strong> before using it.</p>
+<h3 id="type">Type</h3>
+<p>The fields are <code>stringField</code>, <code>numberField</code>, <code>arrayField</code> and <code>booleanField</code>. Sending strings for all of them gives three errors: number expected, array expected, boolean expected. I fix the number to 10, and the remaining errors stay. I send the array <code>[1, 2]</code> and <code>false</code>, and a new error appears: <strong>"array element 0: expected string, received number."</strong> Validation can enforce types <strong>for each element of an array</strong>. I change the elements to strings: success.</p>
+<h2 id="frontend-vs-backend-validation"><a class="anchor" href="#frontend-vs-backend-validation" aria-hidden="true">#</a>Frontend vs Backend Validation</h2>
+<p>A very common <strong>mistake</strong> is relying on <strong>frontend validation instead of backend validation</strong>.</p>
+<ul><li><strong>Frontend validation</strong>, in your forms, exists for <strong>user experience</strong>: giving <strong>immediate feedback</strong> that something is wrong. It is <strong>not</strong> for security or data integrity.</li><li><strong>Backend validation</strong> exists for <strong>security and data integrity</strong>, and it is <strong>mandatory</strong>.</li></ul>
+<p>Why? A server can have many clients. Your polished web app may validate everything, but anyone can call your API directly through <strong>Postman</strong> or <strong>Insomnia</strong>, where there is <strong>no frontend at all</strong>. If your backend relies on the frontend’s checks, the server <strong>breaks the moment the client changes</strong>.</p>
+<figure class="diagram"><img src="../assets/img/ch9_frontback.png" alt="Figure 9.5 — Many clients, one mandatory gate" loading="lazy"><figcaption>Figure 9.5 — Many clients, one mandatory gate</figcaption></figure>
+<p><strong>The rule:</strong> design your server-side validation to be <strong>as strict and specific as possible</strong>, without assuming anything about client-side validation.</p>
+<p>Here is a demo with both working together. A frontend form calls the same APIs. I enter an invalid email and phone and click submit: <strong>no API call is made</strong>, and the <strong>frontend</strong> shows the error. I fix the email to a proper address: the call is made, the payload sent, and <strong>200</strong> comes back. The frontend provides UX; the backend provides security and integrity. You need both.</p>
+<div class="gd-label" id="going-deeper-schemas-as-code"><span>Going deeper</span><h2>Schemas as Code</h2></div>
+<p>In practice, nobody writes these checks with long chains of <code>if</code> statements. You declare a <strong>schema</strong>, and a library both validates and transforms. In TypeScript with <strong>Zod</strong>, for example:</p>
+<figure class="code"><div class="code-bar"><span>Validation and transformation declared together (Zod)</span><button class="copy" type="button">Copy</button></div><pre><code>const query = z.object({
+  page:  z.coerce.number().int().min(1).max(499).default(1),
+  limit: z.coerce.number().int().min(1).max(9999)
+         .default(20),
+});
+
+const body = z.object({
+  email: z.string().email().transform(s =&gt; s.toLowerCase()),
+  dateOfBirth: z.coerce.date().max(new Date()),
+  age: z.number().int().min(1).max(120),
+});</code></pre></figure>
+<p><code>coerce</code> performs the string-to-number transformation; <code>default</code> fills in missing values; <code>.email()</code> is syntactic; <code>.max(new Date())</code> is semantic. Other ecosystems have equivalents: <strong>Pydantic</strong> in Python, <strong>go-playground/validator</strong> in Go, the <strong>validator</strong> crate in Rust. Declaring the schema once also lets you generate documentation from it, which we will see with OpenAPI later in the book.</p>
+<div class="gd-label" id="going-deeper-good-error-responses"><span>Going deeper</span><h2>Good Error Responses</h2></div>
+<p>Aggregate every problem into <strong>one</strong> response, so the client can fix the whole form at once, and give each error a field and a machine-readable code:</p>
+<figure class="code"><div class="code-bar"><span>A helpful 400 response</span><button class="copy" type="button">Copy</button></div><pre><code>HTTP/1.1 400 Bad Request
+
+{
+  &quot;error&quot;: &quot;VALIDATION_FAILED&quot;,
+  &quot;details&quot;: [
+    { &quot;field&quot;: &quot;email&quot;, &quot;code&quot;: &quot;invalid_format&quot;,
+      &quot;message&quot;: &quot;Invalid email format&quot; },
+    { &quot;field&quot;: &quot;age&quot;, &quot;code&quot;: &quot;too_big&quot;,
+      &quot;message&quot;: &quot;Must be at most 120&quot; }
+  ]
+}</code></pre></figure>
+<p>One exception, from the authentication chapter: in <strong>login</strong> flows, keep the message generic ("invalid credentials"), so you don’t tell attackers which part was wrong.</p>
+<h2 id="looking-back"><a class="anchor" href="#looking-back" aria-hidden="true">#</a>Looking Back</h2>
+<ul><li>Validate and transform <strong>at the entry point</strong>: after routing, before business logic.</li><li>Bad data that slips through causes <strong>500s</strong> deep in the stack. Catch it early and return <strong>400</strong>.</li><li>The kinds: <strong>syntactic</strong> (structure), <strong>semantic</strong> (makes sense), <strong>type</strong> (data types), <strong>complex</strong> (relationships and conditions).</li><li><strong>Transformation</strong> means casting and normalising: string to number, lower-case email, adding + to a phone number.</li><li>Keep validation and transformation in <strong>one pipeline</strong>.</li><li><strong>Never</strong> let frontend validation replace backend validation.</li></ul>
+<h2 id="glossary"><a class="anchor" href="#glossary" aria-hidden="true">#</a>Glossary</h2>
+<div class="table-wrap"><table><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>Validation</td><td>Checking that incoming data meets the expected rules.</td></tr><tr><td>Transformation</td><td>Converting incoming data into the form the server needs.</td></tr><tr><td>Schema</td><td>A declaration of expected fields, types and rules.</td></tr><tr><td>Syntactic validation</td><td>Checking structure, such as email or date format.</td></tr><tr><td>Semantic validation</td><td>Checking that a value makes sense, such as an age range.</td></tr><tr><td>Type validation</td><td>Checking data types, including each array element.</td></tr><tr><td>Complex validation</td><td>Rules involving several fields or conditions.</td></tr><tr><td>Casting / coercion</td><td>Forcing a value from one type into another.</td></tr><tr><td>Normalisation</td><td>Putting data in a standard form, such as a lower-case email.</td></tr><tr><td>Data integrity</td><td>Keeping stored data correct and consistent.</td></tr></tbody></table></div>
+<h2 id="check-your-understanding"><a class="anchor" href="#check-your-understanding" aria-hidden="true">#</a>Check Your Understanding</h2>
+<ol><li>Exactly where in the request flow should validation happen?</li><li>What did the client receive when <code>{ "name": 0 }</code> reached Postgres, and what should it have received?</li><li>Give an example each of syntactic, semantic, type and complex validation.</li><li>Why does <code>page=2</code> fail a "must be a number" rule, and how is that fixed?</li><li>What is frontend validation for, and what is backend validation for?</li><li>Why can’t a backend rely on its frontend’s validation?</li></ol>
+<details class="answers"><summary>Show answers</summary><p><strong>1.</strong> After the route is matched and the controller is chosen, before calling services or touching the database.</p><p><strong>2.</strong> A 500 Internal Server Error. It should have received a 400 Bad Request with a clear message.</p><p><strong>3.</strong> Syntactic: a valid email format. Semantic: a birth date not in the future. Type: age must be a number. Complex: partner required when married is true.</p><p><strong>4.</strong> Query parameters always arrive as strings. The server transforms (casts) the string to a number, then validates.</p><p><strong>5.</strong> Frontend: user experience and instant feedback. Backend: security and data integrity.</p><p><strong>6.</strong> Because clients such as Postman or Insomnia can call the API directly with no frontend at all.</p></details>
+<h2 id="chapter-summary"><a class="anchor" href="#chapter-summary" aria-hidden="true">#</a>Chapter Summary</h2>
+<div class="table-wrap"><table><thead><tr><th>Point</th><th>In short</th></tr></thead><tbody><tr><td>Where</td><td>In the controller layer, after routing, before services.</td></tr><tr><td>Why</td><td>Unvalidated data causes 500s and unexpected state; validated data gets a clean 400.</td></tr><tr><td>How</td><td>A reusable pipeline driven by a schema; errors returned immediately.</td></tr><tr><td>Kinds</td><td>Syntactic, semantic, type, complex.</td></tr><tr><td>Transformation</td><td>Cast, normalise, reformat, set defaults; combined with validation.</td></tr><tr><td>Front vs back</td><td>Frontend for UX; backend mandatory for security and integrity.</td></tr></tbody></table></div>
+</article>
+<section class="chapter-end">
+  <button class="mark-done big" data-ch="9" type="button">Mark as complete</button>
+  <div class="pager">
+    <a class="pager-card prev" href="08-authentication-and-authorization.html"><small>← Previous</small><strong>Authentication and Authorization</strong></a>
+    <a class="pager-card next" href="10-controllers-services-repositories-middleware-and-context.html"><small>Next →</small><strong>Controllers, Services, Repositories, Middleware and Context</strong></a>
+  </div>
+</section>
+</main>
+<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ol><li><a href="#a-small-topic-that-matters">A Small Topic That Matters</a></li><li><a href="#where-validation-lives">Where Validation Lives</a></li><li><a href="#the-validation-pipeline">The Validation Pipeline</a></li><li><a href="#what-happens-without-it">What Happens Without It</a></li><li><a href="#demo-syntactic-validation">Demo: Syntactic Validation</a></li><li><a href="#the-kinds-of-validation">The Kinds of Validation</a></li><li><a href="#transformation">Transformation</a></li><li><a href="#more-demos">More Demos</a></li><li><a href="#frontend-vs-backend-validation">Frontend vs Backend Validation</a></li><li><a href="#going-deeper-schemas-as-code">Going Deeper: Schemas as Code</a></li><li><a href="#going-deeper-good-error-responses">Going Deeper: Good Error Responses</a></li><li><a href="#looking-back">Looking Back</a></li><li><a href="#glossary">Glossary</a></li><li><a href="#check-your-understanding">Check Your Understanding</a></li><li><a href="#chapter-summary">Chapter Summary</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script>
+</body>
+</html>

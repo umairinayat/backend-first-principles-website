@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI and LLM Systems | System Design Visualized</title>
+<meta name="description" content="RAG, vector search, LLM serving, semantic caching and AI agents: the building blocks of AI products.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="AI and LLM Systems | System Design Visualized">
+<meta property="og:description" content="RAG, vector search, LLM serving, semantic caching and AI agents: the building blocks of AI products.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class="active"><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>AI and LLM Systems</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 15 of 20</div><h1>AI and LLM Systems</h1><p class="tagline">RAG, vector search, LLM serving, semantic caching and AI agents: the building blocks of AI products.</p>
+<div class="chips"><a href="#vector-search">Vector Search (Approximate Nearest Neighbours)</a><a href="#rag">Retrieval-Augmented Generation (RAG)</a><a href="#llm-serving">LLM Serving: KV Cache and Continuous Batching</a><a href="#semantic-cache">Semantic Caching and LLM Gateways</a><a href="#ai-agents">AI Agents and Tool Calling</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="vector-search">
+  <h2><a class="anchor" href="#vector-search" aria-hidden="true">#</a>Vector Search (Approximate Nearest Neighbours)</h2>
+  <p class="sd-sum">Embeddings turn text, images or users into vectors; similar things end up close together. Vector search finds the nearest vectors to a query. Exact search compares against everything; approximate indexes (IVF, HNSW) check a small fraction and accept occasionally missing a true neighbour.</p>
+  <div class="viz" data-viz="ann"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Embed: a model maps each item to a vector (e.g. 768 numbers).</li><li>Exact (brute force): compute distance to every vector, O(n) per query.</li><li>IVF: cluster vectors with k-means; at query time search only the nprobe closest clusters.</li><li>HNSW: a layered proximity graph; greedily walk toward the query from a coarse top layer.</li><li>Measure recall@k: the fraction of true nearest neighbours the index returned.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Semantic search (&quot;cheap flights&quot; matches &quot;low-cost airfare&quot;); 100–1000× faster than brute force at scale.</li><li class="con">Approximate: recall &lt; 100%; indexes use a lot of memory; filtering by metadata complicates things.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Semantic search, RAG retrieval, recommendations, image similarity, deduplication.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>State the recall/latency trade-off and the knob that controls it (nprobe for IVF, efSearch for HNSW).</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/15-full-text-search-with-elasticsearch.html">Ch. 15: Full-Text Search with Elasticsearch</a></p>
+</section>
+<section class="sd-concept" id="rag">
+  <h2><a class="anchor" href="#rag" aria-hidden="true">#</a>Retrieval-Augmented Generation (RAG)</h2>
+  <p class="sd-sum">An LLM only knows its training data. RAG retrieves relevant passages from your own documents at question time and puts them in the prompt, so answers are grounded, current, and can cite sources.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["docs","Documents",80,60,"db"],["chunk","Chunk + embed",280,60,"queue"],["vdb","Vector DB",500,60,"db"],["u","User",80,260,"client"],["app","RAG service",280,260,"svc"],["rr","Re-ranker",500,200,"svc"],["llm","LLM",700,260,"ext"]],"scenarios":[{"name":"Index (offline)","steps":[["docs","chunk","new/changed docs","Split into ~500-token chunks with overlap; keep metadata (source, permissions)."],["chunk","vdb","store vectors + text","Each chunk is embedded once and upserted.","ok"]]},{"name":"Answer a question","steps":[["u","app","\"What is our refund window?\"",""],["app","vdb","embed query, top-20 similar","Often hybrid: vector search plus keyword (BM25), filtered by what this user may see."],["vdb","app","20 chunks",""],["app","rr","rerank","A cross-encoder picks the best 5; quality jumps here."],["app","llm","prompt = instructions + 5 chunks + question","Tell the model to answer only from the context and cite sources."],["llm","app","answer [policy.pdf p.3]","","ok"],["app","u","streamed answer with citations","","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Chunking strategy matters more than model choice for many apps.</li><li>Hybrid retrieval (vector + keyword) handles names, codes and rare terms.</li><li>Evaluate retrieval (recall) and generation (faithfulness) separately.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Fresh, private knowledge without retraining; citations reduce hallucination.</li><li class="con">Bad retrieval means bad answers; long contexts cost tokens and latency.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Support bots, internal knowledge search, document Q&amp;A.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Enforce access control at retrieval time, not in the prompt.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/15-full-text-search-with-elasticsearch.html">Ch. 15: Full-Text Search with Elasticsearch</a></p>
+</section>
+<section class="sd-concept" id="llm-serving">
+  <h2><a class="anchor" href="#llm-serving" aria-hidden="true">#</a>LLM Serving: KV Cache and Continuous Batching</h2>
+  <p class="sd-sum">An LLM generates one token at a time. GPUs are only efficient when many requests are processed together, but requests produce different numbers of tokens. Continuous batching swaps finished requests out and new ones in at every step instead of waiting for the whole batch.</p>
+  <div class="viz" data-viz="llmbatch"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Prefill: process the whole prompt in parallel (compute-bound); produces the first token (time to first token, TTFT).</li><li>Decode: one token per step per request, reusing cached keys/values (the KV cache) so earlier tokens are not recomputed.</li><li>Static batching: the batch runs until its longest request finishes; short requests wait, slots sit idle.</li><li>Continuous (in-flight) batching: refill empty slots every step. vLLM’s PagedAttention allocates KV cache in pages to fit more requests.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Several times higher throughput; lower queueing delay.</li><li class="con">KV cache memory limits batch size; long prompts crowd out others.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Any self-hosted model: vLLM, TGI, TensorRT-LLM; also the reason API providers price input and output tokens differently.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Quote both metrics: TTFT (responsiveness) and tokens/second (throughput).</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="semantic-cache">
+  <h2><a class="anchor" href="#semantic-cache" aria-hidden="true">#</a>Semantic Caching and LLM Gateways</h2>
+  <p class="sd-sum">LLM calls are slow and expensive. A gateway in front of the models caches answers to similar questions, routes to cheaper models when possible, enforces budgets and fails over between providers.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["u","App",80,190,"client"],["gw","LLM gateway",300,190,"lb"],["sc","Semantic cache",300,50,"cache"],["small","Small, cheap model",560,90,"ext"],["big","Large model",560,200,"ext"],["alt","Backup provider",560,320,"ext"]],"scenarios":[{"name":"Cache hit","steps":[["u","gw","\"How do I reset my password?\"",""],["gw","sc","embed, nearest cached question","\"How can I change my password?\" has similarity 0.96 > 0.93 threshold."],["sc","u","cached answer in 20 ms","No model call, no cost.","ok"]]},{"name":"Route + failover","steps":[["u","gw","complex analysis request",""],["gw","sc","lookup","Miss."],["gw","big","route to large model","A classifier decides the task needs the bigger model."],["big","gw","429 overloaded","","err"],["gw","alt","retry on backup provider","Same prompt, equivalent model."],["alt","gw","answer","","ok"],["gw","sc","store","","async"],["gw","u","answer + token usage","","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Exact cache: hash of the full prompt; safe but low hit rate.</li><li>Semantic cache: embedding similarity; higher hit rate but risk of wrong answers if the threshold is too loose.</li><li>Gateway also handles rate limits, per-team budgets, logging and redaction of personal data.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Large cost and latency savings on repetitive traffic.</li><li class="con">Stale or subtly wrong cached answers; personalised prompts rarely hit.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Customer support, FAQ-style traffic, multi-provider setups.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Never share cached answers across users when the prompt contains private data.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/13-caching-for-backend-engineers.html">Ch. 13: Caching for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="ai-agents">
+  <h2><a class="anchor" href="#ai-agents" aria-hidden="true">#</a>AI Agents and Tool Calling</h2>
+  <p class="sd-sum">An agent is an LLM in a loop: it decides which tool to call, observes the result, and repeats until the task is done. The surrounding system provides tools, memory, limits and human approval.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["u","User",80,190,"client"],["ag","Agent loop",300,190,"svc"],["llm","LLM",300,40,"ext"],["t1","Search tool",560,70,"svc"],["t2","Database tool",560,190,"svc"],["t3","Email tool (needs approval)",560,320,"svc"],["mem","Memory / state",80,330,"db"]],"scenarios":[{"name":"Run a task","steps":[["u","ag","\"Email Sara last month’s top 3 customers\"",""],["ag","llm","task + tool list",""],["llm","ag","call db.query(...)","The model emits a structured tool call."],["ag","t2","SELECT … LIMIT 3","Executed with the user’s permissions, read-only."],["t2","ag","3 rows","","ok"],["ag","llm","observation",""],["llm","ag","call email.send(...)",""],["ag","u","approve sending?","Side-effecting actions pause for human approval."],["u","ag","approved","","ok"],["ag","t3","send","","ok"],["ag","mem","save transcript","","async"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Loop: think → act (tool call) → observe, with a step and cost limit.</li><li>Tools have schemas; outputs are untrusted input (prompt injection risk).</li><li>Long tasks need durable state so they can resume after failures (workflow engines).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Automates multi-step work across systems.</li><li class="con">Non-deterministic; errors compound over steps; security of tool access.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Coding assistants, research, ops automation, support triage.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Talk about guardrails: least-privilege tools, approvals for writes, step budgets, and evaluation.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/14-task-queues-and-background-jobs.html">Ch. 14: Task Queues and Background Jobs</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="practical.html"><small>← Previous</small><strong>Practical Patterns and Tools</strong></a>
+  <a class="pager-card next" href="transactions-ops.html"><small>Next →</small><strong>Transactions and Operations in Practice</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#vector-search">Vector Search (Approximate Nearest Neighbours)</a></li><li><a href="#rag">Retrieval-Augmented Generation (RAG)</a></li><li><a href="#llm-serving">LLM Serving: KV Cache and Continuous Batching</a></li><li><a href="#semantic-cache">Semantic Caching and LLM Gateways</a></li><li><a href="#ai-agents">AI Agents and Tool Calling</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

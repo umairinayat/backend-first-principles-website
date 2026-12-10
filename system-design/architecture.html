@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture Patterns | System Design Visualized</title>
+<meta name="description" content="How to structure systems and teams.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Architecture Patterns | System Design Visualized">
+<meta property="og:description" content="How to structure systems and teams.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class="active"><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Architecture Patterns</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 7 of 20</div><h1>Architecture Patterns</h1><p class="tagline">How to structure systems and teams.</p>
+<div class="chips"><a href="#microservices">Monolith vs Microservices</a><a href="#service-discovery">Service Discovery</a><a href="#service-mesh">Sidecars and Service Mesh</a><a href="#serverless">Serverless and Event-Driven Compute</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="microservices">
+  <h2><a class="anchor" href="#microservices" aria-hidden="true">#</a>Monolith vs Microservices</h2>
+  <p class="sd-sum">A monolith is one deployable unit; microservices are independently deployed services, each owning its data. Microservices mainly scale teams, at the price of distributed-systems complexity.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["c","Client",90,190,"client"],["mono","Monolith",330,190,"svc"],["mdb","One DB",330,330,"db"],["gw","Gateway",330,60,"lb"],["a","Users",600,60,"svc"],["b","Orders",600,190,"svc"],["d","Payments",600,320,"svc"]],"scenarios":[{"name":"Monolith","steps":[["c","mono","request","One process handles everything; modules call each other in memory."],["mono","mdb","one transaction","One database, real ACID transactions.","ok"],["mono","c","response","Simple to develop, test and deploy.","ok"]]},{"name":"Microservices","steps":[["c","gw","request","Requests enter through a gateway."],["gw","b","create order",""],["b","a","get user (network)","Function calls become network calls: latency and failures.","async"],["b","d","charge (network)","Each service owns its own database; consistency needs sagas.","async"],["d","b","ok","","ok"],["b","gw","done","Teams deploy and scale services independently.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Start with a modular monolith with clear boundaries.</li><li>Extract services where teams, scaling or technology genuinely differ.</li><li>Each service owns its data; no shared database.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Microservices: independent deploys, scaling and tech choices per team.</li><li class="con">Network failures, distributed transactions, tracing, operational overhead.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Monolith first; microservices for large organisations with clear domain boundaries.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Say why you are splitting a service; &quot;because microservices are modern&quot; is not a reason.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="service-discovery">
+  <h2><a class="anchor" href="#service-discovery" aria-hidden="true">#</a>Service Discovery</h2>
+  <p class="sd-sum">Instances come and go with changing IP addresses. Service discovery keeps a live registry so callers can find healthy instances by name.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["o","Order service",120,190,"svc"],["reg","Registry (DNS, Consul, k8s)",400,60,"db"],["p1","Payment 10.0.1.5",650,150,"svc"],["p2","Payment 10.0.2.9",650,290,"svc"]],"scenarios":[{"name":"Lookup","steps":[["p1","reg","register + heartbeat","Instances register on startup and send heartbeats.","async"],["p2","reg","register + heartbeat","","async"],["o","reg","where is payments?","Client-side discovery: ask the registry."],["reg","o","[10.0.1.5, 10.0.2.9]","Only healthy instances are returned."],["o","p2","call","Pick one (round robin). In Kubernetes, a Service name does this for you.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Client-side discovery: callers query the registry and balance themselves.</li><li>Server-side discovery: callers hit a load balancer that knows the instances.</li><li>Kubernetes Services provide stable DNS names over changing pods.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Dynamic scaling without config changes.</li><li class="con">The registry must be highly available.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Any environment where instances are created and destroyed automatically.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>In Kubernetes, mention Services and DNS rather than a separate registry.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="service-mesh">
+  <h2><a class="anchor" href="#service-mesh" aria-hidden="true">#</a>Sidecars and Service Mesh</h2>
+  <p class="sd-sum">A service mesh puts a proxy next to every service instance. The proxies handle mTLS, retries, timeouts, metrics and traffic shifting, so application code does not have to.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["a","Service A",130,110,"svc"],["pa","Sidecar proxy A",130,290,"lb"],["pb","Sidecar proxy B",620,290,"lb"],["b","Service B",620,110,"svc"],["cp","Control plane",380,60,"svc"]],"scenarios":[{"name":"Call through the mesh","steps":[["cp","pa","config, certs","The control plane pushes routing rules and certificates to every proxy.","async"],["cp","pb","config, certs","","async"],["a","pa","plain HTTP to B","Service A just calls localhost."],["pa","pb","mTLS, retries, timeout","Proxies encrypt, authenticate and apply policies, and record metrics."],["pb","b","request",""],["b","pb","response",""],["pb","pa","mTLS",""],["pa","a","response","The app code contains none of this logic.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Data plane: the sidecar proxies (Envoy). Control plane: configuration (Istio, Linkerd).</li><li>Features: mTLS, traffic splitting, retries, circuit breaking, telemetry.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Uniform security and reliability across languages.</li><li class="con">Resource overhead, latency per hop, operational complexity.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Large microservice estates with many languages and strict security needs.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>For small systems, libraries or the platform’s built-ins are simpler than a mesh.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="serverless">
+  <h2><a class="anchor" href="#serverless" aria-hidden="true">#</a>Serverless and Event-Driven Compute</h2>
+  <p class="sd-sum">With serverless functions you deploy code, not servers. The platform runs instances per event and bills per execution, which suits spiky and event-driven work.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["u","User upload",100,190,"client"],["s3","Object storage",340,190,"db"],["f","Function: resize",580,90,"svc"],["f2","Function: scan",580,300,"svc"],["out","Thumbnails bucket",760,190,"db"]],"scenarios":[{"name":"Event pipeline","steps":[["u","s3","PUT photo.jpg","A file lands in a bucket."],["s3","f","ObjectCreated event","The event triggers functions; the platform starts instances on demand (cold start).","async"],["s3","f2","ObjectCreated event","Many functions can react to the same event in parallel.","async"],["f","out","write thumbnail","Each invocation is short-lived and stateless.","ok"],["!","f","reset","When idle, instances disappear and cost drops to zero."]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Pay per execution; scale to zero.</li><li>Limits: execution time, memory, cold starts, statelessness.</li><li>Pair with managed queues, storage and serverless databases.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">No server management; great for irregular workloads.</li><li class="con">Cold starts, vendor lock-in, harder local testing, limited long-running work.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Event processing, glue code, spiky APIs, scheduled jobs.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Avoid opening a new database connection per invocation; use a pooler or a serverless driver.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="reliability.html"><small>← Previous</small><strong>Reliability and Operations</strong></a>
+  <a class="pager-card next" href="networking.html"><small>Next →</small><strong>Networking and Protocols</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#microservices">Monolith vs Microservices</a></li><li><a href="#service-discovery">Service Discovery</a></li><li><a href="#service-mesh">Sidecars and Service Mesh</a></li><li><a href="#serverless">Serverless and Event-Driven Compute</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

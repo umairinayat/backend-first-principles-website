@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 10: Controllers, Services, Repositories, Middleware and Context | Backend Engineering from First Principles</title>
+<meta name="description" content="In which we step inside the server and follow a request through every layer: what each layer is responsible for, how middleware wraps around them, and how request context carries information safely from one to the next.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Chapter 10: Controllers, Services, Repositories, Middleware and Context | Backend Engineering from First Principles">
+<meta property="og:description" content="In which we step inside the server and follow a request through every layer: what each layer is responsible for, how middleware wraps around them, and how request context carries information safely from one to the next.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="chapter" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" open>
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class="active"><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" >
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="../modules/module-2-request-lifecycle.html">Module 2: HTTP and the Request Lifecycle</a> / <span>Chapter 10</span></nav>
+<header class="chapter-head">
+  <div class="eyebrow">Chapter Ten</div>
+  <h1>Controllers, Services, <span>Repositories, Middleware and Context</span></h1>
+  <blockquote class="epigraph"><p>“Looking at a good service method, you should not be able to tell it is used in an API.”</p><cite>— from this chapter</cite></blockquote>
+  <p class="blurb">In which we step inside the server and follow a request through every layer: what each layer is responsible for, how middleware wraps around them, and how request context carries information safely from one to the next.</p>
+  <div class="meta"><span>⏱ 12 min read</span><span>▤ 17 sections</span><button class="mark-done" data-ch="10" type="button">Mark as complete</button></div>
+</header>
+<article class="prose">
+<h2 id="three-topics-one-chapter"><a class="anchor" href="#three-topics-one-chapter" aria-hidden="true">#</a>Three Topics, One Chapter</h2>
+<p>I originally planned three separate lessons here: one on <strong>handlers, services and repositories</strong>, one on <strong>middleware</strong>, and one on <strong>request context</strong>. But they are so closely related that explaining them together avoids a lot of repetition. So let’s take them all at once.</p>
+<h2 id="the-life-of-a-request-inside-the-server"><a class="anchor" href="#the-life-of-a-request-inside-the-server" aria-hidden="true">#</a>The Life of a Request Inside the Server</h2>
+<p>Earlier chapters covered what happens <strong>outside</strong> the server: sending a request, receiving a response. This chapter covers what happens <strong>inside</strong>.</p>
+<ol><li><strong>Entry point.</strong> The operating system forwards the HTTP request to the <strong>port</strong> your server is listening on: 3000, 4000, whatever you chose.</li><li><strong>Routing.</strong> The routing algorithm matches the route (<code>/users</code>, <code>/users/123</code>, dynamic routes and so on) and maps it to a <strong>handler</strong>: the function defined for that API.</li><li><strong>Handler → service → repository</strong>, and then back up the chain to the response.</li></ol>
+<figure class="diagram"><img src="../assets/img/ch10_lifecycle.png" alt="Figure 10.1 — A request’s path through the server" loading="lazy"><figcaption>Figure 10.1 — A request’s path through the server</figcaption></figure>
+<h2 id="why-separate-layers"><a class="anchor" href="#why-separate-layers" aria-hidden="true">#</a>Why Separate Layers?</h2>
+<p>Let me be honest: there is <strong>no hard requirement</strong> for three components. One handler could do everything. This is a <strong>design pattern</strong>, and we follow it because it makes the codebase <strong>scalable</strong> and <strong>maintainable</strong>, makes it easier to <strong>add features</strong>, and makes it easier to <strong>debug</strong>. When every kind of logic has a known home, you always know where to look.</p>
+<h2 id="the-handler-or-controller"><a class="anchor" href="#the-handler-or-controller" aria-hidden="true">#</a>The Handler or Controller</h2>
+<p>In every server I have worked with (Go, Node.js, Python, and very likely every other), each handler automatically receives at least two objects from the <strong>runtime or framework</strong>:</p>
+<ul><li>A <strong>request object</strong>, to read values from the HTTP request.</li><li>A <strong>response object</strong>, to send the response, set headers, and so on.</li></ul>
+<p>The route has already told us <strong>which API</strong> is being called. Now we need the data to process it. The handler works in four steps.</p>
+<figure class="diagram"><img src="../assets/img/ch10_handler.png" alt="Figure 10.2 — The four jobs of a handler" loading="lazy"><figcaption>Figure 10.2 — The four jobs of a handler</figcaption></figure>
+<h3 id="step-1-extract-and-deserialize-binding">Step 1: extract and deserialize (&quot;binding&quot;)</h3>
+<p>First, take the data out of the request. Where it lives depends on the request: for <strong>GET</strong>, in the <strong>query parameters</strong>; for <strong>POST, PUT, PATCH</strong> and <strong>DELETE</strong>, in the <strong>body</strong>. Then <strong>deserialize</strong> the JSON into the language’s <strong>native format</strong>:</p>
+<ul><li>In <strong>Node.js</strong> this is often done upstream, by middleware such as a JSON <strong>body parser</strong>, so it never appears in the handler.</li><li>In <strong>Go</strong>, the JSON becomes a native <strong>struct</strong>; in <strong>Python</strong>, a <strong>dict</strong> or a <strong>class</strong>; in <strong>Rust</strong>, a struct.</li></ul>
+<p>Many frameworks call this <strong>binding</strong> the request body to native types. JavaScript has first-class JSON support (JSON was inspired by JavaScript objects, after all), while other languages need a little more processing. <strong>If binding fails, respond with 400 Bad Request and stop the request there.</strong></p>
+<h3 id="step-2-validate-and-transform">Step 2: validate and transform</h3>
+<p><strong>Validate everything</strong> that comes from an external client (path parameters, body, query parameters) as specifically as you can, exactly as we discussed in Chapter 9. Then transform. A good example of transformation here is <strong>setting defaults</strong>.</p>
+<p>Say <code>GET /books</code> accepts an optional <code>sort</code> parameter, either <code>name</code> or <code>date</code>. A good practice, which we will discuss more in the REST chapter, is to make <strong>all query parameters optional</strong>. If the client sends no <code>sort</code>, validation passes, and the transformation step sets <code>sort = date</code> (or <code>name</code>). Without that default, your service layer would need <code>if sort was passed… else…</code> branches everywhere. Defaults keep code <strong>readable</strong> and make it follow one <strong>expected path</strong>.</p>
+<h3 id="step-3-call-the-service">Step 3: call the service</h3>
+<p>Pass the validated, transformed data to the service layer, along with anything else it needs, such as <strong>authentication information</strong>: the user ID and permissions.</p>
+<h3 id="step-4-send-the-response">Step 4: send the response</h3>
+<p>Based on whether the service succeeded or failed, the controller chooses an <strong>appropriate status code</strong> and message: <strong>200</strong>, <strong>201</strong> or <strong>204</strong> for success; <strong>400</strong> for a client error; <strong>500</strong> for a server failure. For example, return the array of books with <strong>200</strong>.</p>
+<p>The controller, as its name says, <strong>controls the flow of data</strong> from client to server and back: bind, validate and transform, call the service, respond.</p>
+<h2 id="the-service-layer"><a class="anchor" href="#the-service-layer" aria-hidden="true">#</a>The Service Layer</h2>
+<p>The service layer should <strong>not deal with HTTP at all</strong>. Think of it as a <strong>plain function</strong>. Here is my test of a good service method: <strong>looking at it, you should not be able to tell that it is used in an API.</strong> No status codes, no request validation, no response formats. Data goes in, gets processed, and data comes out.</p>
+<p>Some services don’t even need the database. A service that only <strong>sends an email</strong> takes an address, sends the email, and returns something like <code>{ success: true }</code>. Services that need to store or fetch data call the <strong>repository</strong> layer.</p>
+<p>A service can also <strong>orchestrate</strong>: call <strong>several repository methods</strong>, merge their results, pick out the fields it needs, call <strong>external APIs</strong>, send <strong>notifications</strong> and <strong>emails</strong>, whatever this API needs to do. <strong>All the actual processing happens here.</strong></p>
+<h2 id="the-repository-layer"><a class="anchor" href="#the-repository-layer" aria-hidden="true">#</a>The Repository Layer</h2>
+<p>The repository takes what it needs (the data to insert, or the filter and sort parameters), <strong>constructs the database query</strong>, runs it, and returns the result.</p>
+<p>Keep each repository method to a <strong>single responsibility</strong>: one method returns <strong>one kind of data</strong>. Don’t write one method with an optional parameter that returns either a single book or all books. Write <code>getAllBooks()</code> and <code>getBookById(id)</code> separately.</p>
+<div class="table-wrap"><table><thead><tr><th>Layer</th><th>Responsible for</th></tr></thead><tbody><tr><td>Handler / controller</td><td>Input and output <strong>data formats</strong>: binding, validation, transformation, status codes</td></tr><tr><td>Service</td><td>The <strong>actual processing</strong>: business rules, orchestration, external calls</td></tr><tr><td>Repository</td><td><strong>Database calls</strong> only</td></tr></tbody></table></div>
+<div class="gd-label" id="going-deeper-the-same-feature-three-layers"><span>Going deeper</span><h2>The Same Feature, Three Layers</h2></div>
+<p>Here is <code>POST /books</code> written in the three-layer style, in TypeScript-flavoured pseudo-code, so you can see where each responsibility lands:</p>
+<figure class="code"><div class="code-bar"><span>One feature split across three layers</span><button class="copy" type="button">Copy</button></div><pre><code>// handler: HTTP in, HTTP out
+async function createBookHandler(req, res) {
+  // bind + validate
+  const parsed = BookSchema.safeParse(req.body);
+  if (!parsed.success)
+    return res.status(400).json(parsed.error);
+  // from auth, never from the body
+  const userId = req.context.userId;
+  const book = await books.create(userId, parsed.data);
+  return res.status(201).json(book);
+}
+
+// service: no HTTP anywhere
+async function create(userId, input) {
+  const book = await repo.insert({ ...input, ownerId: userId });
+  await notifications.send(userId, `Added &quot;${book.title}&quot;`);
+  return book;
+}
+
+// repository: one query, one kind of data
+function insert(book) {
+  return db.query(
+    'INSERT INTO books (title, owner_id)' +
+    ' VALUES ($1, $2) RETURNING *',
+    [book.title, book.ownerId]);
+}</code></pre></figure>
+<p>Notice that you could call <code>create</code> from a command-line script, a test or a background job, and it would work unchanged. That is the payoff of keeping HTTP out of the service.</p>
+<div class="ornament" aria-hidden="true">❦</div>
+<h2 id="middleware"><a class="anchor" href="#middleware" aria-hidden="true">#</a>Middleware</h2>
+<p>Between the entry point and the response there are many <strong>function boundaries</strong>: middleware before routing, the routing itself, middleware after routing, the handler, service and repository, and more middleware before the response leaves. We call these functions <strong>middleware</strong> because they run <strong>in the middle</strong> of those execution contexts. <strong>All middleware is optional.</strong></p>
+<p>A middleware receives the same things a handler does, the <strong>request</strong> and <strong>response</strong> objects, plus a third: the <strong>next</strong> function. Calling <code>next</code> passes execution to the <strong>next context</strong>, which might be another middleware, the router or the handler. (I say "next context" rather than "next middleware" because it isn’t always a middleware.)</p>
+<p>Because a middleware holds the response object, it can <strong>send a response itself</strong> and <strong>stop</strong> the request before it ever reaches routing or a handler. It can also <strong>read and modify</strong> values on the request.</p>
+<figure class="diagram"><img src="../assets/img/ch10_middleware.png" alt="Figure 10.3 — Middleware passing control with next()" loading="lazy"><figcaption>Figure 10.3 — Middleware passing control with next()</figcaption></figure>
+<h2 id="why-middleware-exists"><a class="anchor" href="#why-middleware-exists" aria-hidden="true">#</a>Why Middleware Exists</h2>
+<p>For the same reason we write <strong>functions</strong>: to avoid repeating code. A backend might handle <strong>thousands, or billions, of requests a day</strong>, across <strong>hundreds or thousands of endpoints</strong>. Some operations apply to all of them: <strong>security</strong>, <strong>logging</strong>, <strong>authentication</strong>, <strong>parsing data</strong>, <strong>compression</strong>.</p>
+<p>You could write a shared function and call it at the top of every handler, but that is <strong>still duplication</strong>. Middleware moves these concerns into the <strong>request lifecycle itself</strong>, so they run automatically. And because middleware can respond early, rejecting a bad request before it goes any further, you <strong>don’t waste server resources</strong> on requests that were never going to succeed.</p>
+<p>One crucial point: since each middleware hands off to the next through <code>next</code>, <strong>the order in which you register them determines how the request is processed</strong>.</p>
+<h2 id="the-common-middlewares"><a class="anchor" href="#the-common-middlewares" aria-hidden="true">#</a>The Common Middlewares</h2>
+<h3 id="cors">CORS</h3>
+<p>From the HTTP chapter: the browser’s same-origin policy blocks responses from other origins unless the server sends the right headers. The CORS middleware reads the request’s <strong>Origin</strong>. If it is your allowed frontend, it <strong>adds the CORS headers</strong> to the response and calls <code>next</code>. If not, it adds nothing, and the browser blocks the response. It is ideal as middleware because it runs for <strong>every request</strong> and needs <strong>both</strong> the request and response objects.</p>
+<h3 id="security-headers">Security headers</h3>
+<p>Headers such as <strong>Content-Security-Policy</strong> belong on every response, so a middleware adds them once for all routes.</p>
+<h3 id="authentication">Authentication</h3>
+<p>It reads the token (a JWT or a session ID) from the headers or cookies and verifies it. On failure, it responds <strong>401 Unauthorized</strong> immediately, and the request ends. On success, it extracts the <strong>user ID</strong> and the <strong>role and permissions</strong> (admin, for example), stores them in the <strong>request context</strong>, and calls <code>next</code>.</p>
+<h3 id="rate-limiting">Rate limiting</h3>
+<p>It limits how many requests a client can make in a given period, usually identified by <strong>IP address</strong>: for example, no more than <strong>30 calls in 2 seconds</strong>. You choose the thresholds, 30 or 500 or whatever suits you. Over the limit: <strong>429 Too Many Requests</strong>. Otherwise: <code>next</code>.</p>
+<h3 id="logging-and-monitoring">Logging and monitoring</h3>
+<p>It logs the path (<code>/users</code>), method (GET), query parameters, body and so on, to the terminal or a file, for <strong>debugging</strong>, <strong>reports</strong> and <strong>auditing</strong>.</p>
+<h3 id="global-error-handling">Global error handling</h3>
+<p><strong>Every backend should have one.</strong> It catches errors thrown from <strong>anywhere</strong>: a handler, a service, any middleware. It works out whether the error is a <strong>client error (4xx)</strong> or a <strong>server error (5xx)</strong>, using fields you define on your error types, and returns a <strong>structured error</strong>: a <strong>message</strong>, a <strong>code or ID</strong> (so the frontend can show a friendly message), and the <strong>status</strong>.</p>
+<p>It must be the <strong>last</strong> middleware. The request flows in one direction, so an error handler registered in the middle cannot see errors that happen after it.</p>
+<h3 id="compression">Compression</h3>
+<p>It compresses large JSON responses, typically with <strong>gzip</strong>; browsers decompress them automatically. We saw the size difference in the HTTP chapter.</p>
+<h3 id="data-parsing">Data parsing</h3>
+<p>Serialization and deserialization, binding, even validation and transformation can be delegated to middleware, depending on your codebase’s standards.</p>
+<h2 id="ordering-your-middleware"><a class="anchor" href="#ordering-your-middleware" aria-hidden="true">#</a>Ordering Your Middleware</h2>
+<p>A typical order looks like this:</p>
+<ol><li><strong>CORS</strong> first, so disallowed origins are rejected as early as possible.</li><li><strong>Logging.</strong></li><li><strong>Authentication.</strong></li><li>… routing and handlers …</li><li><strong>Global error handling</strong>, last.</li></ol>
+<p>Spend some time thinking about the right order for your own application’s requirements. It affects both performance and security.</p>
+<h2 id="request-context"><a class="anchor" href="#request-context" aria-hidden="true">#</a>Request Context</h2>
+<p><strong>Request context</strong> is an abstract concept with concrete implementations in every language and framework: Node.js, Go, Python and the rest. It is <strong>storage scoped to a single request</strong>. Every request from every client gets its <strong>own</strong> context. It is usually a set of <strong>key–value pairs</strong>, accessible to <strong>every middleware and handler</strong> that touches that request. It lets one middleware set a value and a later one read it, <strong>without passing it explicitly</strong> and <strong>without tightly coupling</strong> the components.</p>
+<h3 id="use-case-1-the-authenticated-user">Use case 1: the authenticated user</h3>
+<p>The authentication middleware verifies the token and stores the <strong>user ID</strong>, <strong>role</strong> (user, admin, sales) and <strong>permissions</strong> (read, write) in the context. (We covered RBAC in Chapter 8.)</p>
+<p>Now a <code>POST /books</code> handler needs a <code>userId</code> for the new book’s owner. It takes that ID <strong>from the context</strong>, <strong>never from the client’s payload</strong>. Why? Because a <strong>malicious client</strong> could send someone else’s user ID. Always derive identity from the result of authentication, and use it for permission checks in the database or RBAC layers.</p>
+<h3 id="use-case-2-request-ids-for-tracing">Use case 2: request IDs for tracing</h3>
+<p>An early middleware generates a unique ID, a <strong>UUID</strong>, and stores it in the context. It is used everywhere afterwards: in every <strong>log</strong> line, and passed on to other services, for example in an <strong>X-Request-ID</strong> header between microservices. When you debug, you can <strong>trace</strong> one request from where it started through every service it touched.</p>
+<h3 id="use-case-3-cancellation-and-deadlines">Use case 3: cancellation and deadlines</h3>
+<p>Context also carries <strong>cancellation signals</strong> and <strong>deadlines</strong> to downstream calls, so that if an external service hangs, your service <strong>doesn’t hang forever</strong> with it.</p>
+<div class="gd-label" id="going-deeper-context-in-go-and-node-js"><span>Going deeper</span><h2>Context in Go and Node.js</h2></div>
+<p>Go builds request context into its standard library. Each request carries a <code>context.Context</code>, which middleware can extend with values and deadlines:</p>
+<figure class="code"><div class="code-bar"><span>Authentication middleware storing the user in Go’s context</span><button class="copy" type="button">Copy</button></div><pre><code>func Auth(next http.Handler) http.Handler {
+  fn := func(w http.ResponseWriter, r *http.Request) {
+    userID, err := verify(r.Header.Get(&quot;Authorization&quot;))
+    if err != nil {
+      http.Error(w, &quot;unauthorized&quot;, 401)
+      return
+    }
+    ctx := context.WithValue(r.Context(), userKey, userID)
+    next.ServeHTTP(w, r.WithContext(ctx))  // &quot;next&quot;
+  }
+  return http.HandlerFunc(fn)
+}</code></pre></figure>
+<p>In Node.js, frameworks typically attach values to the request object (<code>req.user</code>, or <code>res.locals</code> in Express), and <code>AsyncLocalStorage</code> provides true per-request storage that follows asynchronous calls. Different mechanics, same idea: per-request state, set once, read anywhere downstream, discarded when the request ends.</p>
+<h2 id="looking-back"><a class="anchor" href="#looking-back" aria-hidden="true">#</a>Looking Back</h2>
+<ul><li>The flow: entry → middleware → routing → middleware → handler → service → repository → back up → error middleware → response.</li><li><strong>Handler</strong>: bind, validate, transform, call the service, choose the status code.</li><li><strong>Service</strong>: business logic and orchestration, with no trace of HTTP.</li><li><strong>Repository</strong>: one query, one kind of data.</li><li><strong>Middleware</strong>: reusable cross-cutting logic with <code>request</code>, <code>response</code> and <code>next</code>. Order matters; the error handler goes last.</li><li><strong>Request context</strong>: per-request shared state for the user, request IDs and cancellation. Never trust a user ID sent by the client.</li></ul>
+<h2 id="glossary"><a class="anchor" href="#glossary" aria-hidden="true">#</a>Glossary</h2>
+<div class="table-wrap"><table><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>Handler / controller</td><td>The function that handles a route’s HTTP concerns.</td></tr><tr><td>Binding</td><td>Extracting request data and deserializing it into native types.</td></tr><tr><td>Service</td><td>HTTP-free business logic and orchestration.</td></tr><tr><td>Repository</td><td>Code that builds and runs database queries.</td></tr><tr><td>Middleware</td><td>A function in the request pipeline receiving request, response and next.</td></tr><tr><td>next()</td><td>Passes control to the next middleware, router or handler.</td></tr><tr><td>Global error handler</td><td>The last middleware, turning any error into a structured response.</td></tr><tr><td>Rate limiting</td><td>Capping how many requests a client can make in a period.</td></tr><tr><td>Request context</td><td>Key–value state scoped to one request.</td></tr><tr><td>Request ID</td><td>A unique ID per request, used in logs and tracing.</td></tr></tbody></table></div>
+<h2 id="check-your-understanding"><a class="anchor" href="#check-your-understanding" aria-hidden="true">#</a>Check Your Understanding</h2>
+<ol><li>Is the three-layer split required? Why use it?</li><li>What two objects does every handler receive?</li><li>List the four steps of a handler.</li><li>What is my test for a good service method?</li><li>Why should repositories avoid one method that returns "one or all"?</li><li>What three things does a middleware receive, and what can it do with them?</li><li>Why must the global error handler be the last middleware?</li><li>Where should a handler get the current user’s ID from, and why?</li><li>Name three uses of request context.</li></ol>
+<details class="answers"><summary>Show answers</summary><p><strong>1.</strong> No, it is a design pattern. It makes code scalable, maintainable, easier to extend and easier to debug.</p><p><strong>2.</strong> A request object and a response object.</p><p><strong>3.</strong> Bind (extract and deserialize), validate and transform, call the service, send the response with the right status code.</p><p><strong>4.</strong> Looking at it, you should not be able to tell it is used in an API: no HTTP concerns at all.</p><p><strong>5.</strong> Single responsibility: one method should return one kind of data, such as getAllBooks and getBookById.</p><p><strong>6.</strong> Request, response and next. It can read and modify the request, respond early and stop the chain, or call next.</p><p><strong>7.</strong> Requests flow one way; an error handler earlier in the chain cannot catch errors that happen after it.</p><p><strong>8.</strong> From the request context, set by the authentication middleware, never from the payload, because a malicious client could send someone else’s ID.</p><p><strong>9.</strong> Authenticated user data, request IDs for tracing, and cancellation signals or deadlines.</p></details>
+<h2 id="chapter-summary"><a class="anchor" href="#chapter-summary" aria-hidden="true">#</a>Chapter Summary</h2>
+<div class="table-wrap"><table><thead><tr><th>Concept</th><th>In short</th></tr></thead><tbody><tr><td>Lifecycle</td><td>Port → middleware → router → handler → service → repository → response.</td></tr><tr><td>Handler</td><td>Bind, validate, transform, call service, respond with the right code.</td></tr><tr><td>Service</td><td>Plain functions; all real processing and orchestration.</td></tr><tr><td>Repository</td><td>Database queries only; one method, one kind of data.</td></tr><tr><td>Middleware</td><td>Cross-cutting concerns: CORS, security headers, auth, rate limits, logging, compression, parsing, errors.</td></tr><tr><td>Order</td><td>CORS, logging, auth, … , global error handler last.</td></tr><tr><td>Context</td><td>Per-request key–value state: user, request ID, deadlines.</td></tr></tbody></table></div>
+</article>
+<section class="chapter-end">
+  <button class="mark-done big" data-ch="10" type="button">Mark as complete</button>
+  <div class="pager">
+    <a class="pager-card prev" href="09-validations-and-transformations.html"><small>← Previous</small><strong>Validations and Transformations</strong></a>
+    <a class="pager-card next" href="11-complete-rest-api-design.html"><small>Next →</small><strong>Complete REST API Design</strong></a>
+  </div>
+</section>
+</main>
+<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ol><li><a href="#three-topics-one-chapter">Three Topics, One Chapter</a></li><li><a href="#the-life-of-a-request-inside-the-server">The Life of a Request Inside the Server</a></li><li><a href="#why-separate-layers">Why Separate Layers?</a></li><li><a href="#the-handler-or-controller">The Handler or Controller</a></li><li><a href="#the-service-layer">The Service Layer</a></li><li><a href="#the-repository-layer">The Repository Layer</a></li><li><a href="#going-deeper-the-same-feature-three-layers">Going Deeper: The Same Feature, Three Layers</a></li><li><a href="#middleware">Middleware</a></li><li><a href="#why-middleware-exists">Why Middleware Exists</a></li><li><a href="#the-common-middlewares">The Common Middlewares</a></li><li><a href="#ordering-your-middleware">Ordering Your Middleware</a></li><li><a href="#request-context">Request Context</a></li><li><a href="#going-deeper-context-in-go-and-node-js">Going Deeper: Context in Go and Node.js</a></li><li><a href="#looking-back">Looking Back</a></li><li><a href="#glossary">Glossary</a></li><li><a href="#check-your-understanding">Check Your Understanding</a></li><li><a href="#chapter-summary">Chapter Summary</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script>
+</body>
+</html>

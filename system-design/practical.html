@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Practical Patterns and Tools | System Design Visualized</title>
+<meta name="description" content="Redis, cryptography basics, SQL joins, Git, email, live streaming and microservice coordination.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Practical Patterns and Tools | System Design Visualized">
+<meta property="og:description" content="Redis, cryptography basics, SQL joins, Git, email, live streaming and microservice coordination.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class="active"><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Practical Patterns and Tools</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 14 of 20</div><h1>Practical Patterns and Tools</h1><p class="tagline">Redis, cryptography basics, SQL joins, Git, email, live streaming and microservice coordination.</p>
+<div class="chips"><a href="#redis">Redis Hands-On: Data Structures and Patterns</a><a href="#crypto-basics">Encoding vs Encryption vs Hashing</a><a href="#sql-joins">How SQL Joins Execute</a><a href="#git-merge-rebase">Git Merge vs Rebase</a><a href="#orchestration-choreography">Orchestration vs Choreography</a><a href="#email-delivery">How Email Is Delivered</a><a href="#live-streaming">How Live Streaming Works</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="redis">
+  <h2><a class="anchor" href="#redis" aria-hidden="true">#</a>Redis Hands-On: Data Structures and Patterns</h2>
+  <p class="sd-sum">Redis is an in-memory data structure server used as a cache, rate limiter, leaderboard, queue and session store. It is fast because data lives in RAM, commands run on a single thread with no locking, and it uses efficient structures. Type real commands into the playground or run the pattern examples.</p>
+  <div class="viz" data-viz="redis"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Strings: SET/GET/INCR, with EX for expiry: caching and counters.</li><li>Lists: LPUSH/RPOP: simple queues.</li><li>Hashes: HSET/HGETALL: objects such as sessions.</li><li>Sets and sorted sets: SADD for unique members; ZADD/ZREVRANGE for leaderboards.</li><li>Persistence via RDB snapshots and AOF logs; replication and Redis Cluster (16,384 hash slots) for scale.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Sub-millisecond operations; rich data types; atomic commands.</li><li class="con">Memory is expensive; single-threaded command execution means one slow command (KEYS *, big DEL) blocks everyone.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Caches, sessions, rate limits, leaderboards, distributed locks (with care), pub/sub, lightweight queues.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention SCAN instead of KEYS in production, and TTLs on every cache key.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/13-caching-for-backend-engineers.html">Ch. 13: Caching for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="crypto-basics">
+  <h2><a class="anchor" href="#crypto-basics" aria-hidden="true">#</a>Encoding vs Encryption vs Hashing</h2>
+  <p class="sd-sum">Three things people often mix up. Encoding changes representation and anyone can reverse it. Encryption hides data, and only key holders can reverse it. Hashing produces a one-way fingerprint. Type a message and compare all three, live, using your browser’s real crypto engine.</p>
+  <div class="viz" data-viz="cryptobasics"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Encoding (Base64, URL encoding, UTF-8): for transport and storage formats, never for secrecy.</li><li>Symmetric encryption (AES-GCM): one shared key encrypts and decrypts; GCM also detects tampering.</li><li>Asymmetric encryption and signatures (RSA, ECDSA, Ed25519): public/private key pairs; used in TLS and JWT RS256.</li><li>Hashing (SHA-256): fixed-size output; any change flips about half the bits (avalanche effect). Passwords need slow hashes (argon2id, bcrypt).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Choosing correctly prevents a whole class of security bugs.</li><li class="con">Key management (storage, rotation) is the hard part of encryption.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Encode for transport, encrypt for confidentiality, hash for integrity and password storage, sign for authenticity.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>&quot;Base64-encoded&quot; is not &quot;encrypted&quot;; interviewers love catching this.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/20-backend-security.html">Ch. 20: Backend Security</a></p>
+</section>
+<section class="sd-concept" id="sql-joins">
+  <h2><a class="anchor" href="#sql-joins" aria-hidden="true">#</a>How SQL Joins Execute</h2>
+  <p class="sd-sum">A join combines rows from two tables. The database picks an algorithm (nested loop, hash join, or merge join) based on table sizes and indexes. Step through each algorithm and join type and count the work.</p>
+  <div class="viz" data-viz="sqljoin"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>INNER JOIN keeps matching pairs; LEFT JOIN keeps every left row, filling NULLs when there is no match.</li><li>Nested loop: for each outer row, scan the inner table, O(n × m) unless the inner side has an index.</li><li>Hash join: build a hash table on the smaller table, then probe it once per row of the other, O(n + m).</li><li>Merge join: walk two sorted inputs together, O(n + m) if already sorted (e.g. by an index).</li><li>EXPLAIN shows which algorithm the planner chose.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Joins keep data normalised and queries expressive.</li><li class="con">Large joins across shards or services are expensive; missing indexes make nested loops slow.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Index foreign keys; let the planner choose; check EXPLAIN on slow queries.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Know why an index on orders.user_id turns a nested loop into fast lookups.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a></p>
+</section>
+<section class="sd-concept" id="git-merge-rebase">
+  <h2><a class="anchor" href="#git-merge-rebase" aria-hidden="true">#</a>Git Merge vs Rebase</h2>
+  <p class="sd-sum">Both bring the work from a feature branch into main. Merge preserves history exactly and adds a merge commit; rebase replays your commits on top of main to produce a straight line. Try both on the same history.</p>
+  <div class="viz" data-viz="gitgraph"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Merge: creates a commit with two parents; nothing is rewritten.</li><li>Rebase: creates new copies of your commits (new hashes) on top of the target branch.</li><li>Squash merge: combines all branch commits into one commit on main.</li><li>Golden rule: never rebase commits others have already pulled.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Merge: true history, safe on shared branches. Rebase: clean, linear, easy-to-bisect history.</li><li class="con">Merge: noisy graph. Rebase: rewritten history, repeated conflict resolution.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Rebase your own local branch to update it; merge (or squash) into shared branches.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Pair this with trunk-based development: small branches make either choice easy.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="orchestration-choreography">
+  <h2><a class="anchor" href="#orchestration-choreography" aria-hidden="true">#</a>Orchestration vs Choreography</h2>
+  <p class="sd-sum">When a business process spans several services, either a central orchestrator tells each service what to do, or services react to each other’s events with no central controller.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["ord","Order service",120,190,"svc"],["orc","Orchestrator (workflow)",390,60,"lb"],["bus","Event bus",390,320,"queue"],["pay","Payment",650,80,"svc"],["inv","Inventory",650,190,"svc"],["ship","Shipping",650,300,"svc"]],"scenarios":[{"name":"Orchestration","steps":[["ord","orc","start OrderWorkflow","A workflow engine (Temporal, Step Functions, Camunda) owns the sequence."],["orc","pay","charge","Step 1."],["pay","orc","charged","","ok"],["orc","inv","reserve","Step 2."],["inv","orc","reserved","","ok"],["orc","ship","create shipment","Step 3. The whole flow is visible and retryable in one place."],["ship","orc","done","","ok"]]},{"name":"Choreography","steps":[["ord","bus","OrderPlaced","The order service just announces what happened."],["bus","pay","OrderPlaced","Payment reacts on its own.","async"],["pay","bus","PaymentSucceeded",""],["bus","inv","PaymentSucceeded","Inventory reacts to the payment event.","async"],["inv","bus","StockReserved",""],["bus","ship","StockReserved","Shipping reacts. No service knows the whole flow; adding steps needs no central change.","async"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Orchestration: explicit, observable, easier to change order and handle failures; the orchestrator is a dependency.</li><li>Choreography: loosely coupled and scalable; the flow is implicit and harder to trace and debug.</li><li>Both implement sagas with compensating actions on failure.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Pick per process: complex flows favour orchestration; simple fan-outs favour choreography.</li><li class="con">Orchestration risks a &quot;god service&quot;; choreography risks event spaghetti.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Orchestration for multi-step business transactions; choreography for notifications and side effects.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Durable workflow engines (Temporal) are increasingly the default for orchestration.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/14-task-queues-and-background-jobs.html">Ch. 14: Task Queues and Background Jobs</a></p>
+</section>
+<section class="sd-concept" id="email-delivery">
+  <h2><a class="anchor" href="#email-delivery" aria-hidden="true">#</a>How Email Is Delivered</h2>
+  <p class="sd-sum">Sending an email involves your mail client, your provider’s outgoing server, DNS lookups for the recipient’s mail server, and checks that the sender is genuine.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["a","Alice (Gmail app)",90,190,"client"],["smtpA","Gmail SMTP server",300,190,"lb"],["dns","DNS (MX, SPF, DKIM)",300,50,"db"],["smtpB","Outlook mail server",540,190,"lb"],["box","Bob’s mailbox",540,330,"db"],["b","Bob (IMAP client)",740,330,"client"]],"scenarios":[{"name":"Send and receive","steps":[["a","smtpA","SMTP submission (port 587)","Alice’s client authenticates and hands the message to her provider."],["smtpA","dns","MX record for outlook.com?","Find the recipient domain’s mail exchanger."],["dns","smtpA","mx.outlook.com",""],["smtpA","smtpB","SMTP over TLS, DKIM-signed","Server to server delivery (port 25)."],["smtpB","dns","check SPF, DKIM, DMARC","Is this server allowed to send for gmail.com? Is the signature valid? This blocks spoofing."],["smtpB","box","store (spam filtering)","Filtering decides inbox or spam.","ok"],["b","box","IMAP fetch","Bob’s client syncs the mailbox (IMAP keeps mail on the server).","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>SMTP sends; IMAP/POP3 retrieve.</li><li>MX records route mail; SPF, DKIM and DMARC authenticate senders.</li><li>Transactional email services (SES, SendGrid, Resend) handle deliverability, bounces and reputation for apps.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">A federated, open system that works across every provider.</li><li class="con">Deliverability depends on reputation and correct DNS setup.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> App emails: use a provider, set SPF/DKIM/DMARC, process bounce and complaint webhooks.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Send emails from a queue worker, never inside the request.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/14-task-queues-and-background-jobs.html">Ch. 14: Task Queues and Background Jobs</a></p>
+</section>
+<section class="sd-concept" id="live-streaming">
+  <h2><a class="anchor" href="#live-streaming" aria-hidden="true">#</a>How Live Streaming Works</h2>
+  <p class="sd-sum">A live stream travels from the broadcaster’s camera through ingest, transcoding and a CDN to millions of viewers, usually 3–30 seconds behind real time.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["cam","Streamer (OBS)",90,190,"client"],["ing","Ingest server",280,190,"lb"],["tr","Transcoder",470,110,"svc"],["pk","Packager (HLS/DASH)",470,280,"svc"],["cdn","CDN edges",660,190,"cdn"],["v","Viewers",780,330,"client"]],"scenarios":[{"name":"Glass to glass","steps":[["cam","ing","RTMP / SRT stream","Encoded video is pushed to the nearest ingest point."],["ing","tr","raw stream","Transcode into several bitrates (1080p, 720p, 480p…)."],["tr","pk","renditions","Cut into 2–6 second segments and write playlists."],["pk","cdn","segments + playlist","Push to the CDN.","async"],["v","cdn","GET playlist, segments","Players poll the playlist and fetch new segments, choosing quality adaptively."],["cdn","v","segments","Latency = encode + segment length × buffer + delivery. Low-latency HLS and WebRTC push it to 1–3 seconds.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Ingest protocols: RTMP, SRT, WebRTC (WHIP).</li><li>Delivery: HLS/DASH for scale; WebRTC for sub-second interactivity.</li><li>Recording: keep segments in object storage for replay (VOD).</li><li>Chat and reactions travel over a separate WebSocket/pub-sub path.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Scales to huge audiences through CDNs.</li><li class="con">Latency vs scale trade-off; transcoding is compute-heavy.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Twitch/YouTube Live style broadcasting, sports, webinars.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Distinguish one-to-many streaming (HLS + CDN) from many-to-many calls (WebRTC + SFU).</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/25-object-storage-part-two.html">Ch. 25: Object Storage, Part Two</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="advanced-resilience.html"><small>← Previous</small><strong>Advanced: Coordination, Load and Failure</strong></a>
+  <a class="pager-card next" href="ai-systems.html"><small>Next →</small><strong>AI and LLM Systems</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#redis">Redis Hands-On: Data Structures and Patterns</a></li><li><a href="#crypto-basics">Encoding vs Encryption vs Hashing</a></li><li><a href="#sql-joins">How SQL Joins Execute</a></li><li><a href="#git-merge-rebase">Git Merge vs Rebase</a></li><li><a href="#orchestration-choreography">Orchestration vs Choreography</a></li><li><a href="#email-delivery">How Email Is Delivered</a></li><li><a href="#live-streaming">How Live Streaming Works</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

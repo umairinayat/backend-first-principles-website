@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reliability and Operations | System Design Visualized</title>
+<meta name="description" content="Designing for failure, and shipping without breaking things.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Reliability and Operations | System Design Visualized">
+<meta property="og:description" content="Designing for failure, and shipping without breaking things.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class="active"><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Reliability and Operations</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 6 of 20</div><h1>Reliability and Operations</h1><p class="tagline">Designing for failure, and shipping without breaking things.</p>
+<div class="chips"><a href="#backoff">Timeouts, Retries, Backoff and Jitter</a><a href="#circuit-breaker">Circuit Breaker</a><a href="#bulkheads">Bulkheads, Backpressure and Load Shedding</a><a href="#deployments">Deployment Strategies</a><a href="#autoscaling">Autoscaling</a><a href="#disaster-recovery">Disaster Recovery and Multi-Region</a><a href="#observability">Observability</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="backoff">
+  <h2><a class="anchor" href="#backoff" aria-hidden="true">#</a>Timeouts, Retries, Backoff and Jitter</h2>
+  <p class="sd-sum">Retries rescue transient failures but can amplify an outage. Twenty clients fail at once; see how fixed retries keep hammering the server in waves, while exponential backoff with jitter spreads the load.</p>
+  <div class="viz" data-viz="backoff"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Always set timeouts; a call without one can hang forever.</li><li>Retry only idempotent operations and only on transient errors (timeouts, 503, 429).</li><li>Exponential backoff: wait base × 2^attempt, capped.</li><li>Jitter randomises waits so clients do not retry in sync.</li><li>Retry budgets cap retries to a fraction of total traffic.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Survives brief network blips and restarts.</li><li class="con">Retries multiply load during outages (retry storms).</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Every network call, with limits.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Retries at several layers multiply: 3 retries at 3 layers is 27 attempts. Retry at one layer only.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/16-error-handling-and-fault-tolerant-systems.html">Ch. 16: Error Handling and Fault-Tolerant Systems</a></p>
+</section>
+<section class="sd-concept" id="circuit-breaker">
+  <h2><a class="anchor" href="#circuit-breaker" aria-hidden="true">#</a>Circuit Breaker</h2>
+  <p class="sd-sum">A circuit breaker stops calling a failing dependency, failing fast instead of waiting on timeouts, and periodically lets a trial request through to see whether it has recovered. Raise the failure rate and watch it trip.</p>
+  <div class="viz" data-viz="circuit"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Closed: requests flow; failures are counted.</li><li>Open: requests fail immediately (or use a fallback) for a cool-down period.</li><li>Half-open: a few trial requests decide whether to close or re-open.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Protects threads and connection pools; gives dependencies room to recover.</li><li class="con">Needs tuning; fallbacks must be designed.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Calls to external APIs and other services that can fail or slow down.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Pair it with a fallback: cached data, a default, or a degraded feature.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/16-error-handling-and-fault-tolerant-systems.html">Ch. 16: Error Handling and Fault-Tolerant Systems</a></p>
+</section>
+<section class="sd-concept" id="bulkheads">
+  <h2><a class="anchor" href="#bulkheads" aria-hidden="true">#</a>Bulkheads, Backpressure and Load Shedding</h2>
+  <p class="sd-sum">Isolate resources so one failing part cannot sink the whole ship, signal upstream when you are full, and drop low-priority work under extreme load.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["u","Traffic",100,190,"client"],["s","Service",360,190,"svc"],["p1","Pool: payments (20)",640,80,"svc"],["p2","Pool: recommendations (10)",640,190,"svc"],["p3","Pool: search (15)",640,300,"svc"]],"scenarios":[{"name":"Isolation","steps":[["u","s","requests","Each dependency gets its own connection or thread pool."],["s","p2","call",""],["!","p2","down","The recommendations service hangs; its 10 slots fill up."],["s","p2","call","New calls fail fast instead of waiting.","err"],["s","p1","call","Payments still have their own slots and keep working.","ok"],["s","p3","call","Search too.","ok"],["s","u","503 for low priority","At overload, shed optional work first and return 503/429 with Retry-After.","err"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Bulkheads: separate pools, queues, or even clusters per dependency or tenant.</li><li>Backpressure: bounded queues and flow control instead of unbounded buffering.</li><li>Load shedding: reject early, prioritise critical traffic.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Contains failures; keeps the core working under stress.</li><li class="con">Capacity split across pools can be underused.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Services with several dependencies of different criticality.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>An unbounded queue is not a buffer, it is a delay in discovering you are overloaded.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/16-error-handling-and-fault-tolerant-systems.html">Ch. 16: Error Handling and Fault-Tolerant Systems</a> · <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a></p>
+</section>
+<section class="sd-concept" id="deployments">
+  <h2><a class="anchor" href="#deployments" aria-hidden="true">#</a>Deployment Strategies</h2>
+  <p class="sd-sum">How you replace the old version decides how risky a release is.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["lb","Router / LB",140,190,"lb"],["v1a","v1",460,60,"svc"],["v1b","v1",460,160,"svc"],["v2a","v2",660,60,"svc"],["v2b","v2",660,160,"svc"],["m","Metrics",560,320,"svc"]],"scenarios":[{"name":"Rolling","steps":[["lb","v1a","traffic","Both v1 instances serve traffic."],["!","v2a","ok","Start one v2 instance; wait until it is ready."],["lb","v2a","traffic","It joins the pool.","ok"],["!","v1a","down","Stop one v1."],["!","v2b","ok","Repeat…"],["!","v1b","down","…until only v2 is left. Both versions serve during the rollout."]]},{"name":"Blue-green","steps":[["lb","v1a","all traffic","Blue (v1) is live; green (v2) is deployed and tested on the side."],["lb","v1b","all traffic",""],["!","v2a","ok","Green is fully ready."],["lb","v2a","switch","Flip the router: all traffic moves at once.","ok"],["lb","v2b","switch","","ok"],["!","v1a","hot","Blue stays idle for instant rollback."]]},{"name":"Canary","steps":[["lb","v1a","95%","Most traffic stays on v1."],["lb","v2a","5%","A small slice goes to v2.","async"],["v2a","m","errors, latency","Compare v2 metrics with v1."],["m","lb","healthy → widen","Healthy: increase to 25%, 50%, 100%. Unhealthy: roll back.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Readiness probes gate traffic to new instances.</li><li>Feature flags decouple deploying code from releasing features.</li><li>Database migrations must be backward compatible (expand, migrate, contract).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Zero-downtime releases and fast rollback.</li><li class="con">Mixed versions during rollouts; blue-green doubles cost.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Rolling by default; canary for risky changes; blue-green when rollback must be instant.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention backward-compatible schema changes; it is the most common reason deploys break.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="autoscaling">
+  <h2><a class="anchor" href="#autoscaling" aria-hidden="true">#</a>Autoscaling</h2>
+  <p class="sd-sum">Autoscalers add instances when a metric crosses a target and remove them when load falls. They react after the fact, so pair them with headroom and fast startup.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["m","Metrics",120,80,"svc"],["as","Autoscaler",120,300,"svc"],["lb","Load balancer",380,190,"lb"],["i1","Instance 1",640,60,"svc"],["i2","Instance 2",640,170,"svc"],["i3","Instance 3 (new)",640,290,"svc"]],"scenarios":[{"name":"Scale out","steps":[["i1","m","CPU 85%","Average CPU rises above the 60% target.","err"],["i2","m","CPU 82%","","err"],["m","as","alarm","The autoscaler sees the breach for a few minutes."],["!","i3","ok","It launches a new instance (seconds to minutes)."],["lb","i3","traffic","Once ready, it receives traffic and load drops.","ok"],["m","as","CPU 40% for 10 min","Later, a cool-down period passes before scaling in, to avoid flapping."]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Scale on CPU, request rate, queue depth or custom metrics.</li><li>Set minimums for baseline and maximums to cap cost.</li><li>Scheduled scaling for predictable peaks.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Matches cost to demand; handles growth automatically.</li><li class="con">Reactive lag; cold starts; runaway cost without limits.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Stateless services with variable load; workers scaled by queue depth.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Queue depth is a better scaling signal for workers than CPU.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a> · <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="disaster-recovery">
+  <h2><a class="anchor" href="#disaster-recovery" aria-hidden="true">#</a>Disaster Recovery and Multi-Region</h2>
+  <p class="sd-sum">Plan for losing a whole data centre or region. RPO is how much data you can lose; RTO is how long you can be down.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["dns","Global DNS / LB",400,50,"lb"],["pa","Region A app",200,190,"svc"],["pb","Region B app",600,190,"svc"],["da","Region A DB (primary)",200,320,"db"],["db","Region B DB (replica)",600,320,"db"]],"scenarios":[{"name":"Active-passive failover","steps":[["dns","pa","traffic","Region A serves all traffic."],["pa","da","writes",""],["da","db","async replication","Data replicates to region B continuously.","async"],["!","pa","down","Region A fails."],["!","da","down",""],["!","db","ok","Promote region B’s replica to primary. Writes not yet replicated are lost (RPO)."],["dns","pb","traffic","DNS or the global load balancer shifts traffic. Time to recover is the RTO.","ok"]]}]}</script></div>
+  <div class="table-wrap"><table><thead><tr><th>Strategy</th><th>RTO</th><th>RPO</th><th>Cost</th></tr></thead><tbody><tr><td>Backup and restore</td><td>Hours</td><td>Hours</td><td>Low</td></tr><tr><td>Pilot light</td><td>Tens of minutes</td><td>Minutes</td><td>Low–medium</td></tr><tr><td>Warm standby</td><td>Minutes</td><td>Seconds–minutes</td><td>Medium</td></tr><tr><td>Active-active</td><td>Near zero</td><td>Near zero</td><td>High, plus conflict handling</td></tr></tbody></table></div>
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Back up regularly and test restores.</li><li>Automate failover and practise it (game days).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Survives catastrophic failures.</li><li class="con">Cost and complexity rise sharply as RTO and RPO approach zero.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Match strategy to business impact; most products start with tested backups plus multi-AZ.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>A backup you have never restored is not a backup.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="observability">
+  <h2><a class="anchor" href="#observability" aria-hidden="true">#</a>Observability</h2>
+  <p class="sd-sum">Logs, metrics and traces explain what a distributed system is doing. Traces show where one request spent its time across services.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["gw","Gateway",110,190,"lb"],["ord","Order svc",340,90,"svc"],["pay","Payment svc",340,290,"svc"],["db","DB",580,90,"db"],["col","Collector (OTel)",580,290,"svc"],["ui","Dashboards / traces",760,190,"svc"]],"scenarios":[{"name":"One traced request","steps":[["gw","ord","trace-id=7f…","The gateway starts a trace and passes its ID in headers (W3C traceparent)."],["ord","db","span: query 12ms","Each service records spans with durations."],["ord","pay","span: charge 480ms","The slow span stands out.","err"],["ord","col","spans, metrics, logs","Everything is exported with the same trace ID.","async"],["pay","col","spans","","async"],["col","ui","store + query","Engineers jump from an alert, to metrics, to the trace, to the logs.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Metrics (RED: rate, errors, duration; USE: utilisation, saturation, errors) drive alerts.</li><li>Structured logs carry request and trace IDs.</li><li>Traces show cross-service latency.</li><li>SLOs and error budgets decide when to slow down releases.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Faster detection and diagnosis.</li><li class="con">Telemetry volume and cost; sampling decisions.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Every production system from day one.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention how you would know the system is broken before customers tell you.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/18-logging-monitoring-and-observability.html">Ch. 18: Logging, Monitoring and Observability</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="distributed.html"><small>← Previous</small><strong>Distributed Systems</strong></a>
+  <a class="pager-card next" href="architecture.html"><small>Next →</small><strong>Architecture Patterns</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#backoff">Timeouts, Retries, Backoff and Jitter</a></li><li><a href="#circuit-breaker">Circuit Breaker</a></li><li><a href="#bulkheads">Bulkheads, Backpressure and Load Shedding</a></li><li><a href="#deployments">Deployment Strategies</a></li><li><a href="#autoscaling">Autoscaling</a></li><li><a href="#disaster-recovery">Disaster Recovery and Multi-Region</a></li><li><a href="#observability">Observability</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

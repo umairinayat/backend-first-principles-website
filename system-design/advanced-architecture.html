@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Advanced: Architecture at Scale | System Design Visualized</title>
+<meta name="description" content="Event sourcing, TrueTime, retry storms, load shedding, multi-region active-active, cell-based architecture, CDC and chain replication.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Advanced: Architecture at Scale | System Design Visualized">
+<meta property="og:description" content="Event sourcing, TrueTime, retry storms, load shedding, multi-region active-active, cell-based architecture, CDC and chain replication.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class="active"><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Advanced: Architecture at Scale</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 18 of 20</div><h1>Advanced: Architecture at Scale</h1><p class="tagline">Event sourcing, TrueTime, retry storms, load shedding, multi-region active-active, cell-based architecture, CDC and chain replication.</p>
+<div class="chips"><a href="#event-sourcing">Event Sourcing and Snapshots</a><a href="#truetime">TrueTime and Commit Wait (Spanner)</a><a href="#retry-storms">Retry Storms and Retry Budgets</a><a href="#load-shedding">Load Shedding and Goodput</a><a href="#multi-region">Multi-Region Active-Active</a><a href="#cell-architecture">Cell-Based Architecture</a><a href="#cdc">Change Data Capture (CDC)</a><a href="#chain-replication">Chain Replication</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="event-sourcing">
+  <h2><a class="anchor" href="#event-sourcing" aria-hidden="true">#</a>Event Sourcing and Snapshots</h2>
+  <p class="sd-sum">Instead of storing the current state, store every change as an immutable event and compute the state by replaying them. You get a perfect audit trail and can answer &quot;what was the balance last Tuesday?&quot;.</p>
+  <div class="viz" data-viz="eventsource"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Commands are validated, then produce events (Deposited, Withdrew).</li><li>State = fold(events). Replay from the start or from a snapshot.</li><li>Projections (read models) are built by consuming events, often with CQRS.</li><li>Schema changes: version events and upcast old ones on read.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Audit log, time travel, rebuild new read models from history, natural fit with streams.</li><li class="con">More complex; replay cost (fixed by snapshots); eventual consistency of projections.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Ledgers, order lifecycles, collaborative apps, anything that needs history.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Events are facts in the past tense and are never edited; corrections are new events.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a></p>
+</section>
+<section class="sd-concept" id="truetime">
+  <h2><a class="anchor" href="#truetime" aria-hidden="true">#</a>TrueTime and Commit Wait (Spanner)</h2>
+  <p class="sd-sum">Clocks on different machines disagree. Google Spanner’s TrueTime returns an interval [earliest, latest] guaranteed to contain the real time. By waiting out the uncertainty before making a commit visible, Spanner gives globally ordered transactions.</p>
+  <div class="viz" data-viz="truetime"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>TT.now() = [t − ε, t + ε]; ε is a few milliseconds thanks to GPS and atomic clocks.</li><li>Pick commit timestamp s = TT.now().latest.</li><li>Commit wait: hold locks until TT.now().earliest &gt; s, about 2ε.</li><li>Any transaction that starts afterwards gets a larger timestamp: external consistency.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Strict serializability across the planet; lock-free consistent snapshot reads.</li><li class="con">Needs tight clock bounds (special hardware); every write pays ~2ε.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Spanner; CockroachDB and YugabyteDB use hybrid logical clocks with a similar idea and larger uncertainty.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>The lesson: you can trade latency for certainty when time itself is uncertain.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="retry-storms">
+  <h2><a class="anchor" href="#retry-storms" aria-hidden="true">#</a>Retry Storms and Retry Budgets</h2>
+  <p class="sd-sum">If every layer of a call chain retries 3 times, a failure at the bottom multiplies traffic: 3 layers × 3 attempts each is up to 27 calls to the struggling service. Retry budgets and retrying at only one layer stop the storm.</p>
+  <div class="viz" data-viz="retrystorm"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Amplification = (attempts per layer) ^ (layers that retry).</li><li>Retry budget: allow retries only up to, say, 10% of normal requests per client.</li><li>Retry at one layer (usually the edge or the caller nearest the user).</li><li>Combine with exponential backoff + jitter and circuit breakers.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Keeps a partial failure from becoming a full outage.</li><li class="con">Some requests that a retry would have saved will fail.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Every microservice architecture; gRPC and Envoy support retry budgets.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Many big outages were made worse by retries: name this before the interviewer does.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/16-error-handling-and-fault-tolerant-systems.html">Ch. 16: Error Handling and Fault-Tolerant Systems</a></p>
+</section>
+<section class="sd-concept" id="load-shedding">
+  <h2><a class="anchor" href="#load-shedding" aria-hidden="true">#</a>Load Shedding and Goodput</h2>
+  <p class="sd-sum">When requests arrive faster than you can serve them, a queue builds and every request waits, until they all time out and the server does useless work. Rejecting the excess early keeps &quot;goodput&quot; (successful requests) at full capacity.</p>
+  <div class="viz" data-viz="loadshed"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Without shedding: latency grows for everyone; responses arrive after the client gave up (wasted work).</li><li>Shed: reject immediately when the queue is too long or the request is too old (fast 503 with Retry-After).</li><li>Prioritise: shed low-priority traffic (prefetch, analytics) before checkout.</li><li>LIFO under overload serves fresh requests whose clients are still waiting.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Stable throughput and latency under overload.</li><li class="con">Some users get errors, deliberately.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> APIs, gateways, databases (admission control).</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Pair with autoscaling: shedding protects you during the minutes scaling takes.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/16-error-handling-and-fault-tolerant-systems.html">Ch. 16: Error Handling and Fault-Tolerant Systems</a> · <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a></p>
+</section>
+<section class="sd-concept" id="multi-region">
+  <h2><a class="anchor" href="#multi-region" aria-hidden="true">#</a>Multi-Region Active-Active</h2>
+  <p class="sd-sum">Running in several regions at once lowers latency and survives a region outage, but writes from different regions can conflict. Designs either route each user to a home region, or replicate and resolve conflicts.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["ue","User in Europe",80,90,"client"],["ua","User in Asia",80,290,"client"],["dns","Geo DNS / anycast",280,190,"lb"],["eu","Region EU (app + DB)",520,90,"svc"],["ap","Region Asia (app + DB)",520,290,"svc"],["rep","Async replication",740,190,"queue"]],"scenarios":[{"name":"Normal","steps":[["ue","dns","api.shop.com",""],["dns","eu","nearest healthy region","Low latency for everyone."],["ua","dns","api.shop.com",""],["dns","ap","nearest",""],["eu","rep","changes","Replication between regions is asynchronous (synchronous would add 100+ ms to every write).","async"],["rep","ap","apply","Conflicting writes are avoided by giving each user a home region, or resolved with last-writer-wins / CRDTs.","async"]]},{"name":"Region outage","steps":[["!","eu","down","EU region fails."],["ue","dns","api.shop.com",""],["dns","ap","failover to Asia","Health checks remove EU from DNS."],["ap","ue","served (higher latency)","Writes not yet replicated from EU may be lost or delayed: that is the RPO trade-off.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Home-region routing: each user’s data is written in one region, read anywhere.</li><li>Global consensus databases (Spanner, CockroachDB) give strong consistency at a latency cost.</li><li>Conflict-free data types or last-writer-wins for replicated writes.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Low latency worldwide; survives a region loss.</li><li class="con">Conflicts, data residency laws, cost, operational complexity.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Global consumer apps, payments with regional failover.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>State RPO and RTO explicitly for the region-failure case.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="cell-architecture">
+  <h2><a class="anchor" href="#cell-architecture" aria-hidden="true">#</a>Cell-Based Architecture</h2>
+  <p class="sd-sum">Split the whole system into independent copies called cells, each serving a slice of customers. A bad deploy, overload or poison request can only break one cell, so the blast radius is a fraction of users.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["u","Customers",80,190,"client"],["router","Thin cell router",290,190,"lb"],["map","Customer → cell map",290,40,"db"],["c1","Cell 1 (full stack)",540,70,"svc"],["c2","Cell 2 (full stack)",540,190,"svc"],["c3","Cell 3 (full stack)",540,310,"svc"]],"scenarios":[{"name":"Contain a failure","steps":[["u","router","request (customer 812)",""],["router","map","which cell?","The router is deliberately simple so it rarely fails."],["router","c2","route to cell 2",""],["!","c3","down","A bad deploy breaks cell 3."],["router","c1","other customers unaffected","Only the customers in cell 3 (~1/3, or 1/100 with more cells) see errors. Deploys go cell by cell.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Each cell has its own app servers, databases and queues, with a fixed maximum size.</li><li>Grow by adding cells, not by growing cells.</li><li>Migrate customers between cells for balance.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Small blast radius; predictable scaling; safe deploys.</li><li class="con">Cross-cell features (global search, analytics) need separate systems; more infrastructure.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> AWS services, Slack, DoorDash and other large SaaS platforms.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Shuffle sharding is a related trick: give each customer a random small set of servers so two customers rarely share all of them.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a> · <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="cdc">
+  <h2><a class="anchor" href="#cdc" aria-hidden="true">#</a>Change Data Capture (CDC)</h2>
+  <p class="sd-sum">CDC streams every insert, update and delete from a database’s log to other systems, so search indexes, caches and warehouses stay in sync without dual writes from the application.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["app","App",80,190,"svc"],["db","Postgres (WAL)",290,190,"db"],["dbz","Debezium connector",500,190,"svc"],["k","Kafka topics",700,190,"queue"],["es","Search index",700,50,"db"],["c","Cache invalidator",700,330,"cache"]],"scenarios":[{"name":"Stream a change","steps":[["app","db","UPDATE products SET price = 499","The app writes only to its database."],["db","dbz","read from write-ahead log","Logical replication slot: reads committed changes in order, with no extra load from queries."],["dbz","k","event {before, after}","Keyed by primary key, so changes to one row stay ordered."],["k","es","update search doc","","async"],["k","c","invalidate product:42","","async"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Log-based CDC (WAL/binlog) captures every committed change with low overhead.</li><li>Initial snapshot + streaming changes for new consumers.</li><li>Pairs with the outbox pattern for publishing domain events.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">No dual-write inconsistency; near real-time sync.</li><li class="con">Exposes internal schema to consumers; schema changes need care.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Search indexing, cache invalidation, data warehouses, microservice data sharing.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>CDC solves the &quot;write to DB and Kafka atomically&quot; problem without 2PC.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a> · <a href="../chapters/14-task-queues-and-background-jobs.html">Ch. 14: Task Queues and Background Jobs</a></p>
+</section>
+<section class="sd-concept" id="chain-replication">
+  <h2><a class="anchor" href="#chain-replication" aria-hidden="true">#</a>Chain Replication</h2>
+  <p class="sd-sum">Replicas form a chain: writes enter at the head and flow down; the tail acknowledges and serves reads. Every acknowledged write is on all replicas, giving strong consistency with simple logic.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["c","Client",80,190,"client"],["h","Head",300,190,"db"],["m","Middle",500,190,"db"],["t","Tail",700,190,"db"],["cfg","Config master (Raft)",500,40,"lb"]],"scenarios":[{"name":"Write and read","steps":[["c","h","write x = 5",""],["h","m","forward",""],["m","t","forward",""],["t","c","ack","Once the tail has it, every replica has it.","ok"],["c","t","read x","Reads from the tail always see acknowledged writes."],["t","c","5","","ok"]]},{"name":"Middle fails","steps":[["!","m","down",""],["cfg","h","new chain: head → tail","A separate consensus service manages membership."],["h","t","resend writes not yet at tail","","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Head orders writes; tail serves reads; failures are handled by relinking the chain.</li><li>CRAQ lets any replica serve clean reads to spread read load.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Strong consistency, high write throughput, simple recovery.</li><li class="con">Write latency grows with chain length; tail is a read hotspot (fixed by CRAQ).</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Storage systems that need strong consistency with simple recovery (e.g. Hibari, and CRAQ-based designs).</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Compare with quorum replication: chain = all replicas in sequence; quorum = majority in parallel.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="advanced-ai.html"><small>← Previous</small><strong>Advanced: AI Infrastructure</strong></a>
+  <a class="pager-card next" href="databases-at-scale.html"><small>Next →</small><strong>Advanced: Databases at Scale</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#event-sourcing">Event Sourcing and Snapshots</a></li><li><a href="#truetime">TrueTime and Commit Wait (Spanner)</a></li><li><a href="#retry-storms">Retry Storms and Retry Budgets</a></li><li><a href="#load-shedding">Load Shedding and Goodput</a></li><li><a href="#multi-region">Multi-Region Active-Active</a></li><li><a href="#cell-architecture">Cell-Based Architecture</a></li><li><a href="#cdc">Change Data Capture (CDC)</a></li><li><a href="#chain-replication">Chain Replication</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

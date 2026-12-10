@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fundamentals | System Design Visualized</title>
+<meta name="description" content="The vocabulary and numbers every design starts from.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Fundamentals | System Design Visualized">
+<meta property="og:description" content="The vocabulary and numbers every design starts from.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class="active"><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Fundamentals</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 1 of 20</div><h1>Fundamentals</h1><p class="tagline">The vocabulary and numbers every design starts from.</p>
+<div class="chips"><a href="#request-lifecycle">The Life of a Request</a><a href="#dns">DNS Resolution</a><a href="#latency-numbers">Latency Numbers</a><a href="#estimation">Back-of-the-Envelope Estimation</a><a href="#scaling">Vertical vs Horizontal Scaling</a><a href="#availability">Availability and the Nines</a><a href="#cap">CAP Theorem</a><a href="#consistency-models">Consistency Models</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="request-lifecycle">
+  <h2><a class="anchor" href="#request-lifecycle" aria-hidden="true">#</a>The Life of a Request</h2>
+  <p class="sd-sum">Every system design is an elaboration of one picture: a client resolves a name, reaches a load balancer, an application server does work against caches and databases, and a response flows back. Learn this path and every later concept is a box you add to it.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["user","Browser",70,180,"client"],["dns","DNS",230,60,"svc"],["lb","Load balancer",260,220,"lb"],["app","App server",450,220,"svc"],["cache","Redis cache",650,110,"cache"],["db","Postgres",650,300,"db"]],"scenarios":[{"name":"Cache miss","steps":[["user","dns","api.shop.com?","The browser asks DNS for the IP of the domain."],["dns","user","203.0.113.7","DNS answers with the load balancer’s address (often cached for minutes)."],["user","lb","GET /products/42","HTTPS request travels to the load balancer, which terminates TLS."],["lb","app","forward","The load balancer picks a healthy, stateless app instance."],["app","cache","GET product:42","Cache-aside: check Redis first."],["cache","app","miss","Not cached yet.","err"],["app","db","SELECT …","Fall back to the database, using an index."],["db","app","row","The row comes back in a few milliseconds."],["app","cache","SET (TTL 60s)","Populate the cache for the next reader.","async"],["app","lb","200 JSON","Serialize and respond."],["lb","user","200 JSON","The browser renders the product.","ok"]]},{"name":"Cache hit","steps":[["user","lb","GET /products/42","The DNS answer is cached by the browser and OS, so we go straight to the load balancer."],["lb","app","forward","Any instance will do: state lives outside the servers."],["app","cache","GET product:42","Check the cache."],["cache","app","hit","Served from memory in under a millisecond; the database is never touched.","ok"],["app","lb","200 JSON","Respond."],["lb","user","200 JSON","Fast path complete.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>DNS maps a name to an IP; answers are cached at many levels.</li><li>A load balancer spreads requests across identical, stateless servers.</li><li>The app reads from a cache first and falls back to the database.</li><li>Each hop adds latency, and each component can fail independently.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Simple mental model that scales to any architecture.</li><li class="pro">Each layer can be scaled and replaced independently.</li><li class="con">Every added layer is another thing to monitor and another failure point.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Draw this first in every design discussion, then add boxes only when a requirement demands them.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>In interviews, narrate this path before diving into components. It shows you understand where latency and failures come from.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html">Ch. 2: What Is a Backend, and Why Do We Need One?</a> · <a href="../chapters/05-understanding-http-for-backend-engineers.html">Ch. 5: Understanding HTTP for Backend Engineers</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="dns">
+  <h2><a class="anchor" href="#dns" aria-hidden="true">#</a>DNS Resolution</h2>
+  <p class="sd-sum">The Domain Name System turns names into IP addresses through a hierarchy of servers. Caching at every level makes it fast; TTLs decide how quickly changes propagate.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["b","Browser / OS",80,190,"client"],["r","Recursive resolver",300,190,"svc"],["root","Root server",560,60,"svc"],["tld",".com TLD",640,190,"svc"],["auth","Authoritative NS",560,320,"svc"]],"scenarios":[{"name":"Cold lookup","steps":[["b","r","shop.com?","Browser and OS caches miss; the stub resolver asks a recursive resolver (your ISP, 1.1.1.1, 8.8.8.8)."],["r","root","shop.com?","The resolver starts at a root server."],["root","r","ask .com","Root servers only know who runs each top-level domain."],["r","tld","shop.com?","Ask the .com TLD servers."],["tld","r","ask ns1.shop.com","The TLD knows which name servers are authoritative for shop.com."],["r","auth","shop.com A?","Ask the authoritative server."],["auth","r","203.0.113.7 TTL 300","The final answer, with a time-to-live."],["r","b","203.0.113.7","The resolver caches it for 300 s and answers the browser.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Records: A/AAAA (IPv4/IPv6), CNAME (alias), MX (mail), TXT (verification), NS (delegation).</li><li>Recursive resolvers do the walking; authoritative servers hold the truth.</li><li>TTL controls cache lifetime: low TTLs allow fast failover, high TTLs reduce lookups.</li><li>GeoDNS and latency-based routing return different IPs to different users.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Massively cached and distributed.</li><li class="pro">Cheap global traffic steering (GeoDNS, weighted records).</li><li class="con">Changes are slow to propagate when TTLs are long.</li><li class="con">Clients may ignore TTLs and cache stale answers.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Use DNS for coarse routing between regions; use load balancers for fine-grained routing within one.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Lower TTLs a day before a planned migration so the switch propagates quickly.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html">Ch. 2: What Is a Backend, and Why Do We Need One?</a></p>
+</section>
+<section class="sd-concept" id="latency-numbers">
+  <h2><a class="anchor" href="#latency-numbers" aria-hidden="true">#</a>Latency Numbers</h2>
+  <p class="sd-sum">Good designs come from knowing orders of magnitude. Memory is roughly a thousand times faster than an SSD read, which is far faster than a cross-continent round trip. The bars use a logarithmic scale.</p>
+  <div class="viz" data-viz="latency"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Memory access is about 100 ns; an SSD random read about 100 µs; a same-datacenter round trip about 0.5 ms.</li><li>Crossing an ocean costs ~100–150 ms, and no optimisation beats the speed of light.</li><li>Sequential reads are far faster than random reads on every medium.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Lets you reject impossible designs in seconds.</li><li class="con">Exact numbers change with hardware; remember the ratios, not the digits.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Whenever you are deciding whether a cache, a CDN, batching or co-location is worth it.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Say &quot;this is a cross-region call, so at least ~100 ms&quot; out loud; interviewers listen for this kind of reasoning.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="estimation">
+  <h2><a class="anchor" href="#estimation" aria-hidden="true">#</a>Back-of-the-Envelope Estimation</h2>
+  <p class="sd-sum">Before choosing components, estimate traffic, storage and bandwidth. A day has about 86,400 seconds (round to 100k), so 1 million requests per day is roughly 12 per second.</p>
+  <div class="viz" data-viz="estimate"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>QPS = daily actions ÷ 86,400; peak is often 2–10× the average.</li><li>Storage = writes per day × object size × retention.</li><li>Bandwidth = QPS × response size.</li><li>Read-heavy systems want caches and replicas; write-heavy ones want partitioning and queues.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Turns vague requirements into concrete constraints.</li><li class="con">Garbage in, garbage out: state your assumptions clearly.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> At the start of every design, right after clarifying requirements.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Round aggressively and keep units visible. Interviewers care about the method, not the third decimal.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a></p>
+</section>
+<section class="sd-concept" id="scaling">
+  <h2><a class="anchor" href="#scaling" aria-hidden="true">#</a>Vertical vs Horizontal Scaling</h2>
+  <p class="sd-sum">Scale up by buying a bigger machine, or scale out by adding more machines behind a load balancer. Scaling out removes the ceiling but requires stateless servers.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["u","Users",80,190,"client"],["big","One big server",330,190,"svc"],["lb","Load balancer",330,70,"lb"],["s1","Server 1",600,60,"svc"],["s2","Server 2",600,190,"svc"],["s3","Server 3",600,320,"svc"],["r","Redis (sessions)",330,320,"cache"]],"scenarios":[{"name":"Scale up","steps":[["u","big","traffic","All traffic goes to a single machine. Simple: no coordination."],["!","big","hot","Load grows; you buy more CPU and RAM. Each upgrade costs more and usually needs downtime."],["!","big","down","Eventually you hit the largest machine available, and it is a single point of failure."]]},{"name":"Scale out","steps":[["u","lb","traffic","Traffic arrives at a load balancer."],["lb","s1","req","Requests spread across identical instances."],["lb","s2","req",""],["lb","s3","req",""],["s2","r","session?","Session state lives in Redis, so any instance can serve any user.","async"],["!","s3","down","An instance dies: health checks remove it, and the others carry on."],["lb","s1","req","Need more capacity? Add instances; there is no hard ceiling.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Vertical: more CPU, RAM, faster disks on one machine.</li><li>Horizontal: more machines, a load balancer, and shared state outside the servers.</li><li>Databases scale out with replicas (reads) and sharding (writes).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Vertical: no code changes, no distributed-systems problems.</li><li class="pro">Horizontal: no ceiling, built-in redundancy, scale in small steps.</li><li class="con">Vertical: hard limit, single point of failure, expensive top end.</li><li class="con">Horizontal: needs statelessness, more moving parts, harder debugging.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Scale up first while it is cheap; scale out when you need redundancy or pass the biggest affordable machine.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention that application servers scale out easily but the database is the hard part.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="availability">
+  <h2><a class="anchor" href="#availability" aria-hidden="true">#</a>Availability and the Nines</h2>
+  <p class="sd-sum">Availability is the share of time a system works. Each extra nine allows ten times less downtime. Components in series multiply their availabilities; redundant components in parallel multiply their failure probabilities.</p>
+  <div class="viz" data-viz="nines"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>99.9% allows ~8.8 hours of downtime a year; 99.99% allows ~53 minutes.</li><li>Series: A = A₁ × A₂ × …, so every dependency lowers the total.</li><li>Parallel: A = 1 − (1 − a)ⁿ, so redundancy raises it.</li><li>SLIs measure, SLOs set targets, SLAs are contracts with penalties.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Gives reliability work a number and a budget.</li><li class="con">Extra nines cost exponentially more in engineering and money.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> When setting SLOs, choosing redundancy, or deciding whether a dependency is acceptable.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Point out that a 99.99% service calling five 99.9% dependencies in series cannot itself be 99.99%.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="cap">
+  <h2><a class="anchor" href="#cap" aria-hidden="true">#</a>CAP Theorem</h2>
+  <p class="sd-sum">When a network partition separates nodes, a distributed system must choose: refuse some requests to stay consistent (CP), or keep answering and risk stale data (AP). Without a partition, you can have both.</p>
+  <div class="viz" data-viz="cap"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>C: every read sees the latest write or an error.</li><li>A: every request to a live node gets a response.</li><li>P: the system keeps working despite lost messages between nodes; in real networks this is not optional.</li><li>PACELC extends it: Else (no partition) you trade Latency against Consistency.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Forces an explicit decision about failure behaviour.</li><li class="con">Oversimplified: real systems tune consistency per operation and per read.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> CP for balances, inventory, locks, leader election; AP for feeds, likes, caches, shopping carts.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Never say &quot;we choose CA&quot;. Partitions happen; the real choice is what to do during one.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="consistency-models">
+  <h2><a class="anchor" href="#consistency-models" aria-hidden="true">#</a>Consistency Models</h2>
+  <p class="sd-sum">Consistency is a spectrum, not a switch. Stronger models are easier to program against but cost latency and availability.</p>
+  
+  <div class="table-wrap"><table><thead><tr><th>Model</th><th>Guarantee</th><th>Example</th></tr></thead><tbody><tr><td>Linearizable (strong)</td><td>Reads see the most recent completed write, as if there were one copy</td><td>etcd, Spanner, a single Postgres primary</td></tr><tr><td>Sequential</td><td>All nodes see operations in the same order</td><td>Some replicated logs</td></tr><tr><td>Causal</td><td>Causally related writes are seen in order</td><td>Comment appears after the post it replies to</td></tr><tr><td>Read-your-writes</td><td>You always see your own updates</td><td>Read from the primary after you write</td></tr><tr><td>Monotonic reads</td><td>You never see time go backwards</td><td>Stick a user to one replica</td></tr><tr><td>Eventual</td><td>Replicas converge if writes stop</td><td>DNS, DynamoDB default reads, CDN caches</td></tr></tbody></table></div>
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Pick the weakest model your feature can tolerate.</li><li>Session guarantees (read-your-writes, monotonic reads) fix most user-visible anomalies cheaply.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Weaker models give lower latency and higher availability.</li><li class="con">Weaker models push complexity into application code.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Money and inventory need strong consistency; social counters and feeds rarely do.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Name the anomaly you are preventing (&quot;a user edits their profile and sees the old name&quot;) rather than the model in the abstract.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/12-databases-with-postgres.html">Ch. 12: Databases with Postgres</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="index.html"><small>← Back</small><strong>System design overview</strong></a>
+  <a class="pager-card next" href="edge.html"><small>Next →</small><strong>Networking and the Edge</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#request-lifecycle">The Life of a Request</a></li><li><a href="#dns">DNS Resolution</a></li><li><a href="#latency-numbers">Latency Numbers</a></li><li><a href="#estimation">Back-of-the-Envelope Estimation</a></li><li><a href="#scaling">Vertical vs Horizontal Scaling</a></li><li><a href="#availability">Availability and the Nines</a></li><li><a href="#cap">CAP Theorem</a></li><li><a href="#consistency-models">Consistency Models</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

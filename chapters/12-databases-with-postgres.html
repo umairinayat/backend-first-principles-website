@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 12: Databases with Postgres | Backend Engineering from First Principles</title>
+<meta name="description" content="In which we learn why databases exist, choose Postgres and its data types with care, version our schema with migrations, design a real project-management schema with every kind of relationship, write the queries our APIs need, and make them fast with triggers and indexes.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Chapter 12: Databases with Postgres | Backend Engineering from First Principles">
+<meta property="og:description" content="In which we learn why databases exist, choose Postgres and its data types with care, version our schema with migrations, design a real project-management schema with every kind of relationship, write the queries our APIs need, and make them fast with triggers and indexes.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="chapter" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" open>
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class="active"><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" >
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="../modules/module-3-apis-and-data.html">Module 3: API Design and Data</a> / <span>Chapter 12</span></nav>
+<header class="chapter-head">
+  <div class="eyebrow">Chapter Twelve</div>
+  <h1>Databases <span>with Postgres</span></h1>
+  <blockquote class="epigraph"><p>“Databases touch almost every line of a backend. Master them.”</p><cite>— from this chapter</cite></blockquote>
+  <p class="blurb">In which we learn why databases exist, choose Postgres and its data types with care, version our schema with migrations, design a real project-management schema with every kind of relationship, write the queries our APIs need, and make them fast with triggers and indexes.</p>
+  <div class="meta"><span>⏱ 22 min read</span><span>▤ 25 sections</span><button class="mark-done" data-ch="12" type="button">Mark as complete</button></div>
+</header>
+<article class="prose">
+<h2 id="why-databases-exist"><a class="anchor" href="#why-databases-exist" aria-hidden="true">#</a>Why Databases Exist</h2>
+<p>Working with databases is one of the <strong>most important</strong> and <strong>most frequent</strong> things you will do as a backend engineer, so understanding the concepts around them is crucial to being good at your job. Let’s start with the most basic question: <strong>why do we need databases at all?</strong></p>
+<p>The answer is <strong>persistence</strong>: storing data so that it <strong>survives after the program stops</strong>, across sessions, across time, and across physical locations. Think of a <strong>to-do app</strong>. You add tasks and check some off. You close the app, come back the next day, and everything is exactly as you left it. That is persistence: the information is there, in the expected state, even after a considerable amount of time has passed. Without it, you would lose all your progress every time you closed the app.</p>
+<h2 id="what-counts-as-a-database"><a class="anchor" href="#what-counts-as-a-database" aria-hidden="true">#</a>What Counts as a Database?</h2>
+<p>The word "database" is <strong>surprisingly broad</strong>. Any <strong>structured storage</strong> can be called a database: the <strong>contact list</strong> on your phone; a browser’s <strong>localStorage</strong> (open the dev tools on a site like Excalidraw and you will see key–value entries stored there), its <strong>sessionStorage</strong>, and its <strong>cookies</strong>. Even a <strong>plain text file</strong> of notes qualifies.</p>
+<p>What they have in common is a <strong>persistent system offering CRUD</strong>: create, read, update, delete. But in a backend context, when we say "database," we mean a <strong>disk-based database</strong>: one that stores data on a hard disk or SSD.</p>
+<h2 id="disk-and-ram"><a class="anchor" href="#disk-and-ram" aria-hidden="true">#</a>Disk and RAM</h2>
+<figure class="diagram"><img src="../assets/img/ch12_ram_disk.png" alt="Figure 12.1 — Two kinds of storage" loading="lazy"><figcaption>Figure 12.1 — Two kinds of storage</figcaption></figure>
+<p><strong>RAM</strong> (primary, or main, memory) is <strong>very fast</strong>, but it is <strong>costly</strong> and limited; typical machines have 8, 16 or 32 GB, and high-end ones 64 or 128. <strong>Disk</strong> (secondary storage: HDDs and SSDs) is relatively <strong>slow</strong>, because of how data is stored and fetched, but it is <strong>cheap</strong>, so we get 512 GB, 1 TB, 2 TB and more.</p>
+<p>So <strong>caches</strong> like Redis use <strong>RAM</strong> for speed, and traditional databases like <strong>Postgres</strong> and <strong>MongoDB</strong> store data on <strong>disk</strong>, because they need space and can trade some speed for it. How databases store data internally is a deep topic of its own and out of scope here. At the application level, just remember: <strong>caches live in RAM, databases live on disk</strong>.</p>
+<h2 id="the-dbms"><a class="anchor" href="#the-dbms" aria-hidden="true">#</a>The DBMS</h2>
+<p>Storing data isn’t enough. You need <strong>efficient</strong> ways to retrieve, change and delete it, across hundreds or thousands of gigabytes. That is the job of a <strong>database management system (DBMS)</strong>.</p>
+<figure class="diagram"><img src="../assets/img/ch12_dbms.png" alt="Figure 12.2 — What a database management system does" loading="lazy"><figcaption>Figure 12.2 — What a database management system does</figcaption></figure>
+<ol><li><strong>Data organisation</strong>: arranging data so that CRUD operations stay efficient.</li><li><strong>Access</strong>: providing those CRUD operations.</li><li><strong>Integrity</strong>: keeping data <strong>accurate, valid and consistent</strong>. In an e-commerce database, a <code>payment_amount</code> column must accept only numbers; trying to insert the string "something" must fail.</li><li><strong>Security</strong>: protecting data from unauthorised access, through users and roles.</li></ol>
+<p>A DBMS also handles scaling, load balancing and much more.</p>
+<h2 id="why-not-just-use-text-files"><a class="anchor" href="#why-not-just-use-text-files" aria-hidden="true">#</a>Why Not Just Use Text Files?</h2>
+<p>If a text file can be a database, why not store everything in files? Three reasons.</p>
+<h3 id="1-parsing">1. Parsing</h3>
+<p>To find one customer, you would write application code to read the file, split it into lines, and compare fields one by one. That is <strong>slow</strong> (especially in languages like JavaScript, Ruby or Python, compared with something like Rust) and <strong>error-prone</strong>: you risk corrupting data or returning the wrong information.</p>
+<h3 id="2-no-structure">2. No structure</h3>
+<p>A text file can’t enforce formats such as "this field must be a number," so there is no consistency.</p>
+<h3 id="3-concurrency">3. Concurrency</h3>
+<p>Two people read <code>amount = 40</code> at the same moment. One adds 20 and saves 60; the other subtracts 20 and saves 20. Whoever saves <strong>last</strong> wins, and the result is <strong>unpredictable</strong>. A text file has no mechanism for managing concurrent changes.</p>
+<figure class="diagram"><img src="../assets/img/ch12_race.png" alt="Figure 12.3 — A lost update" loading="lazy"><figcaption>Figure 12.3 — A lost update</figcaption></figure>
+<h2 id="relational-and-non-relational"><a class="anchor" href="#relational-and-non-relational" aria-hidden="true">#</a>Relational and Non-Relational</h2>
+<figure class="diagram"><img src="../assets/img/ch12_rel_doc.png" alt="Figure 12.4 — Two ways to organise the same data" loading="lazy"><figcaption>Figure 12.4 — Two ways to organise the same data</figcaption></figure>
+<h3 id="relational-databases">Relational databases</h3>
+<p>They organise data in <strong>tables</strong>, with <strong>rows and columns</strong>, and express relationships through <strong>foreign keys</strong>. They have a <strong>predefined, strict schema</strong>: you decide the columns and their types up front. The benefit is <strong>data integrity</strong>: you can always rely on the types and the relationships. You query them with <strong>SQL (Structured Query Language)</strong>. Examples: <strong>MySQL</strong>, <strong>Postgres</strong>, <strong>SQL Server</strong>, <strong>SQLite</strong>.</p>
+<h3 id="non-relational-databases-nosql">Non-relational databases (NoSQL)</h3>
+<p>In <strong>MongoDB</strong>, for example, a table becomes a <strong>collection</strong> and a row becomes a <strong>document</strong>. There is <strong>no enforced schema</strong>, so each document can have a different shape. The advantage is <strong>flexibility</strong>, which is great for <strong>prototyping</strong> and moving fast. The disadvantage is weaker <strong>integrity</strong>: the rules have to live in <strong>application code</strong>, which changes often and is error-prone.</p>
+<h3 id="choosing-by-use-case">Choosing by use case</h3>
+<ul><li>A <strong>CRM</strong> (customer relationship management system) needs accurate, consistent data on customers, contacts and sales opportunities, with complex queries and relationships. That calls for a <strong>relational</strong> database such as Postgres.</li><li>A <strong>CMS</strong> (content management system, like <strong>Sanity</strong>) stores blog articles full of images, code blocks and YouTube embeds: unstructured content of unknown shape. A <strong>non-relational</strong> database makes sense there.</li></ul>
+<h2 id="why-postgres"><a class="anchor" href="#why-postgres" aria-hidden="true">#</a>Why Postgres?</h2>
+<ol><li><strong>Open source and free</strong>: companies can host it themselves.</li><li><strong>Compliant with the SQL standard</strong>: your queries are portable; moving to MySQL needs only minor changes.</li><li><strong>Extensible</strong>: its documentation runs to about <strong>1,400 pages</strong>, it covers almost every SaaS use case, and it has a strong <strong>extension</strong> system.</li><li><strong>Reliable and scalable.</strong></li><li><strong>Excellent JSON support</strong>: JSON types with indexing and querying, so you don’t need a separate NoSQL database just for dynamic data. The CMS content above could live in a JSON column.</li></ol>
+<p>My view: Postgres should be your <strong>first choice</strong> in pretty much every project. You will find articles claiming MySQL is faster for this or that. Unless you are serving <strong>millions of users</strong> and optimising one specific bottleneck, it doesn’t matter.</p>
+<aside class="note"><div class="note-title">Before you continue</div><p>I am skipping SQL and Postgres basics: CREATE TABLE, SELECT, ORDER BY, GROUP BY and so on. If they are new to you, take any free course (they range from one to twenty hours), then come back. Here we focus on the parts that matter for backend work. In the demos I use <strong>TablePlus</strong>, a modern database GUI I use every day.</p></aside>
+<h2 id="postgres-data-types"><a class="anchor" href="#postgres-data-types" aria-hidden="true">#</a>Postgres Data Types</h2>
+<h3 id="integers-and-serials">Integers and serials</h3>
+<ul><li><strong>SERIAL</strong>: an auto-incrementing integer. Leave the ID out when inserting, and it counts up: 1, 2, 3…</li><li><strong>BIGSERIAL</strong>: the same, with more capacity. Common for integer primary keys in production.</li><li><strong>SMALLINT</strong>, <strong>INTEGER</strong>, <strong>BIGINT</strong>: integers of increasing capacity.</li></ul>
+<p>A <strong>primary key</strong> is a unique field that identifies a row.</p>
+<h3 id="exact-numbers-and-floating-point">Exact numbers and floating point</h3>
+<p><strong>DECIMAL</strong> and <strong>NUMERIC</strong> (Postgres treats them as identical) store exact values. <code>DECIMAL(10, 2)</code> holds up to <strong>ten digits in total</strong>, exactly <strong>two of them after the decimal point</strong>, such as <code>12345678.90</code>. <strong>REAL</strong>, <strong>DOUBLE PRECISION</strong> and <strong>FLOAT</strong> are floating-point types, stored differently, and may vary slightly between systems.</p>
+<p>The rule: use <strong>DECIMAL when accuracy matters</strong>, for example a <strong>price</strong> that feeds into many calculations. Use <strong>floats</strong> when tiny discrepancies don’t matter, such as an area of <code>567.8987</code>. Floats are <strong>faster</strong> to store and compute with, which is why scientific computing prefers them.</p>
+<h3 id="strings">Strings</h3>
+<ul><li><strong>CHAR(n)</strong>: fixed length. <code>CHAR(10)</code> storing <code>ab</code> pads it with eight spaces.</li><li><strong>VARCHAR(n)</strong>: variable length up to <code>n</code>; it stores the actual length, and exceeding <code>n</code> is an error.</li><li><strong>TEXT</strong>: variable length with no declared limit (the practical limit is very large).</li></ul>
+<p>My guidance: <strong>never use CHAR</strong> unless every value has exactly the same length, like two-letter weekday codes (<code>Mo</code>, <code>Tu</code>) in a <code>CHAR(2)</code>. And between VARCHAR and TEXT, <strong>always use TEXT</strong>. That is my opinion, and it is backed by the <strong>Postgres documentation</strong>, which recommends it: there is essentially <strong>no performance difference</strong>, and TEXT <strong>can be indexed</strong>. The common misconceptions come from MySQL, SQL Server and SQLite conventions.</p>
+<p><code>VARCHAR(255)</code> is a <strong>MySQL</strong> habit. In Postgres the number 255 has <strong>no special meaning</strong>, and it misleads newcomers into thinking it does. Worse, if you later need longer values, a VARCHAR limit forces a <strong>risky migration</strong>. Use TEXT, and <strong>enforce lengths in application code</strong>. Backend engineers reach the database through <strong>drivers</strong>, and we have an application layer for validation, unlike data analysts who write SQL directly.</p>
+<h3 id="other-types">Other types</h3>
+<div class="table-wrap"><table><thead><tr><th>Type</th><th>Stores</th><th>Notes</th></tr></thead><tbody><tr><td>BOOLEAN</td><td>true / false</td><td></td></tr><tr><td>DATE, TIME</td><td>a date; a time (hh:mm:ss)</td><td></td></tr><tr><td>TIMESTAMP</td><td>date and time</td><td></td></tr><tr><td>TIMESTAMPTZ</td><td>date and time <strong>with time zone</strong></td><td>Use this for created_at and updated_at</td></tr><tr><td>INTERVAL</td><td>a duration: 10 days, 1 week</td><td></td></tr><tr><td>UUID</td><td>a universally unique ID</td><td>Popular for primary keys: URL-friendly and unique; native in Postgres</td></tr><tr><td>JSON / JSONB</td><td>JSON documents</td><td>JSON stores plain text; <strong>JSONB</strong> stores a parsed binary form that is efficient to query. <strong>Use JSONB.</strong> (Postgres-specific.)</td></tr><tr><td>Arrays</td><td>a list of any type</td><td></td></tr></tbody></table></div>
+<p>Postgres also has types for network and MAC addresses, geometric points and XML, but you will rarely need them.</p>
+<h2 id="migrations"><a class="anchor" href="#migrations" aria-hidden="true">#</a>Migrations</h2>
+<p>In production, you don’t open a GUI and run ad-hoc SQL. If you did, there would be <strong>no record</strong> of what changed, when, or by whom, and no version control of the database’s state.</p>
+<p>Instead we use <strong>migrations</strong>: files such as <code>db/migrations/1.sql</code>, <code>2.sql</code> (or prefixed with timestamps), each containing plain SQL, like <code>CREATE TABLE</code>, <code>CREATE INDEX</code> or <code>DROP TABLE</code>. A <strong>command-line tool</strong> such as <strong>dbmate</strong> or <strong>golang-migrate</strong> runs them <strong>in order</strong> against the configured database.</p>
+<ul><li><strong>Up migrations</strong> contain the changes: creating tables, enum types, indexes.</li><li><strong>Down migrations</strong> <strong>revert</strong> those changes, so you can <strong>roll back</strong> to a previous version if something breaks. (Some modern approaches skip down migrations, but they are the standard.)</li></ul>
+<p>Tools like dbmate split one file into a <code>-- migrate:up</code> section and a <code>-- migrate:down</code> section. The tool records which migrations have run in a table, such as <strong>schema_migrations</strong> with a <code>version</code> column, so it only runs new ones. (Re-running an old one would fail: "table already exists.")</p>
+<figure class="diagram"><img src="../assets/img/ch12_migrations.png" alt="Figure 12.5 — Migrations and the table that tracks them" loading="lazy"><figcaption>Figure 12.5 — Migrations and the table that tracks them</figcaption></figure>
+<p>The two benefits: you <strong>track changes over time</strong>, because migrations live with your code in <strong>Git</strong>; and you can <strong>roll back</strong>. With dbmate, you put a <code>DATABASE_URL</code> in your <code>.env</code> file; <code>dbmate new create_users_table</code> creates a timestamped file in <code>db/migrations</code>; and <code>dbmate up</code> applies everything pending.</p>
+<div class="ornament" aria-hidden="true">❦</div>
+<h2 id="designing-the-schema"><a class="anchor" href="#designing-the-schema" aria-hidden="true">#</a>Designing the Schema</h2>
+<p>Let’s continue with the <strong>project-management platform</strong> from the REST chapter and design its database.</p>
+<figure class="diagram"><img src="../assets/img/ch12_schema.png" alt="Figure 12.6 — The project-management schema" loading="lazy"><figcaption>Figure 12.6 — The project-management schema</figcaption></figure>
+<h3 id="enums">Enums</h3>
+<figure class="code"><div class="code-bar"><span>Enum types</span><button class="copy" type="button">Copy</button></div><pre><code>CREATE TYPE project_status AS ENUM
+  ('active', 'completed', 'archived');
+CREATE TYPE task_status AS ENUM
+  ('pending', 'in_progress', 'completed', 'cancelled');
+CREATE TYPE member_role AS ENUM
+  ('owner', 'admin', 'member');</code></pre></figure>
+<p>Why enums instead of plain TEXT? First, <strong>data integrity</strong>: inserting any other value fails <strong>at the database level</strong>, not just in your app. Second, and more important, <strong>documentation</strong>: anyone reading the migrations, whether debugging or onboarding, sees the allowed values at a glance instead of hunting through application code.</p>
+<h3 id="the-users-table">The users table</h3>
+<figure class="code"><div class="code-bar"><span>The users table</span><button class="copy" type="button">Copy</button></div><pre><code>CREATE TABLE users (
+  id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email         TEXT NOT NULL UNIQUE,
+  full_name     TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at    TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+  updated_at    TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);</code></pre></figure>
+<ul><li>Every table gets three common fields: <strong>id</strong>, <strong>created_at</strong> and <strong>updated_at</strong>.</li><li><code>gen_random_uuid()</code> lets Postgres generate the ID when we don’t provide one.</li><li><strong>PRIMARY KEY</strong> implicitly means <strong>NOT NULL</strong> and <strong>UNIQUE</strong>, and it identifies the row.</li><li><code>email ... UNIQUE</code>: no two users with the same email.</li><li><code>password_hash</code>: we never store plain passwords.</li><li><code>updated_at</code> is useful, for example, to sort by most recently changed.</li></ul>
+<p>A guideline on <strong>NOT NULL</strong>: Postgres columns are nullable by default. <strong>More than about 70% of your columns should be NOT NULL</strong> unless you have a reason. Otherwise a buggy script can quietly fill your tables with nulls.</p>
+<h3 id="naming-conventions">Naming conventions</h3>
+<p>Use <strong>plural</strong> table names (<code>users</code>, <code>user_profiles</code>, <code>projects</code>); that is the industry standard, though some teams prefer singular, so follow your team. Use <strong>lowercase snake_case</strong> for tables and columns. Postgres folds unquoted identifiers to lowercase, so <code>fullName</code> silently becomes <code>fullname</code> unless you wrap it in double quotes, and quoting everything in application code is ugly. Stick with snake_case.</p>
+<h2 id="relationships"><a class="anchor" href="#relationships" aria-hidden="true">#</a>Relationships</h2>
+<h3 id="one-to-one-user-profiles">One-to-one: user_profiles</h3>
+<p>Why a separate table for profiles? Because profiles <strong>grow</strong> over time: avatar, bio, phone, social links, websites, projects. Keeping them separate avoids constant migrations and changes to the core <code>users</code> table. The same pattern works for <strong>preferences</strong> and <strong>metadata</strong>.</p>
+<figure class="code"><div class="code-bar"><span>A one-to-one table</span><button class="copy" type="button">Copy</button></div><pre><code>CREATE TABLE user_profiles (
+  user_id    UUID PRIMARY KEY REFERENCES users,
+  avatar_url TEXT,
+  bio        TEXT,
+  phone      TEXT,
+  ...
+);</code></pre></figure>
+<p>There is no separate <code>id</code>: <strong>user_id is both the primary key and the foreign key</strong>. Avatar, bio and phone are nullable, because they are optional.</p>
+<h3 id="projects-and-referential-integrity">Projects and referential integrity</h3>
+<p><code>projects</code> has an <code>id</code>, a <code>name TEXT NOT NULL</code>, a nullable <code>description</code>, and <code>status project_status NOT NULL DEFAULT 'active'</code> (enums usually get a default). Its owner is <code>owner_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT</code>. You can omit <code>(id)</code>, because it is the primary key.</p>
+<p>That <code>ON DELETE</code> clause is <strong>referential integrity</strong>: what should happen to child rows when their parent is deleted?</p>
+<div class="table-wrap"><table><thead><tr><th>Action</th><th>Meaning</th></tr></thead><tbody><tr><td>ON DELETE RESTRICT</td><td>Deleting a user who owns projects <strong>fails</strong>. You must delete the projects first.</td></tr><tr><td>ON DELETE CASCADE</td><td>Deleting the parent <strong>also deletes</strong> the child rows.</td></tr><tr><td>ON DELETE SET NULL</td><td>The child’s foreign key becomes NULL (an error if the column is NOT NULL).</td></tr><tr><td>ON DELETE SET DEFAULT</td><td>The child’s foreign key becomes its default value.</td></tr></tbody></table></div>
+<h3 id="one-to-many-tasks">One-to-many: tasks</h3>
+<figure class="code"><div class="code-bar"><span>The tasks table</span><button class="copy" type="button">Copy</button></div><pre><code>CREATE TABLE tasks (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id  UUID NOT NULL
+              REFERENCES projects ON DELETE CASCADE,
+  title       TEXT NOT NULL,
+  description TEXT,
+  priority    INTEGER NOT NULL DEFAULT 1
+              CHECK (priority BETWEEN 1 AND 5),
+  status      task_status NOT NULL DEFAULT 'pending',
+  due_date    DATE,
+  assigned_to UUID REFERENCES users ON DELETE SET NULL,
+  ...
+);</code></pre></figure>
+<ul><li><code>ON DELETE CASCADE</code> on <code>project_id</code> means <strong>no orphan tasks</strong>: deleting a project deletes its tasks.</li><li>The <strong>CHECK</strong> constraint enforces a custom condition: the operation only goes through while the condition holds, so nobody can set priority 55.</li><li><code>assigned_to ... ON DELETE SET NULL</code>: if the assigned user is deleted, the task simply becomes unassigned.</li><li>A <strong>foreign key constraint</strong> means you can only insert IDs that <strong>exist</strong> in the referenced table. Even a perfectly valid UUID fails if no such user exists.</li></ul>
+<p>This is <strong>one-to-many</strong>: one project has many tasks, through <code>project_id</code>, which is a foreign key but not a primary key.</p>
+<h3 id="many-to-many-project-members">Many-to-many: project_members</h3>
+<p>A user can belong to many projects, and a project can have many users. When the relationship makes sense in both directions, it is <strong>many-to-many</strong>, and we implement it with a <strong>linking</strong> (or junction) table:</p>
+<figure class="code"><div class="code-bar"><span>A many-to-many linking table</span><button class="copy" type="button">Copy</button></div><pre><code>CREATE TABLE project_members (
+  project_id UUID REFERENCES projects ON DELETE CASCADE,
+  user_id    UUID REFERENCES users ON DELETE CASCADE,
+  role       member_role NOT NULL DEFAULT 'member',
+  PRIMARY KEY (project_id, user_id)
+);</code></pre></figure>
+<p>The <strong>composite primary key</strong> (<code>project_id, user_id</code>) means "user 1 is in project 2" is recorded exactly once, never null. And the <strong>role</strong> belongs to that particular membership, so it lives here, not on the user.</p>
+<div class="table-wrap"><table><thead><tr><th>Relationship</th><th>How to model it</th></tr></thead><tbody><tr><td>One-to-one</td><td>The child’s primary key is also a foreign key to the parent (user_profiles.user_id).</td></tr><tr><td>One-to-many</td><td>The child has a foreign-key column (tasks.project_id).</td></tr><tr><td>Many-to-many</td><td>A linking table with a composite primary key of both foreign keys.</td></tr></tbody></table></div>
+<p>The down migration drops the tables, then the types, in the <strong>reverse</strong> order of creation. Run <code>dbmate up</code>, and the tables appear in TablePlus, along with <code>schema_migrations</code>.</p>
+<h2 id="seeding-test-data"><a class="anchor" href="#seeding-test-data" aria-hidden="true">#</a>Seeding Test Data</h2>
+<p>In production, data arrives through user flows: sign-up forms, creating projects. In development, you need <strong>test data</strong>. Inserting it with a script is called <strong>seeding</strong>, and the best practice is to make it a <strong>separate migration</strong>, for example <code>dbmate new seed_data</code>.</p>
+<p>My seed script uses <strong>CTEs (common table expressions)</strong>: it inserts users with <code>RETURNING id, email</code> into a named result called <code>inserted_users</code>, then inserts profiles by selecting from it (a static avatar URL, a <code>CASE WHEN email = …</code> to give each user a different bio, random phone numbers), then projects, and so on. <code>dbmate up</code>, and every table is populated.</p>
+<h2 id="writing-the-queries-our-apis-need"><a class="anchor" href="#writing-the-queries-our-apis-need" aria-hidden="true">#</a>Writing the Queries Our APIs Need</h2>
+<h3 id="get-v1-users-users-with-their-profiles">GET /v1/users: users with their profiles</h3>
+<p>A tip: write the <strong>FROM</strong> clause first, so you know where the data is coming from.</p>
+<figure class="code"><div class="code-bar"><span>Users with an embedded profile</span><button class="copy" type="button">Copy</button></div><pre><code>SELECT u.*, to_jsonb(up.*) AS profile
+FROM users u
+LEFT JOIN user_profiles up ON u.id = up.user_id
+ORDER BY u.created_at DESC;</code></pre></figure>
+<ul><li><strong>Aliases</strong> (<code>u</code>, <code>up</code>) make repeated references convenient.</li><li>A <strong>LEFT JOIN</strong>, not an INNER JOIN, because some users may <strong>never have edited</strong> their profile; an inner join would drop them from the list. Inner and left joins are the ones you will use most.</li><li><strong>to_jsonb</strong> turns the profile row into a JSON object, embedded as <code>profile</code>. One API call returns both, so the frontend doesn’t need a second request.</li><li><strong>Always ORDER BY.</strong> Rows come back in no guaranteed order. The default is <code>created_at DESC</code>, newest first.</li></ul>
+<h3 id="parameterized-queries">Parameterized queries</h3>
+<p>Never build a query by <strong>concatenating strings</strong>. Instead, leave a <strong>slot</strong> in the query and supply the value separately. Whatever goes into the slot is treated as plain, escaped data and <strong>never executed</strong> as SQL. Even if someone sends <code>DELETE FROM users</code> as their name, it is just text. This is what prevents <strong>SQL injection</strong>. In real code your <strong>driver</strong> or ORM handles the parameters; TablePlus gives you a dialog for them in demos.</p>
+<figure class="code"><div class="code-bar"><span>A parameterized query</span><button class="copy" type="button">Copy</button></div><pre><code>// never: &quot;... WHERE id = '&quot; + userId + &quot;'&quot;
+db.query(
+  'SELECT * FROM users WHERE id = $1',
+  [userId]
+);</code></pre></figure>
+<h3 id="get-v1-users-userid">GET /v1/users/:userId</h3>
+<p>The same query with <code>WHERE u.id = :user_id</code>. The request flows route → handler → service → repository → parameterized query → JSON back to the frontend.</p>
+<h3 id="filtering-sorting-and-pagination">Filtering, sorting and pagination</h3>
+<p>The backend supplies the defaults we discussed in the REST chapter: <code>page=1</code>, <code>limit</code> of 10 or 20, <code>sortBy=created_at</code>, <code>sortOrder=desc</code>. A filter is <strong>only added to the WHERE clause if its parameter is present</strong>, so these queries are <strong>built dynamically</strong>. And sorting is only allowed on a <strong>whitelist</strong> of columns, such as <code>full_name</code>, <code>email</code> and <code>created_at</code>.</p>
+<figure class="code"><div class="code-bar"><span>Filter by first letter, sort, paginate</span><button class="copy" type="button">Copy</button></div><pre><code>WHERE u.full_name ILIKE :letter || '%'
+ORDER BY u.email ASC
+LIMIT :limit OFFSET :offset;</code></pre></figure>
+<p><strong>ILIKE</strong> is a case-insensitive LIKE, and <code>%</code> means "anything after." With <code>J</code>, two users come back; with <code>X</code>, none; with <code>A</code>, Alice Brown. For pagination, note that the <strong>database offset starts at 0</strong>, while the page the user sees starts at 1; the backend translates (<code>offset = (page − 1) × limit</code>). With a limit of 1, offset 0 returns Jane Smith and offset 1 returns John.</p>
+<aside class="note"><div class="note-title">Note — sorting can’t be parameterized</div><p>Values can go into parameter slots; column names and ASC/DESC can’t. That is exactly why the sort field must come from a <strong>whitelist</strong> in your code: map the client’s <code>sortBy</code> to a known column name, and reject anything else. Never paste the raw query parameter into ORDER BY.</p></aside>
+<h3 id="post-v1-users">POST /v1/users</h3>
+<figure class="code"><div class="code-bar"><span>Creating a user</span><button class="copy" type="button">Copy</button></div><pre><code>INSERT INTO users (email, full_name, password_hash)
+VALUES (:email, :full_name, :password_hash)
+RETURNING *;</code></pre></figure>
+<p><code>RETURNING *</code> sends back the newly created row, which is exactly what the API returns with its 201.</p>
+<h3 id="patch-a-partial-update">PATCH: a partial update</h3>
+<p>The user may send any combination of <code>bio</code>, <code>phone</code> and <code>avatar_url</code>. The backend checks which <strong>allowed</strong> fields are present and updates only those. If only bio and phone arrive:</p>
+<figure class="code"><div class="code-bar"><span>Updating only the fields that were sent</span><button class="copy" type="button">Copy</button></div><pre><code>UPDATE user_profiles
+SET bio = :bio, phone = :phone
+WHERE user_id = :user_id
+RETURNING *;</code></pre></figure>
+<h2 id="triggers-keeping-updated-at-honest"><a class="anchor" href="#triggers-keeping-updated-at-honest" aria-hidden="true">#</a>Triggers: Keeping updated_at Honest</h2>
+<p>After that update, look at <code>updated_at</code>: it still equals <code>created_at</code>. Nothing updated it. We have two options: set it manually in every update from application code, or let the database do it with a <strong>trigger</strong>, a feature that runs an action automatically when a condition is met.</p>
+<figure class="code"><div class="code-bar"><span>A trigger that maintains updated_at</span><button class="copy" type="button">Copy</button></div><pre><code>CREATE FUNCTION set_updated_at() RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = CURRENT_TIMESTAMP;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER users_updated_at
+  BEFORE UPDATE ON users
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();</code></pre></figure>
+<p>Create one such trigger for each table (users, user_profiles, projects, tasks), and name them clearly so the down migration can drop them. After <code>dbmate up</code>, updating a bio sets <code>updated_at</code> to the current time automatically.</p>
+<h2 id="indexes"><a class="anchor" href="#indexes" aria-hidden="true">#</a>Indexes</h2>
+<p>Think of the <strong>index at the back of a book</strong>: it tells you chapter 4 starts on page 54, so you don’t flip through fifty pages to find it.</p>
+<p>Without an index, rows are stored <strong>scattered on disk</strong>, placed there by the database’s own algorithms. To find a task by some column, the database checks rows <strong>one by one</strong> until it finds a match: a <strong>sequential scan</strong>. Fine for six rows; very slow for <strong>millions or billions</strong>.</p>
+<p>An index is, conceptually, a <strong>lookup table</strong> of <code>value → location on disk</code>, kept <strong>ordered</strong>, so the database can find a value quickly and jump straight to the row. (The internals, such as <strong>B-trees</strong>, are worth reading about separately.) <strong>Order matters</strong> too: an index can be ascending or descending, and for <code>ORDER BY created_at DESC</code>, an index on <code>created_at DESC</code> saves the database from sorting.</p>
+<figure class="diagram"><img src="../assets/img/ch12_index.png" alt="Figure 12.7 — Scanning versus using an index" loading="lazy"><figcaption>Figure 12.7 — Scanning versus using an index</figcaption></figure>
+<h3 id="when-to-add-an-index">When to add an index</h3>
+<p>Look for three signals, in queries that are <strong>called frequently</strong>:</p>
+<ol><li>Columns used in <strong>JOIN</strong> conditions.</li><li>Columns used in <strong>WHERE</strong> clauses.</li><li>Columns used in <strong>ORDER BY</strong>.</li></ol>
+<div class="table-wrap"><table><thead><tr><th>Index</th><th>Why</th></tr></thead><tbody><tr><td>users(email)</td><td>Look users up by email, or join on it</td></tr><tr><td>users(created_at DESC)</td><td>Default sort of the frequently called list-users API</td></tr><tr><td>tasks(project_id)</td><td>Join projects to tasks: "all tasks of a project." Foreign keys are not indexed automatically</td></tr><tr><td>tasks(assigned_to)</td><td>Join users to tasks: "all tasks of a user"</td></tr><tr><td>tasks(created_at DESC)</td><td>Default sort when listing tasks</td></tr><tr><td>tasks(status)</td><td>Filter tasks by status: pending, in progress…</td></tr><tr><td>project_members(project_id), (user_id)</td><td>The same reasoning</td></tr></tbody></table></div>
+<p><strong>Primary keys are indexed automatically; foreign keys are not.</strong> And indexes have a cost: every <strong>INSERT</strong> and <strong>UPDATE</strong> must also update each index, which adds overhead. So don’t index blindly. Start from the three signals, <strong>monitor</strong>, and <strong>drop</strong> indexes that aren’t earning their keep.</p>
+<p>Writing queries for every API would take hours more, so practise on your own with the same reasoning: joins, indexes, triggers. What we covered is about <strong>80%</strong> of what backend engineers do with databases: analyse the API’s payload, <strong>construct dynamic queries</strong>, <strong>parameterize</strong> them, run them, and return the data.</p>
+<div class="ornament" aria-hidden="true">❦</div>
+<div class="gd-label" id="going-deeper-transactions-and-acid"><span>Going deeper</span><h2>Transactions and ACID</h2></div>
+<p>Remember the lost update in Figure 12.3? Databases solve it, and much more, with <strong>transactions</strong>: a group of statements that succeed or fail <strong>as one unit</strong>.</p>
+<figure class="code"><div class="code-bar"><span>A money transfer as one transaction</span><button class="copy" type="button">Copy</button></div><pre><code>BEGIN;
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+COMMIT;   -- or ROLLBACK; if anything went wrong</code></pre></figure>
+<p>If the server crashes between the two updates, the money must not vanish. Transactions guarantee four properties, known as <strong>ACID</strong>:</p>
+<div class="table-wrap"><table><thead><tr><th>Property</th><th>Meaning</th><th>In the transfer</th></tr></thead><tbody><tr><td>Atomicity</td><td>All statements happen, or none do</td><td>Never debit without crediting</td></tr><tr><td>Consistency</td><td>Every constraint still holds afterwards</td><td>Balances never break a CHECK (balance &gt;= 0)</td></tr><tr><td>Isolation</td><td>Concurrent transactions don’t see each other’s half-finished work</td><td>Nobody sees the money "in flight"</td></tr><tr><td>Durability</td><td>Once committed, it survives crashes</td><td>A committed transfer is permanent</td></tr></tbody></table></div>
+<p>In application code, a service that performs several related writes (creating an order, its items and the stock changes) should wrap them in one transaction. You will see this again in the task-queue chapter, where it makes retries safe.</p>
+<div class="gd-label" id="going-deeper-isolation-and-locking"><span>Going deeper</span><h2>Isolation and Locking</h2></div>
+<p>Isolation comes in <strong>levels</strong>, trading safety for concurrency. Postgres defaults to <strong>Read Committed</strong>: each statement sees data committed before it started. Stronger levels, <strong>Repeatable Read</strong> and <strong>Serializable</strong>, prevent subtler anomalies at the cost of occasional "please retry" errors.</p>
+<p>For the classic read-then-write race, you have two simple tools. Do the arithmetic <strong>in the database</strong> (<code>SET amount = amount + 20</code>), which is atomic. Or lock the row while you work: <code>SELECT … FOR UPDATE</code> makes other transactions wait until you commit. Locks bring their own hazard: two transactions each waiting for a row the other holds is a <strong>deadlock</strong>. Postgres detects it and aborts one of them, which your code should be ready to retry.</p>
+<div class="gd-label" id="going-deeper-connection-pools"><span>Going deeper</span><h2>Connection Pools</h2></div>
+<p>Opening a database connection costs a network handshake, authentication and memory on the server. Doing that per request would be slow, and Postgres allows only a limited number of connections (100 by default). So backends keep a <strong>pool</strong>: a handful of open connections that requests borrow and return in milliseconds. Your driver (pgx, postgres.js, psycopg) usually provides one. Size it deliberately: too small and requests queue up; too large and the database spends its memory on idle connections. When "connection pool exhausted" appears in your logs, the usual causes are slow queries or code that forgets to release connections.</p>
+<div class="gd-label" id="going-deeper-orms-query-builders-and-raw-sql"><span>Going deeper</span><h2>ORMs, Query Builders and Raw SQL</h2></div>
+<div class="table-wrap"><table><thead><tr><th>Approach</th><th>Examples</th><th>Trade-off</th></tr></thead><tbody><tr><td>ORM</td><td>Prisma, TypeORM, SQLAlchemy, GORM, Diesel</td><td>Fast to start, typed models; can hide inefficient queries and fight you on complex ones</td></tr><tr><td>Query builder</td><td>Knex, Drizzle, Squirrel</td><td>Composable, close to SQL; still need SQL knowledge</td></tr><tr><td>SQL + code generation</td><td>sqlc (Go), pgTyped</td><td>You write real SQL; types are generated for you</td></tr><tr><td>Raw SQL with a driver</td><td>pgx, postgres.js, psycopg</td><td>Full control and performance; more boilerplate</td></tr></tbody></table></div>
+<p>Whichever you choose, everything in this chapter still applies, because every approach ends in SQL. The engineers who use ORMs best are the ones who could have written the SQL themselves.</p>
+<div class="gd-label" id="going-deeper-reading-a-query-plan"><span>Going deeper</span><h2>Reading a Query Plan</h2></div>
+<p>How do you know whether a query uses your index? Ask Postgres. <code>EXPLAIN ANALYZE</code> runs the query and shows the plan it chose and how long each step took:</p>
+<figure class="code"><div class="code-bar"><span>Before indexing: a sequential scan</span><button class="copy" type="button">Copy</button></div><pre><code>EXPLAIN ANALYZE
+SELECT * FROM tasks WHERE project_id = '7c1e…';
+
+Seq Scan on tasks  (actual time=0.02..41.7 rows=12)
+   Filter: (project_id = '7c1e…')
+   Rows Removed by Filter: 499988</code></pre></figure>
+<p>"Seq Scan" with half a million rows removed is your signal. After <code>CREATE INDEX ON tasks (project_id)</code>, the same query shows <strong>Index Scan using tasks_project_id_idx</strong> and runs in a fraction of a millisecond.</p>
+<div class="gd-label" id="going-deeper-the-n-1-problem"><span>Going deeper</span><h2>The N+1 Problem</h2></div>
+<p>A classic performance trap, often hidden by ORMs: fetch a list of 20 projects (1 query), then, in a loop, fetch each project’s owner (20 more queries). That is N+1 round trips where one or two would do. The fixes: a <strong>JOIN</strong>, as we did with users and profiles; or one extra query with <code>WHERE id = ANY($1)</code> that fetches all owners at once. Watch your logs for the same query repeating dozens of times in a single request.</p>
+<h2 id="looking-back"><a class="anchor" href="#looking-back" aria-hidden="true">#</a>Looking Back</h2>
+<ul><li>Databases provide <strong>persistence</strong>; backend databases live on <strong>disk</strong>, managed by a <strong>DBMS</strong> for organisation, access, integrity and security.</li><li>Text files fail on <strong>parsing</strong>, <strong>structure</strong> and <strong>concurrency</strong>.</li><li><strong>Relational</strong> for integrity and relationships; <strong>NoSQL</strong> for flexibility. Postgres covers both, thanks to <strong>JSONB</strong>.</li><li>Prefer <strong>TEXT</strong>, <strong>DECIMAL for money</strong>, <strong>JSONB</strong>, <strong>UUID</strong> keys and <strong>TIMESTAMPTZ</strong>.</li><li>Use <strong>migrations</strong> (up and down), <strong>enums</strong>, <strong>NOT NULL</strong>, <strong>constraints</strong> and <strong>referential integrity</strong>.</li><li>Model <strong>one-to-one</strong>, <strong>one-to-many</strong> and <strong>many-to-many</strong> correctly.</li><li>Always <strong>ORDER BY</strong>, always <strong>parameterize</strong>, paginate with <strong>LIMIT/OFFSET</strong>.</li><li>Use <strong>triggers</strong> for <code>updated_at</code>; <strong>index</strong> frequently used join, filter and sort columns.</li></ul>
+<h2 id="glossary"><a class="anchor" href="#glossary" aria-hidden="true">#</a>Glossary</h2>
+<div class="table-wrap"><table><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>Persistence</td><td>Data surviving after the program stops.</td></tr><tr><td>DBMS</td><td>Database management system.</td></tr><tr><td>Schema</td><td>The structure of tables, columns, types and constraints.</td></tr><tr><td>Primary key</td><td>A unique, non-null identifier for a row.</td></tr><tr><td>Foreign key</td><td>A column referencing another table’s primary key.</td></tr><tr><td>Referential integrity</td><td>Rules keeping foreign keys valid (RESTRICT, CASCADE, SET NULL…).</td></tr><tr><td>Migration</td><td>A versioned, ordered schema change with up and down parts.</td></tr><tr><td>Seeding</td><td>Inserting test data into a development database.</td></tr><tr><td>CTE</td><td>Common table expression: a named temporary result inside a query.</td></tr><tr><td>Parameterized query</td><td>A query with value slots filled safely by the driver.</td></tr><tr><td>Trigger</td><td>An action the database runs automatically on a condition.</td></tr><tr><td>Index</td><td>An ordered lookup structure that speeds up reads.</td></tr><tr><td>Transaction</td><td>Statements that succeed or fail together (ACID).</td></tr></tbody></table></div>
+<h2 id="check-your-understanding"><a class="anchor" href="#check-your-understanding" aria-hidden="true">#</a>Check Your Understanding</h2>
+<ol><li>What does persistence mean? Give the to-do app example.</li><li>Why do caches use RAM and databases use disk?</li><li>What three problems make text files a poor database?</li><li>When would you choose MongoDB over Postgres?</li><li>Why TEXT instead of VARCHAR(255) in Postgres?</li><li>When should you use DECIMAL, and when a float?</li><li>What are up and down migrations, and how does the tool know what has run?</li><li>Give two reasons to use enums.</li><li>How do you model one-to-one, one-to-many and many-to-many?</li><li>Why use a LEFT JOIN to list users with profiles?</li><li>What do parameterized queries protect against, and how?</li><li>What are the three signals for adding an index, and what is the cost of indexes?</li></ol>
+<details class="answers"><summary>Show answers</summary><p><strong>1.</strong> Data that survives after the program stops; your to-do list is exactly as you left it when you reopen the app.</p><p><strong>2.</strong> RAM is fast but costly and limited, which suits caches; disk is slower but cheap and large, which suits databases.</p><p><strong>3.</strong> Parsing is slow and error-prone; there is no enforced structure; and there is no way to manage concurrent changes.</p><p><strong>4.</strong> For unstructured or rapidly changing shapes, such as CMS content, or fast prototyping.</p><p><strong>5.</strong> There is no performance difference; TEXT can be indexed; 255 means nothing in Postgres; and a limit forces risky migrations later. Enforce lengths in code.</p><p><strong>6.</strong> DECIMAL when accuracy matters (money); floats when tiny errors don’t matter and speed does.</p><p><strong>7.</strong> Up applies changes; down reverts them. The tool records applied versions in a table such as schema_migrations.</p><p><strong>8.</strong> Integrity enforced at the database level, and self-documenting allowed values.</p><p><strong>9.</strong> One-to-one: the child’s PK is also an FK. One-to-many: an FK column on the child. Many-to-many: a linking table with a composite PK.</p><p><strong>10.</strong> Users who never edited their profile would disappear with an inner join.</p><p><strong>11.</strong> SQL injection: values go into slots and are treated as data, never executed.</p><p><strong>12.</strong> Columns in JOINs, WHERE clauses and ORDER BY of frequent queries. Every insert and update must also update the index.</p></details>
+<h2 id="chapter-summary"><a class="anchor" href="#chapter-summary" aria-hidden="true">#</a>Chapter Summary</h2>
+<div class="table-wrap"><table><thead><tr><th>Topic</th><th>In short</th></tr></thead><tbody><tr><td>Why</td><td>Persistence; disk-based; DBMS for organisation, access, integrity, security.</td></tr><tr><td>Choice</td><td>Postgres first: free, standard SQL, extensible, reliable, great JSONB.</td></tr><tr><td>Types</td><td>TEXT, DECIMAL for money, UUID keys, TIMESTAMPTZ, JSONB, enums.</td></tr><tr><td>Migrations</td><td>Versioned up/down SQL files in Git, run by a tool.</td></tr><tr><td>Schema</td><td>id/created_at/updated_at; NOT NULL by default; snake_case; referential integrity.</td></tr><tr><td>Relationships</td><td>1:1 shared key; 1:many FK; many:many linking table.</td></tr><tr><td>Queries</td><td>FROM first; LEFT JOIN; to_jsonb; ORDER BY; parameterize; dynamic filters; whitelisted sorts.</td></tr><tr><td>Performance</td><td>Triggers for updated_at; indexes on join, filter and sort columns.</td></tr></tbody></table></div>
+</article>
+<section class="chapter-end">
+  <button class="mark-done big" data-ch="12" type="button">Mark as complete</button>
+  <div class="pager">
+    <a class="pager-card prev" href="11-complete-rest-api-design.html"><small>← Previous</small><strong>Complete REST API Design</strong></a>
+    <a class="pager-card next" href="13-caching-for-backend-engineers.html"><small>Next →</small><strong>Caching for Backend Engineers</strong></a>
+  </div>
+</section>
+</main>
+<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ol><li><a href="#why-databases-exist">Why Databases Exist</a></li><li><a href="#what-counts-as-a-database">What Counts as a Database?</a></li><li><a href="#disk-and-ram">Disk and RAM</a></li><li><a href="#the-dbms">The DBMS</a></li><li><a href="#why-not-just-use-text-files">Why Not Just Use Text Files?</a></li><li><a href="#relational-and-non-relational">Relational and Non-Relational</a></li><li><a href="#why-postgres">Why Postgres?</a></li><li><a href="#postgres-data-types">Postgres Data Types</a></li><li><a href="#migrations">Migrations</a></li><li><a href="#designing-the-schema">Designing the Schema</a></li><li><a href="#relationships">Relationships</a></li><li><a href="#seeding-test-data">Seeding Test Data</a></li><li><a href="#writing-the-queries-our-apis-need">Writing the Queries Our APIs Need</a></li><li><a href="#triggers-keeping-updated-at-honest">Triggers: Keeping updated_at Honest</a></li><li><a href="#indexes">Indexes</a></li><li><a href="#going-deeper-transactions-and-acid">Going Deeper: Transactions and ACID</a></li><li><a href="#going-deeper-isolation-and-locking">Going Deeper: Isolation and Locking</a></li><li><a href="#going-deeper-connection-pools">Going Deeper: Connection Pools</a></li><li><a href="#going-deeper-orms-query-builders-and-raw-sql">Going Deeper: ORMs, Query Builders and Raw SQL</a></li><li><a href="#going-deeper-reading-a-query-plan">Going Deeper: Reading a Query Plan</a></li><li><a href="#going-deeper-the-n-1-problem">Going Deeper: The N+1 Problem</a></li><li><a href="#looking-back">Looking Back</a></li><li><a href="#glossary">Glossary</a></li><li><a href="#check-your-understanding">Check Your Understanding</a></li><li><a href="#chapter-summary">Chapter Summary</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script>
+</body>
+</html>

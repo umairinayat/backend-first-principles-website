@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backend Engineering from First Principles | by Umair Inayat</title>
+<meta name="description" content="A complete, language-agnostic course in backend engineering: HTTP, databases, caching, queues, security, scaling, testing and DevOps.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Backend Engineering from First Principles | by Umair Inayat">
+<meta property="og:description" content="A complete, language-agnostic course in backend engineering: HTTP, databases, caching, queues, security, scaling, testing and DevOps.">
+<meta property="og:image" content="assets/img/cover.png">
+<link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="home" data-root="">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" >
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<section class="hero">
+  <div class="hero-text">
+    <div class="eyebrow">The complete guide · by Umair Inayat</div>
+    <h1>Backend Engineering <em>from First Principles</em></h1>
+    <p class="lead">The story and philosophy behind the systems that run the internet. Thirty chapters that take you from a single HTTP request to a fleet of containers, explained by an instructor, one principle at a time.</p>
+    <div class="cta"><a class="btn primary" id="continueBtn" href="chapters/01-walk-the-path-of-a-true-backend-engineer.html">Start reading</a><a class="btn" href="#modules">Browse modules</a></div>
+    <div class="stats"><div><strong>7</strong><span>modules</span></div><div><strong>31</strong><span>chapters</span></div><div><strong>123+</strong><span>diagrams</span></div><div><strong>8h</strong><span>of reading</span></div></div>
+  </div>
+  <img class="cover" src="assets/img/cover.png" alt="Book cover: Backend Engineering from First Principles by Umair Inayat">
+</section>
+<section class="overall"><div class="overall-head"><h2>Your progress</h2><span id="overallText">0 of 31 chapters</span></div><div class="bar"><div id="overallBar"></div></div><p class="hint">Progress is saved in this browser. Mark chapters as complete at the end of each one.</p></section>
+<section id="modules" class="modules">
+  <h2 class="section-title">The seven modules</h2>
+  <div class="mod-grid">
+  <a class="mod-card" href="modules/module-1-foundations.html">
+    <div class="mod-top"><span class="mod-num">Module 1</span><span class="mod-progress" data-mod="1,2,3,4"></span></div>
+    <h3>Foundations</h3><p>What a backend is, and how to study it</p>
+    <ol><li data-ch="1"><span class="tick">✓</span>Walk the Path of a True Backend Engineer</li><li data-ch="2"><span class="tick">✓</span>What Is a Backend, and Why Do We Need One?</li><li data-ch="3"><span class="tick">✓</span>Why Learn Backend from First Principles?</li><li data-ch="4"><span class="tick">✓</span>The Roadmap: Backend from First Principles</li></ol>
+    <div class="mod-foot">Overview, cheat sheet, project and interview questions →</div></a>
+  <a class="mod-card" href="modules/module-2-request-lifecycle.html">
+    <div class="mod-top"><span class="mod-num">Module 2</span><span class="mod-progress" data-mod="5,6,7,8,9,10"></span></div>
+    <h3>HTTP and the Request Lifecycle</h3><p>From bytes on the wire to a handler</p>
+    <ol><li data-ch="5"><span class="tick">✓</span>Understanding HTTP for Backend Engineers</li><li data-ch="6"><span class="tick">✓</span>Routing: The Where of a Request</li><li data-ch="7"><span class="tick">✓</span>Serialization and Deserialization</li><li data-ch="8"><span class="tick">✓</span>Authentication and Authorization</li><li data-ch="9"><span class="tick">✓</span>Validations and Transformations</li><li data-ch="10"><span class="tick">✓</span>Controllers, Services, Repositories, Middleware and Context</li></ol>
+    <div class="mod-foot">Overview, cheat sheet, project and interview questions →</div></a>
+  <a class="mod-card" href="modules/module-3-apis-and-data.html">
+    <div class="mod-top"><span class="mod-num">Module 3</span><span class="mod-progress" data-mod="11,12,13,14,15"></span></div>
+    <h3>API Design and Data</h3><p>REST, Postgres, caching, queues and search</p>
+    <ol><li data-ch="11"><span class="tick">✓</span>Complete REST API Design</li><li data-ch="12"><span class="tick">✓</span>Databases with Postgres</li><li data-ch="13"><span class="tick">✓</span>Caching for Backend Engineers</li><li data-ch="14"><span class="tick">✓</span>Task Queues and Background Jobs</li><li data-ch="15"><span class="tick">✓</span>Full-Text Search with Elasticsearch</li></ol>
+    <div class="mod-foot">Overview, cheat sheet, project and interview questions →</div></a>
+  <a class="mod-card" href="modules/module-4-production-readiness.html">
+    <div class="mod-top"><span class="mod-num">Module 4</span><span class="mod-progress" data-mod="16,17,18,19"></span></div>
+    <h3>Production Readiness</h3><p>Errors, configuration, observability and shutdown</p>
+    <ol><li data-ch="16"><span class="tick">✓</span>Error Handling and Fault-Tolerant Systems</li><li data-ch="17"><span class="tick">✓</span>Production-Grade Configuration Management</li><li data-ch="18"><span class="tick">✓</span>Logging, Monitoring and Observability</li><li data-ch="19"><span class="tick">✓</span>Graceful Shutdown</li></ol>
+    <div class="mod-foot">Overview, cheat sheet, project and interview questions →</div></a>
+  <a class="mod-card" href="modules/module-5-security-scale-concurrency.html">
+    <div class="mod-top"><span class="mod-num">Module 5</span><span class="mod-progress" data-mod="20,21,22,23"></span></div>
+    <h3>Security, Scale and Concurrency</h3><p>Defending, measuring and growing a system</p>
+    <ol><li data-ch="20"><span class="tick">✓</span>Backend Security</li><li data-ch="21"><span class="tick">✓</span>Scaling and Performance, Part One</li><li data-ch="22"><span class="tick">✓</span>Scaling and Performance, Part Two</li><li data-ch="23"><span class="tick">✓</span>Concurrency and Parallelism</li></ol>
+    <div class="mod-foot">Overview, cheat sheet, project and interview questions →</div></a>
+  <a class="mod-card" href="modules/module-6-storage-and-testing.html">
+    <div class="mod-top"><span class="mod-num">Module 6</span><span class="mod-progress" data-mod="24,25,26"></span></div>
+    <h3>Files and Testing</h3><p>Object storage, large uploads and tests you can trust</p>
+    <ol><li data-ch="24"><span class="tick">✓</span>Object Storage, Part One</li><li data-ch="25"><span class="tick">✓</span>Object Storage, Part Two</li><li data-ch="26"><span class="tick">✓</span>Testing: Mocks, TDD and Coverage</li></ol>
+    <div class="mod-foot">Overview, cheat sheet, project and interview questions →</div></a>
+  <a class="mod-card" href="modules/module-7-architecture-and-delivery.html">
+    <div class="mod-top"><span class="mod-num">Module 7</span><span class="mod-progress" data-mod="27,28,29,30,31"></span></div>
+    <h3>Contracts and Delivery</h3><p>Twelve factors, OpenAPI, webhooks and DevOps</p>
+    <ol><li data-ch="27"><span class="tick">✓</span>The Twelve-Factor App</li><li data-ch="28"><span class="tick">✓</span>OpenAPI</li><li data-ch="29"><span class="tick">✓</span>Webhooks</li><li data-ch="30"><span class="tick">✓</span>DevOps for Backend Engineers</li><li data-ch="31"><span class="tick">✓</span>Epilogue: The Path, Walked</li></ol>
+    <div class="mod-foot">Overview, cheat sheet, project and interview questions →</div></a>
+  </div>
+</section>
+<section class="sd-banner"><div><div class="eyebrow">Visual guide</div><h2>System Design, Visualized</h2><p>136 concepts and 62 case studies, each with an animated or interactive diagram: load balancers, consistent hashing, rate limiters, Raft elections, Kafka partitions, caching, sagas and more.</p><a class="btn primary" href="system-design/index.html">Explore system design →</a></div><div class="sd-banner-art" aria-hidden="true"><span>LB</span><span>Cache</span><span>Queue</span><span>DB</span><span>CDN</span><span>Shard</span></div></section>
+<section class="how">
+  <h2 class="section-title">How to study with this book</h2>
+  <div class="how-grid">
+    <div><strong>1. Read the chapter</strong><p>Each chapter is written as a lecture: the story first, then the mechanism, then the trade-offs.</p></div>
+    <div><strong>2. Redraw the diagrams</strong><p>If you can draw it from memory, you understand it. If you cannot, read that section again.</p></div>
+    <div><strong>3. Check yourself</strong><p>Answer the questions at the end of each chapter before you open the answers.</p></div>
+    <div><strong>4. Build the project</strong><p>Every module ends with a hands-on project that ties its chapters together.</p></div>
+  </div>
+</section>
+<section class="author"><h2 class="section-title">About the author</h2><p><strong>Umair Inayat</strong> wrote this course to teach backend engineering the way it is practised: language-agnostic, grounded in first principles, and honest about trade-offs. The same ideas apply whether you write Go, Node.js, Python, Java or Rust.</p></section>
+</main>
+
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="assets/js/app.js"></script>
+</body>
+</html>

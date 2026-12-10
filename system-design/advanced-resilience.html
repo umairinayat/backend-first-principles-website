@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Advanced: Coordination, Load and Failure | System Design Visualized</title>
+<meta name="description" content="Split brain, failure detection, smart load balancing, backpressure and architectures beyond client-server.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Advanced: Coordination, Load and Failure | System Design Visualized">
+<meta property="og:description" content="Split brain, failure detection, smart load balancing, backpressure and architectures beyond client-server.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class="active"><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Advanced: Coordination, Load and Failure</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 13 of 20</div><h1>Advanced: Coordination, Load and Failure</h1><p class="tagline">Split brain, failure detection, smart load balancing, backpressure and architectures beyond client-server.</p>
+<div class="chips"><a href="#split-brain">Split Brain and Quorums</a><a href="#phi-accrual">Phi Accrual Failure Detection</a><a href="#power-of-two">Power of Two Choices</a><a href="#backpressure">Backpressure</a><a href="#failover">Failover: Active-Passive vs Active-Active</a><a href="#batch-stream">Batch vs Stream Processing</a><a href="#p2p">Peer-to-Peer Architecture</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="split-brain">
+  <h2><a class="anchor" href="#split-brain" aria-hidden="true">#</a>Split Brain and Quorums</h2>
+  <p class="sd-sum">If a cluster is cut in two and both halves elect a leader, both accept writes and the data diverges: split brain. Majority quorums prevent it because only one side can have a majority. Partition the cluster and write on both sides.</p>
+  <div class="viz" data-viz="splitbrain"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>A node may act as leader only while it can reach a majority (quorum).</li><li>With 2 nodes, a partition leaves each side with 1 of 2: not a majority, so either both stop or both continue (split brain).</li><li>Use an odd number of nodes, or a lightweight witness/tie-breaker in a third location.</li><li>Fencing tokens stop an old leader that has not noticed it was replaced.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Quorums guarantee a single writer.</li><li class="con">The minority side becomes unavailable for writes.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Any primary/standby database pair, cluster managers, lock services.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Two data centres alone cannot decide who is right; you need a third site or a witness.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="phi-accrual">
+  <h2><a class="anchor" href="#phi-accrual" aria-hidden="true">#</a>Phi Accrual Failure Detection</h2>
+  <p class="sd-sum">Fixed timeouts are either too slow or too jumpy. The phi accrual detector learns the normal heartbeat rhythm and outputs a suspicion level (phi); a node is suspected when phi crosses a threshold. Add network jitter and stop the heartbeats.</p>
+  <div class="viz" data-viz="phi"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Record the intervals between recent heartbeats; estimate their mean and spread.</li><li>phi = −log₁₀(probability that a heartbeat would be this late), so phi 3 ≈ 0.1% chance, phi 8 ≈ one in 100 million.</li><li>Noisy networks automatically get more patience; steady ones detect failures faster.</li><li>Used by Cassandra and Akka.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Adapts to real network conditions; one tunable threshold.</li><li class="con">Still probabilistic: a long pause looks like a failure.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Cluster membership in environments with variable latency (cloud, cross-region).</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Compare with a fixed 3-second timeout: too short under jitter, too long on a quiet LAN.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="power-of-two">
+  <h2><a class="anchor" href="#power-of-two" aria-hidden="true">#</a>Power of Two Choices</h2>
+  <p class="sd-sum">Picking a random server is simple but leaves some servers much busier than others. Picking two at random and sending the request to the less busy one almost matches a perfect global choice, without needing global state. Throw requests at servers under each strategy.</p>
+  <div class="viz" data-viz="p2c"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Random: the busiest of n servers gets roughly log n / log log n more than average.</li><li>Two choices: the gap drops to roughly log log n, an exponential improvement.</li><li>Only two load samples are needed per decision, so it scales to many load balancers without coordination.</li><li>Used by Nginx (random two), Envoy (least request), HAProxy and many schedulers.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Near-optimal balance with tiny overhead.</li><li class="con">Needs reasonably fresh load information.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Distributed load balancers, job schedulers, sharded caches.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention it when several load balancers each see only partial information.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="backpressure">
+  <h2><a class="anchor" href="#backpressure" aria-hidden="true">#</a>Backpressure</h2>
+  <p class="sd-sum">When a producer is faster than a consumer, the difference piles up somewhere. An unbounded buffer grows until memory runs out; a bounded buffer either slows the producer (backpressure) or drops work. Make the producer faster than the consumer and pick a strategy.</p>
+  <div class="viz" data-viz="backpressure"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Bounded queues make overload visible instead of hiding it in memory.</li><li>Block or slow the producer (TCP flow control, reactive streams, Kafka consumer pull).</li><li>Drop or sample when freshness matters more than completeness (metrics, video frames).</li><li>Return 429/503 so upstream callers back off.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Protects memory and latency; failures become explicit.</li><li class="con">Upstream must handle being slowed or rejected.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Streaming pipelines, worker queues, logging agents, any producer–consumer pair.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Ask &quot;what happens when the consumer is slower?&quot; for every queue in a design.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/14-task-queues-and-background-jobs.html">Ch. 14: Task Queues and Background Jobs</a> · <a href="../chapters/21-scaling-and-performance-part-one.html">Ch. 21: Scaling and Performance, Part One</a></p>
+</section>
+<section class="sd-concept" id="failover">
+  <h2><a class="anchor" href="#failover" aria-hidden="true">#</a>Failover: Active-Passive vs Active-Active</h2>
+  <p class="sd-sum">Redundancy only helps if traffic moves when something fails. Active-passive keeps a standby ready to take over; active-active serves traffic from every copy all the time.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["vip","Virtual IP / DNS",390,50,"lb"],["a","Node A",200,200,"svc"],["b","Node B",580,200,"svc"],["hb","Heartbeat",390,200,"svc"],["st","Shared / replicated state",390,330,"db"]],"scenarios":[{"name":"Active-passive","steps":[["vip","a","all traffic","A is active; B is a hot standby."],["a","hb","heartbeat","","async"],["hb","b","A alive","","async"],["a","st","replicate","State replicates to B.","async"],["!","a","down","A fails; heartbeats stop."],["!","b","ok","B takes over the virtual IP (after a quorum check to avoid split brain)."],["vip","b","all traffic","Downtime = detection + takeover time; B’s capacity was idle until now.","ok"]]},{"name":"Active-active","steps":[["vip","a","50%","Both nodes serve traffic."],["vip","b","50%",""],["!","a","down","A fails."],["vip","b","100%","Traffic shifts immediately; B must have capacity for everything (plan for N+1).","ok"],["b","st","writes","Writes on both sides need conflict handling or partitioning.","async"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Active-passive: simpler data consistency; standby cost; failover time.</li><li>Active-active: no idle capacity, faster recovery; harder consistency.</li><li>Test failover regularly: untested failover usually fails.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Removes single points of failure.</li><li class="con">More infrastructure; failover logic is itself a source of outages.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Active-passive for databases; active-active for stateless tiers and multi-region reads.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Identify every single point of failure in your diagram, including the load balancer.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a> · <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="batch-stream">
+  <h2><a class="anchor" href="#batch-stream" aria-hidden="true">#</a>Batch vs Stream Processing</h2>
+  <p class="sd-sum">Batch processing runs over a bounded dataset on a schedule (MapReduce, Spark jobs); stream processing handles unbounded events continuously (Flink, Kafka Streams). Many platforms combine both.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["src","Events",100,190,"client"],["lake","Data lake (S3)",340,80,"db"],["job","Nightly Spark job",590,80,"svc"],["k","Kafka",340,300,"queue"],["fl","Flink job",590,300,"svc"],["out","Dashboards",760,190,"svc"]],"scenarios":[{"name":"Batch","steps":[["src","lake","files every hour","Collect a bounded set of data."],["job","lake","read all of yesterday","At 02:00, process everything at once: map, shuffle, reduce."],["job","out","daily report","High throughput and simple to recompute, but results are hours old.","ok"]]},{"name":"Stream","steps":[["src","k","event","Each event is published as it happens."],["k","fl","event","The stream job updates windowed aggregates continuously.","async"],["fl","out","updated count","Results within seconds; harder to get exactly right (late data, state).","ok"]]},{"name":"Lambda / Kappa","steps":[["src","k","event","Kappa: one streaming pipeline handles everything; reprocess by replaying the log."],["k","fl","live","","async"],["k","lake","archive","Lambda: a batch layer recomputes accurate results while a speed layer gives fresh approximations.","async"],["fl","out","fresh","","ok"],["job","out","corrected","","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Batch: bounded input, high throughput, simple retries (rerun the job).</li><li>Stream: unbounded input, low latency, needs state, windows and watermarks.</li><li>Kappa architecture replays a durable log to recompute.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Choose freshness or simplicity per use case.</li><li class="con">Two pipelines (Lambda) means duplicated logic.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Batch for reports, ML training, backfills; stream for alerts, fraud, live metrics.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Ask how fresh the result must be before choosing.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/14-task-queues-and-background-jobs.html">Ch. 14: Task Queues and Background Jobs</a></p>
+</section>
+<section class="sd-concept" id="p2p">
+  <h2><a class="anchor" href="#p2p" aria-hidden="true">#</a>Peer-to-Peer Architecture</h2>
+  <p class="sd-sum">In peer-to-peer systems, every node is both client and server. Peers find each other and exchange pieces of data directly, so capacity grows with every new user. BitTorrent, IPFS and blockchains work this way.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["t","Tracker / DHT",390,50,"db"],["p1","Peer A (new)",140,200,"client"],["p2","Peer B",390,200,"client"],["p3","Peer C",640,200,"client"],["p4","Peer D",390,330,"client"]],"scenarios":[{"name":"Swarm download","steps":[["p1","t","who has file X?","A tracker or distributed hash table (DHT) lists peers holding pieces of the file."],["t","p1","B, C, D",""],["p2","p1","piece 1","Download different pieces from different peers in parallel.","async"],["p3","p1","piece 2","","async"],["p4","p1","piece 3","","async"],["p1","p4","piece 1","A immediately uploads pieces it already has to others.","ok"],["!","p3","down","C leaves; others still have its pieces."],["p2","p1","piece 4","Every piece is verified by hash before use.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Discovery: trackers or DHTs (Kademlia) map content to peers.</li><li>Content split into hashed pieces; rarest-first downloading keeps pieces available.</li><li>NAT traversal (STUN/TURN) lets peers behind routers connect (also used by WebRTC).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Scales with demand; no central bandwidth bill; resilient.</li><li class="con">Hard to control, secure and moderate; peers churn constantly.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Large file distribution, live video (WebRTC mesh), decentralised storage.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Video calls use P2P (WebRTC) for small groups and an SFU server for larger ones.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html">Ch. 2: What Is a Backend, and Why Do We Need One?</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="advanced-data-patterns.html"><small>← Previous</small><strong>Advanced: Database Internals and Data Patterns</strong></a>
+  <a class="pager-card next" href="practical.html"><small>Next →</small><strong>Practical Patterns and Tools</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#split-brain">Split Brain and Quorums</a></li><li><a href="#phi-accrual">Phi Accrual Failure Detection</a></li><li><a href="#power-of-two">Power of Two Choices</a></li><li><a href="#backpressure">Backpressure</a></li><li><a href="#failover">Failover: Active-Passive vs Active-Active</a></li><li><a href="#batch-stream">Batch vs Stream Processing</a></li><li><a href="#p2p">Peer-to-Peer Architecture</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

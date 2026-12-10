@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 28: OpenAPI | Backend Engineering from First Principles</title>
+<meta name="description" content="In which three copies of the same knowledge drift apart, we give network calls the signatures that compilers give functions, trace OpenAPI from Wordnik to the Linux Foundation, build a description field by field, and run a design-first pipeline from linter to mock server to generated code to contract tests.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Chapter 28: OpenAPI | Backend Engineering from First Principles">
+<meta property="og:description" content="In which three copies of the same knowledge drift apart, we give network calls the signatures that compilers give functions, trace OpenAPI from Wordnik to the Linux Foundation, build a description field by field, and run a design-first pipeline from linter to mock server to generated code to contract tests.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="chapter" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" open>
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class="active"><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" >
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="../modules/module-7-architecture-and-delivery.html">Module 7: Contracts and Delivery</a> / <span>Chapter 28</span></nav>
+<header class="chapter-head">
+  <div class="eyebrow">Chapter Twenty-Eight</div>
+  <h1>OpenAPI: <span>The Contract Between Clients and Servers</span></h1>
+  <blockquote class="epigraph"><p>“We often code faster than we can document.”</p><cite>— Tony Tam, on why Swagger was born</cite></blockquote>
+  <p class="blurb">In which three copies of the same knowledge drift apart, we give network calls the signatures that compilers give functions, trace OpenAPI from Wordnik to the Linux Foundation, build a description field by field, and run a design-first pipeline from linter to mock server to generated code to contract tests.</p>
+  <div class="meta"><span>⏱ 13 min read</span><span>▤ 23 sections</span><button class="mark-done" data-ch="28" type="button">Mark as complete</button></div>
+</header>
+<article class="prose">
+<h2 id="three-copies-of-the-truth"><a class="anchor" href="#three-copies-of-the-truth" aria-hidden="true">#</a>Three Copies of the Truth</h2>
+<p>Look again at the <strong>task board</strong>. Its route table has about six routes; take one, <code>/api/move</code>. It accepts a <strong>JSON body</strong> with three fields, <code>taskId</code>, <code>to</code> and <code>actor</code>, and depending on what happens below, responds <strong>200</strong>, <strong>400</strong> or <strong>404</strong> for client problems, or <strong>500</strong> or <strong>502</strong> when something breaks on the server. The React frontend "knows" all of this: the path, the three fields, and that <strong>404 means the task doesn’t exist</strong>.</p>
+<p>Where does that knowledge live? In <strong>three places</strong>: the <strong>backend handler</strong> that reads the body; the <strong>frontend</strong> fetch or Axios call; and perhaps a <strong>document</strong> someone wrote. Three copies of one truth, and the problem is <strong>keeping them in sync</strong>.</p>
+<p>Here is how it fails. A teammate renames <code>to</code> to <code>column</code>. They update the handler, and they must update the frontend, or validation fails. But the <strong>document enforces nothing</strong>, so they forget it. A couple of sprints later, a new engineer integrates the endpoint on another page. They trust the document, which claims to be the source of truth, send the <strong>old field name</strong>, and get a <strong>validation error</strong>. That is the problem of <strong>multiple sources of truth</strong>.</p>
+<figure class="diagram"><img src="../assets/img/ch28_three_copies.png" alt="Figure 28.1 — Three copies of one truth, drifting" loading="lazy"><figcaption>Figure 28.1 — Three copies of one truth, drifting</figcaption></figure>
+<h2 id="signatures-across-the-network"><a class="anchor" href="#signatures-across-the-network" aria-hidden="true">#</a>Signatures Across the Network</h2>
+<p>This problem only appears <strong>across a network hop</strong>. Inside a Go codebase, a function has a <strong>signature</strong>. Rename a struct field, or change a type from string to integer, and every call site fails <strong>at compile time</strong>; you catch it while developing. Across <strong>HTTP</strong> there are <strong>no signatures</strong>. Renamed fields and changed types surface only <strong>at runtime</strong>, in production, unless you do what this chapter describes.</p>
+<p>The idea: <strong>give remote calls a signature too</strong>. Pin down the <strong>routes</strong>, the <strong>path and query parameters</strong>, the <strong>body fields</strong> down to each field’s <strong>type</strong>, and every <strong>response</strong> an endpoint can return. Put it in one central document that is not prose but <strong>machine-readable</strong>, so the contract can be <strong>enforced</strong> across the network. That document is an <strong>OpenAPI</strong> description.</p>
+<h2 id="what-an-openapi-description-is"><a class="anchor" href="#what-an-openapi-description-is" aria-hidden="true">#</a>What an OpenAPI Description Is</h2>
+<p><strong>Just a file</strong>, in <strong>JSON or YAML</strong> (both fully supported), listing your API’s endpoints and, for each, its <strong>inputs, outputs and behaviour</strong>. The official definition holds three ideas. It is <strong>language-agnostic</strong>: it documents behaviour, not whether you wrote Go, Node, Python, Java or PHP. It is <strong>for humans and computers</strong>: people get interactive docs, programs parse it to generate code and validation. And it means you <strong>need nothing else</strong>: not the source code, not an outdated text document, not the browser’s network tab. <strong>The file alone is enough.</strong></p>
+<h2 id="a-short-history"><a class="anchor" href="#a-short-history" aria-hidden="true">#</a>A Short History</h2>
+<p>In <strong>2010</strong>, a startup called <strong>Wordnik</strong> had an API, about <strong>six engineers</strong>, and customers wanting <strong>SDKs</strong> in Python, PHP, JavaScript and more, each with documentation. <strong>Tony Tam</strong> started a specification, because, as he put it, <strong>"we often code faster than we can document."</strong> The idea: the server <strong>describes itself in a JSON file</strong>, and different programs read it for different purposes, one rendering friendly documentation, another <strong>generating client libraries</strong> in any language. The only requirement is that the description <strong>reflects the truth</strong>. Why JSON and not prose? So that <strong>any program can parse, search and act on it</strong>.</p>
+<p>A designer at Wordnik named the project <strong>"Swagger."</strong> <strong>Swagger 1.0</strong> was open-sourced in <strong>2011</strong>; <strong>2.0</strong> followed in <strong>2014</strong>, and adoption grew. In <strong>2015</strong>, <strong>SmartBear</strong> bought it and <strong>donated the specification to the Linux Foundation</strong>, with founding members including <strong>Google, Microsoft, IBM</strong> and <strong>PayPal</strong>. In <strong>January 2016</strong> it was renamed <strong>OpenAPI</strong>, with no change in content: OpenAPI 2.0 <strong>is</strong> Swagger 2.0. The current version is <strong>3.2.0</strong>, but most people still write <strong>3.1</strong>, because most tools (doc renderers, generators) only support 3.1. Pin your version to what your tools understand.</p>
+<figure class="diagram"><img src="../assets/img/ch28_history.png" alt="Figure 28.2 — From Swagger to OpenAPI" loading="lazy"><figcaption>Figure 28.2 — From Swagger to OpenAPI</figcaption></figure>
+<h2 id="what-one-file-gives-you"><a class="anchor" href="#what-one-file-gives-you" aria-hidden="true">#</a>What One File Gives You</h2>
+<ol><li><strong>Documentation</strong>, often <strong>interactive</strong>: tools like <strong>Swagger UI</strong> and <strong>Scalar</strong> let readers paste a sample body, add an <strong>access token</strong>, make real calls and inspect responses.</li><li><strong>Client generation</strong>: ready-made functions to call your API, instead of hand-written fetch calls.</li><li><strong>Server generation</strong>: interfaces and boilerplate, protected against drift.</li><li><strong>Automatic validation</strong>: libraries can check incoming parameters and bodies against the spec, so you don’t rewrite validation code.</li></ol>
+<p>I consider it one of the <strong>most useful, productive things you can add to a codebase</strong>. Backend, frontend and infrastructure engineers all benefit.</p>
+<h2 id="four-confusing-terms"><a class="anchor" href="#four-confusing-terms" aria-hidden="true">#</a>Four Confusing Terms</h2>
+<div class="table-wrap"><table><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>OpenAPI Specification (OAS)</td><td>The <strong>rules</strong>: which fields must exist and what they mean</td></tr><tr><td>OpenAPI Description (OAD)</td><td><strong>Your file</strong>, following those rules: usually <code>openapi.yaml</code> or <code>openapi.json</code></td></tr><tr><td>OpenAPI Initiative (OAI)</td><td>The <strong>organisation</strong> maintaining the spec, part of the <strong>Linux Foundation</strong></td></tr><tr><td>Swagger</td><td>The spec’s <strong>old name</strong>; today, a <strong>tool</strong>, the interactive UI</td></tr></tbody></table></div>
+<p>So when someone says "the Swagger file," they mean the OpenAPI description; "Swagger UI" is the tool that renders it. As for format: <strong>YAML is a superset of JSON</strong>, and most people prefer it because <strong>JSON doesn’t allow comments</strong>.</p>
+<div class="ornament" aria-hidden="true">❦</div>
+<h2 id="the-minimal-file"><a class="anchor" href="#the-minimal-file" aria-hidden="true">#</a>The Minimal File</h2>
+<figure class="code"><div class="code-bar"><span>The smallest valid description</span><button class="copy" type="button">Copy</button></div><pre><code>openapi: 3.1.1
+info:
+  title: Task Board API
+  version: 1.0.0
+paths: {}</code></pre></figure>
+<p>Three fields. <code>openapi</code> declares which <strong>spec version</strong> the file follows. <code>info</code> gives a <strong>title</strong> and a <strong>version</strong>. <code>paths</code> lists the endpoints. A common confusion: there are <strong>two versions</strong> here. <code>openapi: 3.1.1</code> is the <strong>spec’s</strong> version; <code>info.version</code> is <strong>your API’s</strong> version (the versioning we discussed under routing). Formally, <code>openapi</code> and <code>info</code> are required, plus <strong>at least one</strong> of <code>paths</code>, <code>components</code> or <code>webhooks</code>. Optional root fields include <code>servers</code>, <code>security</code> and <code>tags</code>.</p>
+<h2 id="servers-and-paths"><a class="anchor" href="#servers-and-paths" aria-hidden="true">#</a>Servers and Paths</h2>
+<p><code>servers</code> is a <strong>list</strong>, because your API lives in several places: local, staging, production. Write each <strong>base URL once</strong>; from then on, paths are relative. <code>paths</code> is a <strong>map</strong> whose keys start with <code>/</code>. Each value is a <strong>path item</strong>: everything you can do at that URL, with <strong>one entry per HTTP method</strong>. <code>/api/board</code> has a <strong>get</strong>; <code>/api/move</code> has a <strong>post</strong>. To fetch one entity by ID, HTTP semantics call for a <strong>path parameter</strong>, and since the ID can’t be known in advance, the segment is written in <strong>curly braces</strong>: <code>/api/tasks/{taskId}</code>.</p>
+<h2 id="operations"><a class="anchor" href="#operations" aria-hidden="true">#</a>Operations</h2>
+<p>Each method under a path is an <strong>operation</strong>, with a one-line <code>summary</code>, a longer <code>description</code> (which supports <strong>Markdown</strong>), <code>tags</code> to group endpoints in rendered docs, and an <code>operationId</code>. My advice: <strong>write the operationId like a function name</strong>, such as <code>getBoard</code> or <code>moveTask</code>, because code generators turn each operation into a <strong>real function</strong> your client calls. It must be <strong>unique across the whole file</strong>. Operations also hold <strong>parameters</strong>, a <strong>request body</strong> and <strong>responses</strong>.</p>
+<h2 id="parameters"><a class="anchor" href="#parameters" aria-hidden="true">#</a>Parameters</h2>
+<p>The <code>in</code> field says where a parameter lives: <strong>path</strong>, <strong>query</strong>, <strong>header</strong> or <strong>cookie</strong>. On the task board, the <strong>poll</strong> endpoint takes <code>since</code> as a <strong>query</strong> parameter, an integer meaning the last sequence number the client saw. The <strong>events</strong> stream accepts the same value as a <strong>header</strong>, <code>Last-Event-ID</code>, which the <strong>browser itself sends</strong> when it reconnects. Each parameter has a <code>name</code>, <code>in</code>, a <code>required</code> flag and a <code>schema</code>. <strong>Path parameters must always be required</strong>; an optional one would describe two different URLs.</p>
+<h2 id="request-bodies"><a class="anchor" href="#request-bodies" aria-hidden="true">#</a>Request Bodies</h2>
+<p>POST, PUT and PATCH bodies go under <code>requestBody</code>, described by <code>content</code>: a map from <strong>media type</strong> (the <code>Content-Type</code> label) to the body’s <strong>schema</strong>. Usually that is <code>application/json</code>; <code>multipart/form-data</code> for <strong>file uploads</strong>; <code>application/x-www-form-urlencoded</code> for classic HTML forms. For <code>/api/move</code>, <code>taskId</code> and <code>to</code> are <strong>required</strong>, while <code>actor</code> is <strong>optional</strong> and the backend <strong>defaults it to "guest."</strong> Notice what just happened: the spec stated backend behaviour <strong>without anyone reading backend code</strong>. That is the whole point.</p>
+<h2 id="responses"><a class="anchor" href="#responses" aria-hidden="true">#</a>Responses</h2>
+<p>Responses are keyed by <strong>status code</strong>, <strong>in quotes</strong>. Each needs a <code>description</code> and usually <code>content</code>, shaped like a request body but describing what comes back.</p>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Meaning for /api/move</th></tr></thead><tbody><tr><td>200</td><td>Returns the resulting <strong>event</strong></td></tr><tr><td>400</td><td>An <strong>error</strong> object: invalid input</td></tr><tr><td>404</td><td>No task with that ID</td></tr><tr><td>502</td><td>The move <strong>succeeded</strong>, but publishing to the <strong>message bus</strong> failed</td></tr></tbody></table></div>
+<figure class="code"><div class="code-bar"><span>The move operation, described</span><button class="copy" type="button">Copy</button></div><pre><code>paths:
+  /api/move:
+    post:
+      operationId: moveTask
+      summary: Move a task to another column
+      tags: [tasks]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [taskId, to]
+              properties:
+                taskId: { type: string }
+                to:
+                  type: string
+                  enum: [todo, doing, done]
+                actor: { type: string, default: guest }
+      responses:
+        &quot;200&quot;:
+          description: The resulting event
+          content:
+            application/json:
+              schema: { $ref: &quot;#/components/schemas/Event&quot; }
+        &quot;404&quot;: { description: No such task }</code></pre></figure>
+<h2 id="schemas"><a class="anchor" href="#schemas" aria-hidden="true">#</a>Schemas</h2>
+<p><strong>Schema objects</strong> describe data, which is what clients rely on most. The types are <strong>string, number, integer, boolean, array, object</strong> and <strong>null</strong>. Objects have <strong>properties</strong>, which may themselves be objects. Strings can carry <code>minLength</code>, <code>maxLength</code>, a regex <code>pattern</code>, or an <code>enum</code> of allowed values (a status of active, inactive or deleted). Numbers take <code>minimum</code> and <code>maximum</code>. Arrays describe their <code>items</code>. Combine them, and you can describe almost any structure. (These are <strong>JSON Schema</strong> rules; OpenAPI 3.1 is fully aligned with JSON Schema.) There is also a <strong>security</strong> section, describing how clients authenticate and what token they send.</p>
+<h2 id="reuse-with-components"><a class="anchor" href="#reuse-with-components" aria-hidden="true">#</a>Reuse with Components</h2>
+<p>Repeating the same Event or Error shape under every response invites drift inside the spec itself. Define shared pieces once under <code>components</code> (<code>schemas</code>, <code>parameters</code>, <code>responses</code>, <code>securitySchemes</code>) and point to them with <code>$ref</code>, as the 200 response above does.</p>
+<figure class="code"><div class="code-bar"><span>Shared schemas and a security scheme</span><button class="copy" type="button">Copy</button></div><pre><code>components:
+  schemas:
+    Event:
+      type: object
+      required: [seq, type, taskId]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        type: { type: string, enum: [task.moved] }
+        taskId: { type: string }
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+security:
+  - bearer: []</code></pre></figure>
+<div class="ornament" aria-hidden="true">❦</div>
+<h2 id="code-first-vs-design-first"><a class="anchor" href="#code-first-vs-design-first" aria-hidden="true">#</a>Code-First vs Design-First</h2>
+<p>The spec is the contract that both server and client build on. Which comes first? In <strong>code-first</strong>, you write the handlers and services, then <strong>derive</strong> the description, from annotations above handlers or from the types themselves; the file is a <strong>by-product</strong>. In <strong>design-first</strong> (contract-first), you write the <strong>description first</strong>, then the server, clients, mocks and tests from it; <strong>the contract is the source of truth</strong>.</p>
+<p>The Swagger team began code-first (they had a server and wanted a file from it) but concluded, in a <strong>2013</strong> talk, that <strong>contract-first makes more sense</strong>. My path was the same: I started by bolting OpenAPI onto existing servers, but on almost every new project for years I have gone design-first. <strong>Frontend and backend start in parallel</strong>, with no one waiting, because both agreed on behaviour. And it suits the <strong>age of AI agents</strong>: settle the contract with your agents first, then run <strong>one agent on the server and another on the frontend</strong>, neither blocking the other.</p>
+<h2 id="code-first-in-practice"><a class="anchor" href="#code-first-in-practice" aria-hidden="true">#</a>Code-First in Practice</h2>
+<p>In <strong>Tasker</strong>, the production Go app, I use a code-driven approach: <strong>Zod</strong> schemas define the data; a <strong>ts-rest</strong> contract maps them to paths and methods; a generator turns the contract into <code>openapi.json</code>; and the Go server <strong>serves</strong> that file for interactive docs. I never hand-write <code>openapi.json</code>, which is one reason I haven’t covered every corner of the spec. You need to understand three things per endpoint: <strong>the path</strong>, <strong>the inputs</strong> (query, path, headers, body) and <strong>the responses</strong> (schemas and status codes). Everything else is JavaScript objects.</p>
+<p>I prefer this to comment annotations above handlers: real code is <strong>easier to maintain and harder to let drift</strong> than comments. And <strong>FastAPI</strong> in Python integrates beautifully: it reads your handlers’ <strong>type annotations</strong>, generates the description in the background, and serves it.</p>
+<figure class="code"><div class="code-bar"><span>A ts-rest contract that generates OpenAPI</span><button class="copy" type="button">Copy</button></div><pre><code>const contract = c.router({
+  moveTask: {
+    method: &quot;POST&quot;,
+    path: &quot;/api/move&quot;,
+    body: z.object({
+      taskId: z.string(),
+      to: z.enum([&quot;todo&quot;, &quot;doing&quot;, &quot;done&quot;]),
+      actor: z.string().default(&quot;guest&quot;),
+    }),
+    responses: { 200: Event, 404: ErrorBody },
+  },
+});
+const spec = generateOpenApi(contract, { info });</code></pre></figure>
+<h2 id="a-design-first-pipeline"><a class="anchor" href="#a-design-first-pipeline" aria-hidden="true">#</a>A Design-First Pipeline</h2>
+<p>The task board has <strong>no description yet</strong>; it is small and new, which makes it a perfect place to build the design-first habit. Here is the full pipeline.</p>
+<figure class="diagram"><img src="../assets/img/ch28_pipeline.png" alt="Figure 28.3 — One file feeding the whole pipeline" loading="lazy"><figcaption>Figure 28.3 — One file feeding the whole pipeline</figcaption></figure>
+<ol><li><strong>Lint with Spectral.</strong> Like ESLint for your spec: it flags a missing description, an operation with no <code>operationId</code>, a response with no schema. In my demo it found <strong>three</strong> problems (no <strong>contact</strong> in <code>info</code>, and two operations without descriptions); I fixed them, and it passed.</li><li><strong>Mock with Prism.</strong> It reads the spec, before any backend exists, and serves the <strong>examples</strong> you documented. A frontend team builds against it while the backend team writes handlers. Calling the board endpoint returned the spec’s example; move accepted the documented schema.</li><li><strong>Generate the client</strong> with <strong>openapi-typescript</strong> (types from your schemas) and <strong>openapi-fetch</strong> (the calls). Misspell a field or pass the wrong type, and the <strong>compiler</strong> complains.</li><li><strong>Generate the server</strong> with <strong>oapi-codegen</strong> for Go (other languages have equivalents). It writes <strong>interfaces</strong> your handlers must satisfy. I added a field to the spec and regenerated, and the <strong>build failed at the handler</strong>: the contract now <strong>enforces</strong> the implementation.</li><li><strong>Render docs</strong> from the same file: <strong>Swagger UI</strong> with its "Try it out" button, <strong>ReDoc</strong>, or <strong>Scalar</strong>, my favourite for its clean, modern UI.</li><li><strong>Test the real server with Schemathesis.</strong> It generates <strong>valid and invalid</strong> requests from your schemas, sends them to the running server, and flags every response that breaks the contract.</li></ol>
+<figure class="code"><div class="code-bar"><span>The pipeline as commands</span><button class="copy" type="button">Copy</button></div><pre><code>npx @stoplight/spectral-cli lint openapi.yaml
+npx @stoplight/prism-cli mock openapi.yaml
+npx openapi-typescript openapi.yaml -o api.d.ts
+oapi-codegen -generate types,chi-server \
+  -package api openapi.yaml &gt; api/api.gen.go
+schemathesis run openapi.yaml \
+  --url http://localhost:8080</code></pre></figure>
+<figure class="code"><div class="code-bar"><span>A typed client: the renamed field is caught at compile time</span><button class="copy" type="button">Copy</button></div><pre><code>import createClient from &quot;openapi-fetch&quot;;
+import type { paths } from &quot;./api&quot;;
+const api = createClient&lt;paths&gt;({
+  baseUrl: &quot;http://localhost:8080&quot; });
+const { data, error } = await api.POST(&quot;/api/move&quot;, {
+  body: { taskId: &quot;t1&quot;, to: &quot;done&quot; },
+});
+// body: { taskId: &quot;t1&quot;, column: &quot;done&quot; }
+//   -&gt; compile error: &quot;column&quot; is not a known field</code></pre></figure>
+<p>Throughout, <strong>one file is the single source of truth</strong>: client, mock and server must all agree with it. The opening story can’t happen anymore. Rename <code>to</code> in the spec, and the frontend and backend both refuse to compile until they agree.</p>
+<h2 id="openapi-in-the-real-world"><a class="anchor" href="#openapi-in-the-real-world" aria-hidden="true">#</a>OpenAPI in the Real World</h2>
+<p>The same file builds <strong>API clients</strong> and lets <strong>API gateways validate</strong> requests before they reach you. Large platforms <strong>publish</strong> their descriptions: <strong>GitHub’s</strong> runs to about <strong>344,000 lines</strong>, <strong>Stripe’s</strong> to about <strong>171,000</strong>. That is what people mean by "OpenAPI is the standard": the industry has settled on it to describe its systems. And a very modern use: when you give an <strong>AI agent</strong> a tool to call, an OpenAPI description tells it <strong>how</strong>.</p>
+<div class="gd-label" id="going-deeper-versioning-the-contract"><span>Going deeper</span><h2>Versioning the Contract</h2></div>
+<p>Once clients depend on your contract, changing it is a public act. <strong>Additive</strong> changes are safe: a new endpoint, a new <strong>optional</strong> field, a new response field that clients can ignore. <strong>Breaking</strong> changes include removing or renaming a field, making an optional field required, narrowing an enum, and changing a type. Tools such as <strong>oasdiff</strong> compare two versions of a description and fail CI on breaking changes. When you must break, publish a new version (<code>/v2</code>, as in the routing chapter), mark old operations <code>deprecated: true</code>, and give clients a migration window.</p>
+<h2 id="looking-back"><a class="anchor" href="#looking-back" aria-hidden="true">#</a>Looking Back</h2>
+<ul><li>Compilers enforce signatures inside a codebase; <strong>across the network</strong>, nothing does, unless you add a contract.</li><li>An <strong>OpenAPI description</strong> is a JSON or YAML file describing paths, operations, parameters, bodies, responses, schemas and security.</li><li>Swagger (2010–2015) became <strong>OpenAPI</strong> under the Linux Foundation; write <strong>3.1</strong> for tool support.</li><li>Give every operation a unique, function-like <strong>operationId</strong>; reuse shapes with <strong>components</strong> and <code>$ref</code>.</li><li>Prefer <strong>design-first</strong> for new projects; code-first libraries like <strong>ts-rest</strong> and <strong>FastAPI</strong> are good alternatives.</li><li>Pipeline: <strong>Spectral</strong>, <strong>Prism</strong>, <strong>openapi-typescript/openapi-fetch</strong>, <strong>oapi-codegen</strong>, <strong>Swagger UI/ReDoc/Scalar</strong>, <strong>Schemathesis</strong>.</li></ul>
+<h2 id="glossary"><a class="anchor" href="#glossary" aria-hidden="true">#</a>Glossary</h2>
+<div class="table-wrap"><table><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>OAS / OAD / OAI</td><td>The specification / your description file / the organisation.</td></tr><tr><td>Path item</td><td>Everything possible at one URL, one entry per method.</td></tr><tr><td>Operation</td><td>One method on one path, with its inputs and outputs.</td></tr><tr><td>operationId</td><td>A unique name per operation, used as a generated function name.</td></tr><tr><td>Media type</td><td>The Content-Type of a body, mapped to its schema.</td></tr><tr><td>Schema object</td><td>A JSON Schema description of data.</td></tr><tr><td>$ref</td><td>A reference to a reusable component.</td></tr><tr><td>Design-first</td><td>Writing the contract before the code.</td></tr><tr><td>Mock server</td><td>A fake server answering from documented examples.</td></tr><tr><td>Contract testing</td><td>Checking a real server’s responses against the description.</td></tr></tbody></table></div>
+<h2 id="check-your-understanding"><a class="anchor" href="#check-your-understanding" aria-hidden="true">#</a>Check Your Understanding</h2>
+<ol><li>Where do the three copies of an endpoint’s truth live, and how do they drift?</li><li>Why do network boundaries lack the safety that compilers provide?</li><li>Who created Swagger and why, and how did it become OpenAPI?</li><li>Distinguish OAS, OAD, OAI and Swagger.</li><li>What are the two "versions" in a description?</li><li>Why must path parameters be required?</li><li>Why write operationIds like function names?</li><li>Compare code-first and design-first, with one advantage of design-first.</li><li>Name the tool for each pipeline stage: lint, mock, client, server, docs, contract test.</li></ol>
+<details class="answers"><summary>Show answers</summary><p><strong>1.</strong> The backend handler, the frontend call, and a document. A rename updates code but not the unenforced document.</p><p><strong>2.</strong> HTTP has no signatures, so renamed fields or changed types only fail at runtime.</p><p><strong>3.</strong> Tony Tam at Wordnik, because they coded faster than they could document. SmartBear donated it to the Linux Foundation, and it was renamed in 2016.</p><p><strong>4.</strong> The rules; your file; the organisation; the old name, now a UI tool.</p><p><strong>5.</strong> <code>openapi</code> is the spec version; <code>info.version</code> is your API’s version.</p><p><strong>6.</strong> An optional path parameter would describe two different URLs.</p><p><strong>7.</strong> Generators turn operations into real functions with those names.</p><p><strong>8.</strong> Code-first derives the file from code; design-first writes the contract first. Frontend and backend can then work in parallel.</p><p><strong>9.</strong> Spectral, Prism, openapi-typescript with openapi-fetch, oapi-codegen, Swagger UI/ReDoc/Scalar, Schemathesis.</p></details>
+<h2 id="chapter-summary"><a class="anchor" href="#chapter-summary" aria-hidden="true">#</a>Chapter Summary</h2>
+<div class="table-wrap"><table><thead><tr><th>Topic</th><th>In short</th></tr></thead><tbody><tr><td>Problem</td><td>Multiple sources of truth drift across network boundaries.</td></tr><tr><td>Solution</td><td>One machine-readable OpenAPI description.</td></tr><tr><td>Structure</td><td>openapi, info, servers, paths, operations, parameters, bodies, responses, schemas, components, security.</td></tr><tr><td>Approach</td><td>Design-first for new work; code-first via ts-rest or FastAPI.</td></tr><tr><td>Pipeline</td><td>Lint, mock, generate client and server, render docs, contract-test.</td></tr></tbody></table></div>
+</article>
+<section class="chapter-end">
+  <button class="mark-done big" data-ch="28" type="button">Mark as complete</button>
+  <div class="pager">
+    <a class="pager-card prev" href="27-the-twelve-factor-app.html"><small>← Previous</small><strong>The Twelve-Factor App</strong></a>
+    <a class="pager-card next" href="29-webhooks.html"><small>Next →</small><strong>Webhooks</strong></a>
+  </div>
+</section>
+</main>
+<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><ol><li><a href="#three-copies-of-the-truth">Three Copies of the Truth</a></li><li><a href="#signatures-across-the-network">Signatures Across the Network</a></li><li><a href="#what-an-openapi-description-is">What an OpenAPI Description Is</a></li><li><a href="#a-short-history">A Short History</a></li><li><a href="#what-one-file-gives-you">What One File Gives You</a></li><li><a href="#four-confusing-terms">Four Confusing Terms</a></li><li><a href="#the-minimal-file">The Minimal File</a></li><li><a href="#servers-and-paths">Servers and Paths</a></li><li><a href="#operations">Operations</a></li><li><a href="#parameters">Parameters</a></li><li><a href="#request-bodies">Request Bodies</a></li><li><a href="#responses">Responses</a></li><li><a href="#schemas">Schemas</a></li><li><a href="#reuse-with-components">Reuse with Components</a></li><li><a href="#code-first-vs-design-first">Code-First vs Design-First</a></li><li><a href="#code-first-in-practice">Code-First in Practice</a></li><li><a href="#a-design-first-pipeline">A Design-First Pipeline</a></li><li><a href="#openapi-in-the-real-world">OpenAPI in the Real World</a></li><li><a href="#going-deeper-versioning-the-contract">Going Deeper: Versioning the Contract</a></li><li><a href="#looking-back">Looking Back</a></li><li><a href="#glossary">Glossary</a></li><li><a href="#check-your-understanding">Check Your Understanding</a></li><li><a href="#chapter-summary">Chapter Summary</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script>
+</body>
+</html>

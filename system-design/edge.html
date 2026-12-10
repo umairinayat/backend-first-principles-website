@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Networking and the Edge | System Design Visualized</title>
+<meta name="description" content="How traffic gets to your servers, and how you protect them.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Networking and the Edge | System Design Visualized">
+<meta property="og:description" content="How traffic gets to your servers, and how you protect them.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class="active"><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class=""><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Networking and the Edge</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 2 of 20</div><h1>Networking and the Edge</h1><p class="tagline">How traffic gets to your servers, and how you protect them.</p>
+<div class="chips"><a href="#proxies">Forward and Reverse Proxies</a><a href="#load-balancing">Load Balancing Algorithms</a><a href="#health-checks">Health Checks and Failover</a><a href="#cdn">Content Delivery Networks</a><a href="#api-gateway">API Gateway</a><a href="#rate-limiting">Rate Limiting</a><a href="#realtime">Polling, Long Polling, SSE and WebSockets</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="proxies">
+  <h2><a class="anchor" href="#proxies" aria-hidden="true">#</a>Forward and Reverse Proxies</h2>
+  <p class="sd-sum">A forward proxy acts for clients (hiding them from servers); a reverse proxy acts for servers (hiding them from clients). Nginx, Caddy, Envoy and HAProxy are typical reverse proxies.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["c1","Client A",80,90,"client"],["c2","Client B",80,290,"client"],["fp","Forward proxy",260,190,"lb"],["net","Internet",420,190,"svc"],["rp","Reverse proxy",580,190,"lb"],["a1","App 1",720,100,"svc"],["a2","App 2",720,280,"svc"]],"scenarios":[{"name":"Both proxies","steps":[["c1","fp","GET site.com","Corporate clients send traffic through a forward proxy (filtering, caching, anonymity)."],["fp","net","GET (proxy IP)","The site sees the proxy’s IP, not the client’s."],["net","rp","GET","On the server side, a reverse proxy receives every request."],["rp","a2","forward","It terminates TLS, compresses, caches, rate-limits and routes to an app server."],["a2","rp","200","Clients never learn how many servers exist or where they are."],["rp","net","200",""],["net","fp","200",""],["fp","c1","200","Response delivered.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Reverse proxies: TLS termination, compression, static files, caching, routing, rate limiting.</li><li>Forward proxies: egress control, content filtering, shared caching.</li><li>A load balancer is a reverse proxy that specialises in distribution.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Single entry point for security and cross-cutting concerns.</li><li class="con">Another hop and another component to run highly available.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Put a reverse proxy in front of every production web app.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Outbound requests from your servers (webhooks, fetching URLs) should go through an egress proxy to block SSRF.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="load-balancing">
+  <h2><a class="anchor" href="#load-balancing" aria-hidden="true">#</a>Load Balancing Algorithms</h2>
+  <p class="sd-sum">A load balancer decides which server handles each request. Round robin is blind to load; least connections follows the real work. Start the simulation, then switch algorithms and watch how long requests pile up.</p>
+  <div class="viz" data-viz="lb"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Round robin / weighted round robin: take turns, optionally by capacity.</li><li>Least connections: pick the server with the fewest active requests.</li><li>Least response time and resource-based: use measured latency or CPU.</li><li>Consistent hashing on a key (user ID, IP) keeps related requests on one server.</li><li>L4 balancers route TCP/UDP connections; L7 balancers understand HTTP and can route by path, header or cookie.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Horizontal scale and redundancy.</li><li class="pro">Health checks remove failed servers automatically.</li><li class="con">Becomes a single point of failure unless redundant.</li><li class="con">Sticky sessions break even distribution and statelessness.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Least connections for mixed workloads; round robin for uniform, short requests; hashing for cache locality.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention health checks and that the load balancer itself runs as a redundant pair or a managed service.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="health-checks">
+  <h2><a class="anchor" href="#health-checks" aria-hidden="true">#</a>Health Checks and Failover</h2>
+  <p class="sd-sum">Load balancers probe every instance. Failing instances are removed from rotation; recovered ones are added back. Readiness decides traffic; liveness decides restarts.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["lb","Load balancer",150,190,"lb"],["a","Instance A",480,70,"svc"],["b","Instance B",480,190,"svc"],["c","Instance C",480,310,"svc"],["u","Users",150,60,"client"]],"scenarios":[{"name":"Failure","steps":[["lb","a","GET /health","Every second, the balancer probes each instance."],["a","lb","200","","ok"],["lb","b","GET /health",""],["b","lb","200","","ok"],["!","c","down","Instance C crashes."],["lb","c","GET /health","The probe times out.","err"],["u","lb","requests","After a few failures in a row, C leaves the pool."],["lb","a","req","Traffic only goes to healthy instances; users see no errors.","ok"],["lb","b","req","","ok"],["!","c","reset","C restarts and passes several checks in a row…"],["lb","c","req","…so it rejoins the pool.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Use thresholds (e.g. 3 failures to remove, 2 successes to re-add) to avoid flapping.</li><li>Readiness should fail during startup and graceful shutdown.</li><li>Liveness should only check the process itself, never shared dependencies.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Automatic recovery without human action.</li><li class="con">Badly designed checks can remove every instance at once (cascading failure).</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Always, for every service behind a load balancer.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>If the health check calls the database, a slow database makes every instance &quot;unhealthy&quot; together. Keep liveness shallow.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/19-graceful-shutdown.html">Ch. 19: Graceful Shutdown</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a> · <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+<section class="sd-concept" id="cdn">
+  <h2><a class="anchor" href="#cdn" aria-hidden="true">#</a>Content Delivery Networks</h2>
+  <p class="sd-sum">CDNs cache content in edge locations close to users. The first request in a region goes to your origin; later ones are served nearby in a few milliseconds.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["t1","User (Tokyo)",80,90,"client"],["t2","User 2 (Tokyo)",80,290,"client"],["edge","CDN edge Tokyo",330,190,"cdn"],["origin","Origin (Virginia)",650,190,"svc"],["s3","Object storage",650,330,"db"]],"scenarios":[{"name":"Miss then hit","steps":[["t1","edge","GET /app.js","DNS sends the user to the nearest edge (~2–5 ms away)."],["edge","origin","miss → fetch","The edge does not have it yet and fetches from the origin (~150 ms round trip).","err"],["origin","s3","read","The origin (or a bucket) serves the file."],["s3","origin","bytes",""],["origin","edge","200 + Cache-Control","Cache-Control: max-age tells the edge how long to keep it."],["edge","t1","200","First user waited for the long trip."],["t2","edge","GET /app.js","A second user in the same region asks."],["edge","t2","HIT (3 ms)","Served from the edge; the origin never sees it.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Push CDNs upload content ahead of time; pull CDNs fetch on first request.</li><li>Use content-hashed filenames and long TTLs for static assets.</li><li>Purge by URL or tag when content changes.</li><li>Edges also absorb DDoS traffic and can run small functions.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Lower latency worldwide, less origin load, DDoS protection.</li><li class="con">Cache invalidation; personalised content is hard to cache; cost per GB.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Static assets, images, video segments, public API responses.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention cache keys (vary by language or device) and signed URLs for private content.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/13-caching-for-backend-engineers.html">Ch. 13: Caching for Backend Engineers</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a> · <a href="../chapters/25-object-storage-part-two.html">Ch. 25: Object Storage, Part Two</a></p>
+</section>
+<section class="sd-concept" id="api-gateway">
+  <h2><a class="anchor" href="#api-gateway" aria-hidden="true">#</a>API Gateway</h2>
+  <p class="sd-sum">An API gateway is a smart reverse proxy at the front door of many services. It handles authentication, rate limiting, routing, request shaping and metrics once, so each service does not have to.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["m","Mobile app",80,110,"client"],["w","Web app",80,280,"client"],["gw","API gateway",320,190,"lb"],["auth","Auth service",320,50,"svc"],["users","User service",600,80,"svc"],["orders","Order service",600,200,"svc"],["pay","Payment service",600,320,"svc"]],"scenarios":[{"name":"Routing","steps":[["m","gw","GET /orders (token)","Every client talks to one endpoint."],["gw","auth","verify token","Authenticate once at the edge (or verify a JWT locally)."],["auth","gw","user 42","","ok"],["!","gw","hot","Check the rate limit for user 42 and log the request."],["gw","orders","GET /orders?user=42","Route by path to the right service."],["orders","gw","orders",""],["gw","m","200","The client never knows how many services exist.","ok"],["w","gw","GET /dashboard","Some gateways aggregate several calls into one response (backend-for-frontend)."],["gw","users","profile","","async"],["gw","orders","recent orders","","async"],["gw","w","combined","One round trip for the browser.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Routing by path, host or version.</li><li>Auth, rate limiting, quotas, CORS, request validation.</li><li>Response aggregation and protocol translation (REST to gRPC).</li><li>Central metrics and access logs.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Consistent cross-cutting concerns; clients decoupled from service layout.</li><li class="con">Extra hop; risk of becoming a bloated &quot;god&quot; component.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> When you expose several services to external clients.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Keep business logic out of the gateway; it should route and protect, not decide.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/08-authentication-and-authorization.html">Ch. 8: Authentication and Authorization</a> · <a href="../chapters/10-controllers-services-repositories-middleware-and-context.html">Ch. 10: Controllers, Services, Repositories, Middleware and Context</a> · <a href="../chapters/22-scaling-and-performance-part-two.html">Ch. 22: Scaling and Performance, Part Two</a></p>
+</section>
+<section class="sd-concept" id="rate-limiting">
+  <h2><a class="anchor" href="#rate-limiting" aria-hidden="true">#</a>Rate Limiting</h2>
+  <p class="sd-sum">Rate limiters protect systems from abuse and overload by rejecting requests beyond a budget, usually with 429 Too Many Requests. Try a burst under each algorithm and watch which requests get through.</p>
+  <div class="viz" data-viz="ratelimit"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Token bucket: tokens refill at a steady rate; each request spends one; allows short bursts up to the bucket size.</li><li>Leaky bucket: requests drain at a fixed rate; smooths bursts into a steady stream.</li><li>Fixed window: count per clock window; simple but allows double bursts at window edges.</li><li>Sliding window log/counter: counts over the last N seconds; fairer at boundaries.</li><li>Distributed limiters keep counters in Redis with atomic operations (INCR with expiry, or a Lua script).</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Protects capacity and fairness; slows brute-force attacks.</li><li class="con">Shared counters add latency; limits that are too strict hurt real users.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Per user, per API key and per IP at the gateway; tighter limits on login and expensive endpoints.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Return Retry-After and X-RateLimit-* headers so well-behaved clients can back off.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/10-controllers-services-repositories-middleware-and-context.html">Ch. 10: Controllers, Services, Repositories, Middleware and Context</a> · <a href="../chapters/20-backend-security.html">Ch. 20: Backend Security</a></p>
+</section>
+<section class="sd-concept" id="realtime">
+  <h2><a class="anchor" href="#realtime" aria-hidden="true">#</a>Polling, Long Polling, SSE and WebSockets</h2>
+  <p class="sd-sum">How does a server tell a client that something changed? Choose by direction and frequency of updates.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["c","Client",120,190,"client"],["s","Server",560,190,"svc"],["ev","Event source",560,330,"queue"]],"scenarios":[{"name":"Short polling","steps":[["c","s","any news?","Ask every few seconds."],["s","c","no","Most responses are empty: wasted work.","err"],["c","s","any news?",""],["s","c","no","","err"],["ev","s","event","Something happens…"],["c","s","any news?","…but the client only learns at the next poll."],["s","c","yes: data","Delay up to one polling interval.","ok"]]},{"name":"Long polling","steps":[["c","s","any news? (wait)","The server holds the request open until something happens or a timeout."],["ev","s","event","An event arrives."],["s","c","data","Respond immediately.","ok"],["c","s","any news? (wait)","The client reconnects right away."]]},{"name":"WebSocket","steps":[["c","s","HTTP Upgrade","One HTTP handshake upgrades to a persistent, full-duplex connection."],["s","c","101 Switching","","ok"],["ev","s","event",""],["s","c","push","Server pushes whenever it wants.","ok"],["c","s","message","Client sends on the same connection (chat, games, collaboration).","async"],["ev","s","event",""],["s","c","push","No per-message HTTP overhead.","ok"]]},{"name":"Server-Sent Events","steps":[["c","s","GET /stream","A normal HTTP request with Accept: text/event-stream."],["ev","s","event",""],["s","c","data: …","Server streams events one way; browsers reconnect automatically.","ok"],["ev","s","event",""],["s","c","data: …","Great for notifications, dashboards and AI token streaming.","ok"]]}]}</script></div>
+  <div class="table-wrap"><table><thead><tr><th>Technique</th><th>Direction</th><th>Best for</th></tr></thead><tbody><tr><td>Short polling</td><td>Client pulls</td><td>Rare updates, simplest setup</td></tr><tr><td>Long polling</td><td>Client pulls, server waits</td><td>Fallback when WebSockets are blocked</td></tr><tr><td>SSE</td><td>Server → client</td><td>Notifications, live feeds, progress</td></tr><tr><td>WebSocket</td><td>Both ways</td><td>Chat, multiplayer, collaborative editing</td></tr></tbody></table></div>
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Persistent connections are stateful: scale them with a pub/sub layer (Redis, NATS) between servers.</li><li>Load balancers must support long-lived connections and sticky routing per connection.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Push-based techniques cut latency and wasted requests.</li><li class="con">Persistent connections complicate scaling, deploys and load balancing.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> SSE for one-way updates; WebSockets for interactive two-way traffic.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Explain how a message reaches a user connected to a different server: via pub/sub fan-out.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/05-understanding-http-for-backend-engineers.html">Ch. 5: Understanding HTTP for Backend Engineers</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="fundamentals.html"><small>← Previous</small><strong>Fundamentals</strong></a>
+  <a class="pager-card next" href="data.html"><small>Next →</small><strong>Data and Storage</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#proxies">Forward and Reverse Proxies</a></li><li><a href="#load-balancing">Load Balancing Algorithms</a></li><li><a href="#health-checks">Health Checks and Failover</a></li><li><a href="#cdn">Content Delivery Networks</a></li><li><a href="#api-gateway">API Gateway</a></li><li><a href="#rate-limiting">Rate Limiting</a></li><li><a href="#realtime">Polling, Long Polling, SSE and WebSockets</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>

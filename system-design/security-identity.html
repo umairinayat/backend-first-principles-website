@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security and Identity | System Design Visualized</title>
+<meta name="description" content="Logging users in, trusting tokens and encrypting traffic between services.">
+<meta name="author" content="Umair Inayat">
+<meta property="og:title" content="Security and Identity | System Design Visualized">
+<meta property="og:description" content="Logging users in, trusting tokens and encrypting traffic between services.">
+<meta property="og:image" content="../assets/img/cover.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/css/style.css">
+<script>try{var t=localStorage.getItem('bfp-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body class="module sd" data-root="../">
+<div class="progress-bar" id="readProgress"></div>
+<header class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open contents">☰</button>
+  <a class="brand" href="../index.html"><span class="brand-mark">B</span><span class="brand-text">Backend Engineering <em>from First Principles</em></span></a>
+  <div class="search"><input id="searchInput" type="search" placeholder="Search the book…" autocomplete="off" aria-label="Search"><div class="search-results" id="searchResults" hidden></div></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Toggle dark mode">◐</button>
+</header>
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Course contents">
+  <a class="side-home" href="../index.html">Home</a>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 1</span>Foundations</summary>
+    <a class="side-overview " href="../modules/module-1-foundations.html">Module overview and project</a>
+    <ol><li><a href="../chapters/01-walk-the-path-of-a-true-backend-engineer.html" data-ch="1" class=""><span class="num">1</span><span class="t">Walk the Path of a True Backend Engineer</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/02-what-is-a-backend-and-why-do-we-need-one.html" data-ch="2" class=""><span class="num">2</span><span class="t">What Is a Backend, and Why Do We Need One?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/03-why-learn-backend-from-first-principles.html" data-ch="3" class=""><span class="num">3</span><span class="t">Why Learn Backend from First Principles?</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/04-the-roadmap-backend-from-first-principles.html" data-ch="4" class=""><span class="num">4</span><span class="t">The Roadmap: Backend from First Principles</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 2</span>HTTP and the Request Lifecycle</summary>
+    <a class="side-overview " href="../modules/module-2-request-lifecycle.html">Module overview and project</a>
+    <ol><li><a href="../chapters/05-understanding-http-for-backend-engineers.html" data-ch="5" class=""><span class="num">5</span><span class="t">Understanding HTTP for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/06-routing-the-where-of-a-request.html" data-ch="6" class=""><span class="num">6</span><span class="t">Routing: The Where of a Request</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/07-serialization-and-deserialization.html" data-ch="7" class=""><span class="num">7</span><span class="t">Serialization and Deserialization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/08-authentication-and-authorization.html" data-ch="8" class=""><span class="num">8</span><span class="t">Authentication and Authorization</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/09-validations-and-transformations.html" data-ch="9" class=""><span class="num">9</span><span class="t">Validations and Transformations</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/10-controllers-services-repositories-middleware-and-context.html" data-ch="10" class=""><span class="num">10</span><span class="t">Controllers, Services, Repositories, Middleware and Context</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 3</span>API Design and Data</summary>
+    <a class="side-overview " href="../modules/module-3-apis-and-data.html">Module overview and project</a>
+    <ol><li><a href="../chapters/11-complete-rest-api-design.html" data-ch="11" class=""><span class="num">11</span><span class="t">Complete REST API Design</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/12-databases-with-postgres.html" data-ch="12" class=""><span class="num">12</span><span class="t">Databases with Postgres</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/13-caching-for-backend-engineers.html" data-ch="13" class=""><span class="num">13</span><span class="t">Caching for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/14-task-queues-and-background-jobs.html" data-ch="14" class=""><span class="num">14</span><span class="t">Task Queues and Background Jobs</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/15-full-text-search-with-elasticsearch.html" data-ch="15" class=""><span class="num">15</span><span class="t">Full-Text Search with Elasticsearch</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 4</span>Production Readiness</summary>
+    <a class="side-overview " href="../modules/module-4-production-readiness.html">Module overview and project</a>
+    <ol><li><a href="../chapters/16-error-handling-and-fault-tolerant-systems.html" data-ch="16" class=""><span class="num">16</span><span class="t">Error Handling and Fault-Tolerant Systems</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/17-production-grade-configuration-management.html" data-ch="17" class=""><span class="num">17</span><span class="t">Production-Grade Configuration Management</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/18-logging-monitoring-and-observability.html" data-ch="18" class=""><span class="num">18</span><span class="t">Logging, Monitoring and Observability</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/19-graceful-shutdown.html" data-ch="19" class=""><span class="num">19</span><span class="t">Graceful Shutdown</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 5</span>Security, Scale and Concurrency</summary>
+    <a class="side-overview " href="../modules/module-5-security-scale-concurrency.html">Module overview and project</a>
+    <ol><li><a href="../chapters/20-backend-security.html" data-ch="20" class=""><span class="num">20</span><span class="t">Backend Security</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/21-scaling-and-performance-part-one.html" data-ch="21" class=""><span class="num">21</span><span class="t">Scaling and Performance, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/22-scaling-and-performance-part-two.html" data-ch="22" class=""><span class="num">22</span><span class="t">Scaling and Performance, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/23-concurrency-and-parallelism.html" data-ch="23" class=""><span class="num">23</span><span class="t">Concurrency and Parallelism</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 6</span>Files and Testing</summary>
+    <a class="side-overview " href="../modules/module-6-storage-and-testing.html">Module overview and project</a>
+    <ol><li><a href="../chapters/24-object-storage-part-one.html" data-ch="24" class=""><span class="num">24</span><span class="t">Object Storage, Part One</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/25-object-storage-part-two.html" data-ch="25" class=""><span class="num">25</span><span class="t">Object Storage, Part Two</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/26-testing-mocks-tdd-and-coverage.html" data-ch="26" class=""><span class="num">26</span><span class="t">Testing: Mocks, TDD and Coverage</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod" >
+    <summary><span class="mod-num">Module 7</span>Contracts and Delivery</summary>
+    <a class="side-overview " href="../modules/module-7-architecture-and-delivery.html">Module overview and project</a>
+    <ol><li><a href="../chapters/27-the-twelve-factor-app.html" data-ch="27" class=""><span class="num">27</span><span class="t">The Twelve-Factor App</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/28-openapi.html" data-ch="28" class=""><span class="num">28</span><span class="t">OpenAPI</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/29-webhooks.html" data-ch="29" class=""><span class="num">29</span><span class="t">Webhooks</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/30-devops-for-backend-engineers.html" data-ch="30" class=""><span class="num">30</span><span class="t">DevOps for Backend Engineers</span><span class="tick" aria-hidden="true">✓</span></a></li><li><a href="../chapters/epilogue.html" data-ch="31" class=""><span class="num">E</span><span class="t">Epilogue: The Path, Walked</span><span class="tick" aria-hidden="true">✓</span></a></li></ol>
+  </details>
+  <details class="side-mod sd-side" open>
+    <summary><span class="mod-num">Visual guide</span>System Design</summary>
+    <a class="side-overview " href="../system-design/index.html">Overview and interview framework</a>
+    <ol><li><a href="../system-design/fundamentals.html" class=""><span class="num">◇</span><span class="t">Fundamentals</span></a></li><li><a href="../system-design/edge.html" class=""><span class="num">◇</span><span class="t">Networking and the Edge</span></a></li><li><a href="../system-design/data.html" class=""><span class="num">◇</span><span class="t">Data and Storage</span></a></li><li><a href="../system-design/messaging.html" class=""><span class="num">◇</span><span class="t">Async and Messaging</span></a></li><li><a href="../system-design/distributed.html" class=""><span class="num">◇</span><span class="t">Distributed Systems</span></a></li><li><a href="../system-design/reliability.html" class=""><span class="num">◇</span><span class="t">Reliability and Operations</span></a></li><li><a href="../system-design/architecture.html" class=""><span class="num">◇</span><span class="t">Architecture Patterns</span></a></li><li><a href="../system-design/networking.html" class=""><span class="num">◇</span><span class="t">Networking and Protocols</span></a></li><li><a href="../system-design/security-identity.html" class="active"><span class="num">◇</span><span class="t">Security and Identity</span></a></li><li><a href="../system-design/advanced-storage.html" class=""><span class="num">◇</span><span class="t">Advanced: Storage Engines and Data Structures</span></a></li><li><a href="../system-design/advanced-distributed.html" class=""><span class="num">◇</span><span class="t">Advanced: Distributed Algorithms and Performance</span></a></li><li><a href="../system-design/advanced-data-patterns.html" class=""><span class="num">◇</span><span class="t">Advanced: Database Internals and Data Patterns</span></a></li><li><a href="../system-design/advanced-resilience.html" class=""><span class="num">◇</span><span class="t">Advanced: Coordination, Load and Failure</span></a></li><li><a href="../system-design/practical.html" class=""><span class="num">◇</span><span class="t">Practical Patterns and Tools</span></a></li><li><a href="../system-design/ai-systems.html" class=""><span class="num">◇</span><span class="t">AI and LLM Systems</span></a></li><li><a href="../system-design/transactions-ops.html" class=""><span class="num">◇</span><span class="t">Transactions and Operations in Practice</span></a></li><li><a href="../system-design/advanced-ai.html" class=""><span class="num">◇</span><span class="t">Advanced: AI Infrastructure</span></a></li><li><a href="../system-design/advanced-architecture.html" class=""><span class="num">◇</span><span class="t">Advanced: Architecture at Scale</span></a></li><li><a href="../system-design/databases-at-scale.html" class=""><span class="num">◇</span><span class="t">Advanced: Databases at Scale</span></a></li><li><a href="../system-design/networking-edge.html" class=""><span class="num">◇</span><span class="t">Advanced: Networking and the Edge</span></a></li>
+    <li><a href="../system-design/case-studies.html" class=""><span class="num">◆</span><span class="t">Case studies</span></a></li></ol>
+  </details>
+  <a class="side-home" href="../glossary.html">Glossary</a>
+</nav>
+<main class="content" id="content">
+
+<nav class="crumbs"><a href="../index.html">Home</a> / <a href="index.html">System Design</a> / <span>Security and Identity</span></nav>
+<header class="module-head"><div class="eyebrow">System design · Part 9 of 20</div><h1>Security and Identity</h1><p class="tagline">Logging users in, trusting tokens and encrypting traffic between services.</p>
+<div class="chips"><a href="#oauth">OAuth 2.0 and OpenID Connect</a><a href="#jwt">JSON Web Tokens (JWT)</a><a href="#mtls-zero-trust">Certificates, mTLS and Zero Trust</a></div></header>
+<div class="sd-list">
+<section class="sd-concept" id="oauth">
+  <h2><a class="anchor" href="#oauth" aria-hidden="true">#</a>OAuth 2.0 and OpenID Connect</h2>
+  <p class="sd-sum">OAuth lets a user grant an app limited access to their data at another service without sharing their password. OpenID Connect adds identity on top, which is how &quot;Sign in with Google&quot; works. The authorization code flow with PKCE is the modern default for web and mobile apps.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["u","User’s browser",100,190,"client"],["app","Your app (client)",340,70,"svc"],["as","Authorization server (Google)",600,190,"lb"],["rs","Resource API",340,320,"svc"]],"scenarios":[{"name":"Authorization code + PKCE","steps":[["u","app","click \"Sign in with Google\"","The app creates a random code_verifier and sends its hash (code_challenge)."],["app","u","redirect to Google + challenge, state","state protects against CSRF."],["u","as","login + consent","The user authenticates with Google directly; your app never sees the password."],["as","u","redirect back ?code=…","A short-lived, one-time authorization code."],["u","app","code",""],["app","as","code + code_verifier","Back channel: exchange the code, proving it is the same app (PKCE)."],["as","app","access token + ID token (+ refresh)","ID token (JWT) says who the user is; access token grants scoped API access.","ok"],["app","rs","Authorization: Bearer token","Call APIs with the access token until it expires; refresh tokens get new ones.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Roles: resource owner (user), client (your app), authorization server, resource server.</li><li>Scopes limit what a token can do (read:email, calendar.readonly).</li><li>Access tokens are short-lived; refresh tokens are long-lived and must be stored securely.</li><li>Client credentials flow serves machine-to-machine calls.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">No password sharing; revocable, scoped access; single sign-on.</li><li class="con">Many moving parts; misconfigured redirects and token storage are common vulnerabilities.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Social login, SSO for employees, third-party API access.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Use a proven provider or library; never hand-roll OAuth.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/08-authentication-and-authorization.html">Ch. 8: Authentication and Authorization</a></p>
+</section>
+<section class="sd-concept" id="jwt">
+  <h2><a class="anchor" href="#jwt" aria-hidden="true">#</a>JSON Web Tokens (JWT)</h2>
+  <p class="sd-sum">A JWT is a signed JSON document: header, payload (claims) and signature, base64url-encoded and joined by dots. Anyone can read it; only the holder of the key can produce a valid signature. Sign a token, tamper with it, and verify it.</p>
+  <div class="viz" data-viz="jwt"></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>header.payload.signature, where signature = HMAC-SHA256(header.payload, secret) for HS256 (or an RSA/ECDSA signature for RS256/ES256).</li><li>Claims: sub (user), exp (expiry), iat, iss, aud, plus custom ones like role.</li><li>Servers verify signature, expiry, issuer and audience; no database lookup needed.</li><li>The payload is encoded, not encrypted: never put secrets in it.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Stateless verification across many services.</li><li class="con">Hard to revoke before expiry; large tokens; dangerous if algorithms are not pinned (alg: none).</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Short-lived access tokens between services; ID tokens from OpenID Connect.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Pair short expiry (5–15 min) with refresh tokens, and keep a deny-list for emergencies.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/08-authentication-and-authorization.html">Ch. 8: Authentication and Authorization</a></p>
+</section>
+<section class="sd-concept" id="mtls-zero-trust">
+  <h2><a class="anchor" href="#mtls-zero-trust" aria-hidden="true">#</a>Certificates, mTLS and Zero Trust</h2>
+  <p class="sd-sum">TLS certificates prove a server’s identity through a chain of trust up to a root CA. Mutual TLS also makes the client prove its identity, which is how zero-trust networks authenticate every service-to-service call.</p>
+  <div class="viz" data-viz="flow"><script type="application/json">{"nodes":[["ca","Internal CA",390,50,"db"],["a","Orders service",150,220,"svc"],["b","Payments service",630,220,"svc"],["pol","Policy: orders may call payments",390,340,"svc"]],"scenarios":[{"name":"Mutual TLS","steps":[["ca","a","issue short-lived cert (spiffe://orders)","Each workload gets a certificate naming its identity, renewed automatically (SPIFFE/SPIRE, service mesh).","async"],["ca","b","issue cert (spiffe://payments)","","async"],["a","b","ClientHello","Orders connects to payments."],["b","a","server cert + request client cert","Payments proves who it is and asks the caller to do the same."],["a","b","client cert + proof of key","Both sides check the other’s chain up to the trusted CA."],["b","pol","is orders allowed?","Authorization by identity, not by IP address or network location."],["pol","b","allow","","ok"],["b","a","encrypted response","Encrypted and mutually authenticated.","ok"]]}]}</script></div>
+  
+  <div class="sd-cols">
+    <div><h4>How it works</h4><ul><li>Chain of trust: leaf certificate → intermediate CA → root CA in the trust store.</li><li>Certificates expire; automate issuance and rotation (ACME, cert-manager, mesh CAs).</li><li>Zero trust: never trust the network; authenticate and authorise every request.</li></ul></div>
+    <div><h4>Trade-offs</h4><ul class="pc"><li class="pro">Strong service identity; encryption everywhere; limits lateral movement after a breach.</li><li class="con">Certificate management complexity; debugging TLS errors.</li></ul></div>
+  </div>
+  <p class="sd-use"><strong>Use it when:</strong> Service meshes, internal APIs handling sensitive data, regulated environments.</p>
+  <aside class="note"><div class="note-title">Interview tip</div><p>Mention short-lived certificates: rotation becomes routine and stolen certs expire quickly.</p></aside>
+  <p class="sd-rel">In the book: <a href="../chapters/20-backend-security.html">Ch. 20: Backend Security</a> · <a href="../chapters/30-devops-for-backend-engineers.html">Ch. 30: DevOps for Backend Engineers</a></p>
+</section>
+</div>
+<section class="chapter-end"><div class="pager">
+  <a class="pager-card prev" href="networking.html"><small>← Previous</small><strong>Networking and Protocols</strong></a>
+  <a class="pager-card next" href="advanced-storage.html"><small>Next →</small><strong>Advanced: Storage Engines and Data Structures</strong></a>
+</div></section>
+</main>
+<aside class="toc"><div class="toc-title">Concepts</div><ol><li><a href="#oauth">OAuth 2.0 and OpenID Connect</a></li><li><a href="#jwt">JSON Web Tokens (JWT)</a></li><li><a href="#mtls-zero-trust">Certificates, mTLS and Zero Trust</a></li></ol></aside>
+</div>
+<footer class="site-footer"><p>Backend Engineering from First Principles · by <strong>Umair Inayat</strong> · © 2026</p></footer>
+<div class="scrim" id="scrim"></div>
+<script src="../assets/js/app.js"></script><script src="../assets/js/sd-adv.js" defer></script><script src="../assets/js/sd-adv2.js" defer></script><script src="../assets/js/sd-adv3.js" defer></script><script src="../assets/js/sd-adv4.js" defer></script><script src="../assets/js/sd-adv5.js" defer></script><script src="../assets/js/sd-adv6.js" defer></script><script src="../assets/js/sd.js" defer></script>
+</body>
+</html>
