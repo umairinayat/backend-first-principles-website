@@ -1,0 +1,20 @@
+---
+interface Heading { depth: number; slug: string; text: string }
+interface Props { headings: Heading[]; title?: string }
+const { headings, title = 'On this page' } = Astro.props;
+const items = headings.filter((h) => h.depth === 2).map((h) => ({ ...h, text: h.text.replace(/^#\s*/, '').replace(/^Going deeper:?\s*/i, '↳ ') }));
+---
+{
+  items.length > 1 && (
+    <aside class="toc" aria-label={title}>
+      <div class="toc-title">{title}</div>
+      <ol>
+        {items.map((h) => (
+          <li>
+            <a href={'#' + h.slug}>{h.text}</a>
+          </li>
+        ))}
+      </ol>
+    </aside>
+  )
+}

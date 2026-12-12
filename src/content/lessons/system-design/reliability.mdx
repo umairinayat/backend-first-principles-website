@@ -1,0 +1,700 @@
+---
+title: "Reliability and Operations"
+kind: concepts
+number: 6
+module: building-blocks
+summary: "Designing for failure, and shipping without breaking things: retries and jitter, circuit breakers, bulkheads and load shedding, safe deploys, autoscaling, disaster recovery and SLO-based observability."
+concepts:
+  - { id: "backoff", title: "Timeouts, Retries, Backoff and Jitter", type: interactive }
+  - { id: "circuit-breaker", title: "Circuit Breaker", type: interactive }
+  - { id: "bulkheads", title: "Bulkheads, Backpressure and Load Shedding", type: flow }
+  - { id: "deployments", title: "Deployment Strategies", type: flow }
+  - { id: "autoscaling", title: "Autoscaling", type: flow }
+  - { id: "disaster-recovery", title: "Disaster Recovery and Multi-Region", type: flow }
+  - { id: "observability", title: "Observability", type: flow }
+---
+
+<Outcomes>
+
+- Choose a timeout from a latency percentile, and calculate how retries multiply across layers.
+- Configure a circuit breaker and explain each state change using real library defaults.
+- Size per-dependency pools with Little's law, and shed load before it costs you work.
+- Ship schema changes with expand and contract, and read the numbers behind a rolling update or canary.
+- Predict how a Kubernetes autoscaler reacts to a spike, and why it scales down slowly.
+- Turn RPO and RTO targets into a recovery plan, and SLOs into burn-rate alerts.
+
+</Outcomes>
+
+## Timeouts, Retries, Backoff and Jitter
+
+<Lead>Retries rescue transient failures but can amplify an outage. Twenty clients fail at once; see how fixed retries keep hammering the server in waves, while exponential backoff with jitter spreads the load.</Lead>
+
+<Viz kind="backoff" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Always set timeouts; a call without one can hang forever.
+- Retry only idempotent operations and only on transient errors (timeouts, 503, 429).
+- Exponential backoff: wait base × 2^attempt, capped.
+- Jitter randomises waits so clients do not retry in sync.
+- Retry budgets cap retries to a fraction of total traffic.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Survives brief network blips and restarts.</Pro>
+  <Con>Retries multiply load during outages (retry storms).</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+**Timeouts** come first. AWS's guidance is to pick an acceptable rate of false timeouts, such as 0.1%, and set the timeout at the downstream's matching percentile: the p99.9 latency. Pass a **deadline** down the call chain, not just a fixed timeout per hop, so a service does not start work its caller has already given up on.
+
+**Retries** multiply. If each layer tries 3 times, a 3-layer stack can call the bottom service 3³ = 27 times for one user request. AWS's example of 5 layers, each with 3 tries, reaches 3⁵ = 243. The usual rules are to retry at one layer, retry only idempotent operations and transient errors, and cap retries with a **budget**. Google's SRE book allows at most 3 attempts per request and keeps retries below 10% of a client's requests, so the worst case is about 1.1× load instead of 3×. AWS SDKs use a token bucket for the same purpose.
+
+**Backoff with jitter** spreads retries out. With `base × 2^attempt` alone, clients that failed together retry together. Marc Brooker's analysis on the AWS Architecture Blog compares variants:
+
+- Full jitter: `sleep = random(0, min(cap, base × 2^attempt))`
+- Equal jitter: half the exponential delay, plus a random half
+- Decorrelated jitter: `sleep = min(cap, random(base, previous_sleep × 3))`
+
+```chart bar title="Busiest 50 ms window: retries from 100 clients that failed together (4 retries, base 100 ms; mean of 200 seeded runs)"
+No jitter: 100 {err}
+Equal jitter: 100 {err}
+Full jitter: 71.7
+Decorrelated jitter: 33.6 {ok}
+```
+
+Equal jitter scores badly here because its first wait always falls between 50 and 100 ms, inside one window. Brooker found that full jitter does the least total work, and decorrelated jitter finishes a little sooner.
+
+### Worked example: a retry helper
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="retry.js"
+export async function retry(fn, { attempts = 3, baseMs = 100, capMs = 2000, isRetryable }) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (i + 1 >= attempts || !isRetryable(err)) throw err;
+      const ms = Math.random() * Math.min(capMs, baseMs * 2 ** i); // full jitter
+      await new Promise((r) => setTimeout(r, ms));
+    }
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="retry.py"
+import random
+import time
+
+def retry(fn, is_retryable, attempts=3, base=0.1, cap=2.0):
+    for i in range(attempts):
+        try:
+            return fn()
+        except Exception as err:
+            if i + 1 >= attempts or not is_retryable(err):
+                raise
+            time.sleep(random.uniform(0, min(cap, base * 2 ** i)))  # full jitter
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="retry.go (Go 1.22+, math/rand/v2)"
+func Retry(ctx context.Context, attempts int, base, maxWait time.Duration,
+	retryable func(error) bool, fn func(context.Context) error) error {
+	for i := 0; ; i++ {
+		err := fn(ctx)
+		if err == nil || i+1 >= attempts || !retryable(err) {
+			return err
+		}
+		backoff := min(maxWait, base<<i)                         // exponential, capped
+		sleep := time.Duration(rand.Int64N(int64(backoff) + 1)) // full jitter
+		select {
+		case <-time.After(sleep):
+		case <-ctx.Done(): // stop once the caller's deadline has passed
+			return ctx.Err()
+		}
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+With 3 attempts, a 100 ms base and a 2 s cap, the waits are drawn from 0 to 100 ms and then 0 to 200 ms. The whole retry sequence adds at most 300 ms to a failing call.
+
+### What goes wrong
+
+- **Retrying non-idempotent calls.** A timed-out `POST /charge` may have succeeded. Retry it only with an idempotency key.
+- **Retrying 4xx errors.** A `400` will fail the same way every time. Retry timeouts, `429`, `503` and connection errors. Honour `Retry-After` when the server sends it.
+- **A timeout longer than the caller's.** If the gateway gives up after 2 s but your client waits 5 s, the work continues for nobody.
+
+<Callout kind="production" title="Retry storms outlast the outage that caused them">
+
+When a dependency comes back after a short outage, every client's pending retries arrive at once, on top of normal traffic, and can knock it over again. AWS SDKs have limited retries with a token bucket since 2016, so retries stop once too many calls are failing. Google's SRE book does the same with per-client retry budgets. Without a limit like this, the retries keep the outage going.
+
+</Callout>
+
+<UseWhen>Every network call, with limits.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Retries at several layers multiply: 3 attempts at each of 3 layers is 3³ = 27 calls to the bottom service, and 3 retries after a first try at each layer is 4³ = 64. Retry at one layer only.
+
+</Callout>
+
+<Related>[Ch. 16: Error Handling and Fault-Tolerant Systems](/backend/error-handling/)</Related>
+
+## Circuit Breaker
+
+<Lead>A circuit breaker stops calling a failing dependency, failing fast instead of waiting on timeouts, and periodically lets a trial request through to see whether it has recovered. Raise the failure rate and watch it trip.</Lead>
+
+<Viz kind="circuit" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Closed: requests flow; failures are counted.
+- Open: requests fail immediately (or use a fallback) for a cool-down period.
+- Half-open: a few trial requests decide whether to close or re-open.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Protects threads and connection pools; gives dependencies room to recover.</Pro>
+  <Con>Needs tuning; fallbacks must be designed.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Resilience4j, a widely used Java library, is a good reference because its documentation lists every default:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `slidingWindowType` / `slidingWindowSize` | count-based, 100 | Judge the last 100 calls |
+| `minimumNumberOfCalls` | 100 | Don't judge before 100 calls |
+| `failureRateThreshold` | 50% | Open when half the calls failed |
+| `slowCallDurationThreshold` / `slowCallRateThreshold` | 60 s / 100% | Slow calls can also open it |
+| `waitDurationInOpenState` | 60 s | Fail fast this long |
+| `permittedNumberOfCallsInHalfOpenState` | 10 | Trial calls before deciding |
+
+While open, calls fail at once with `CallNotPermittedException`. After the wait, the breaker goes half-open on the next call (unless automatic transition is turned on), lets 10 trial calls through, and closes or re-opens depending on their failure rate.
+
+The timeline below uses those defaults on a dependency that fails for 100 seconds, with 10 calls per second. The breaker opens once its window holds 100 calls, all failed, and each short grey bar is a half-open trial:
+
+```timeline title="Resilience4j defaults against a 100-second outage at 10 calls per second" unit="s"
+Dependency | 0-100 err "failing", 100-155 ok "recovered"
+Breaker | 0-10 wait, 10-70 err "open: fail fast", 70-71 wait, 71-131 err "open again", 131-132 wait, 132-155 ok "closed"
+mark 10 "opens" {err}
+mark 70 "trials fail" {warn}
+mark 131 "trials pass" {ok}
+```
+
+### Worked example: what opening saves
+
+Suppose each failing call waits for a 2-second timeout. At 10 calls per second, Little's law says 10 × 2 = 20 threads are stuck waiting at any moment while the breaker is closed. Once it opens, calls fail in microseconds and those threads are free for other work. The trial at 70 s fails because the dependency is still down, so the breaker waits another 60 s. It closes at 132 s, 32 s after the dependency recovered. A shorter wait recovers sooner but probes a sick service more often.
+
+### What goes wrong
+
+- **Thresholds that never trigger.** With the default 100-call minimum, a dependency called once per second needs 100 seconds of failures before the breaker can open. Lower the minimum for low-traffic calls, or use a time-based window.
+- **Counting the caller's mistakes.** A `404` or `400` means the request was wrong, not that the dependency is sick. Record only timeouts, connection errors and `5xx` responses.
+- **One breaker for many hosts.** A breaker per service opens for everyone when one bad instance fails. Combine breakers with load-balancer outlier ejection.
+- **A fallback that calls the same thing.** The fallback must not depend on what just failed.
+
+<UseWhen>Calls to external APIs and other services that can fail or slow down.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Pair it with a fallback: cached data, a default, or a degraded feature.
+
+</Callout>
+
+<Related>[Ch. 16: Error Handling and Fault-Tolerant Systems](/backend/error-handling/)</Related>
+
+## Bulkheads, Backpressure and Load Shedding
+
+<Lead>Isolate resources so one failing part cannot sink the whole ship, signal upstream when you are full, and drop low-priority work under extreme load.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u","Traffic",100,190,"client"],["s","Service",360,190,"svc"],["p1","Pool: payments (20)",640,80,"svc"],["p2","Pool: recommendations (10)",640,190,"svc"],["p3","Pool: search (15)",640,300,"svc"]],"scenarios":[{"name":"Isolation","steps":[["u","s","requests","Each dependency gets its own connection or thread pool."],["s","p2","call",""],["!","p2","down","The recommendations service hangs; its 10 slots fill up."],["s","p2","call","New calls fail fast instead of waiting.","err"],["s","p1","call","Payments still have their own slots and keep working.","ok"],["s","p3","call","Search too.","ok"],["s","u","503 for low priority","At overload, shed optional work first and return 503/429 with Retry-After.","err"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Bulkheads: separate pools, queues, or even clusters per dependency or tenant.
+- Backpressure: bounded queues and flow control instead of unbounded buffering.
+- Load shedding: reject early, prioritise critical traffic.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Contains failures; keeps the core working under stress.</Pro>
+  <Con>Capacity split across pools can be underused.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A **bulkhead** gives each dependency its own limited pool of threads, connections or concurrency permits. Size each pool with Little's law (rate × latency), plus headroom. When one dependency slows down, only its pool fills. Calls to it then fail fast, while calls to everything else continue.
+
+**Backpressure** means a full component pushes back instead of buffering forever. Use bounded queues, return `429` or `503` with `Retry-After`, or use protocols where the consumer grants credit, such as TCP windows and Reactive Streams `request(n)`.
+
+**Load shedding** decides what to drop. Google's SRE book labels requests `CRITICAL_PLUS`, `CRITICAL`, `SHEDDABLE_PLUS` and `SHEDDABLE`, and sheds from the bottom up. It also describes **client-side throttling**: each client tracks how many requests it sent and how many the backend accepted over the last two minutes. Once requests reach K times accepts (K = 2 is the preferred setting), the client rejects a growing share of new requests locally, without spending any network or server work on them.
+
+```flow title="Shed at the door, before doing any work"
+in: Request arrives [gateway]
+cap: Over capacity? [decision]
+pri: Sheddable? [decision]
+shed: 503 + Retry-After {err}
+ok: Admit to a bounded queue {ok}
+in -> cap
+cap -> ok: no
+cap -> pri: yes
+pri -> shed: yes
+pri -> ok: critical
+```
+
+### Worked example: three pools
+
+| Dependency | Peak rate | Normal latency | Little's law | Pool size |
+| --- | --- | --- | --- | --- |
+| Payments | 50/s | 200 ms | 10 in flight | 20 |
+| Recommendations | 100/s | 50 ms | 5 in flight | 10 |
+| Search | 60/s | 100 ms | 6 in flight | 15 |
+
+Now recommendations slows from 50 ms to 5 s. At 100 requests per second it would need 500 permits; it has 10. Those fill in a tenth of a second, and every further recommendation call fails immediately. The page falls back to "popular items", while payments and search keep all their permits.
+
+### What goes wrong
+
+- **Shedding after the expensive part.** Rejecting a request after parsing it, authenticating it and querying the database saves nothing. Decide at the door.
+- **Queued work that nobody wants.** A request that waited in a queue longer than its client's timeout should be dropped, not served. Check the deadline when you dequeue.
+- **Pools that are too small to absorb normal bursts.** Bulkheads sized at exactly the average reject healthy traffic. Size them from peak rate and p99 latency.
+
+<UseWhen>Services with several dependencies of different criticality.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+An unbounded queue is not a buffer, it is a delay in discovering you are overloaded.
+
+</Callout>
+
+<Related>[Ch. 16: Error Handling and Fault-Tolerant Systems](/backend/error-handling/) · [Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Deployment Strategies
+
+<Lead>How you replace the old version decides how risky a release is.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["lb","Router / LB",140,190,"lb"],["v1a","v1",460,60,"svc"],["v1b","v1",460,160,"svc"],["v2a","v2",660,60,"svc"],["v2b","v2",660,160,"svc"],["m","Metrics",560,320,"svc"]],"scenarios":[{"name":"Rolling","steps":[["lb","v1a","traffic","Both v1 instances serve traffic."],["!","v2a","ok","Start one v2 instance; wait until it is ready."],["lb","v2a","traffic","It joins the pool.","ok"],["!","v1a","down","Stop one v1."],["!","v2b","ok","Repeat…"],["!","v1b","down","…until only v2 is left. Both versions serve during the rollout."]]},{"name":"Blue-green","steps":[["lb","v1a","all traffic","Blue (v1) is live; green (v2) is deployed and tested on the side."],["lb","v1b","all traffic",""],["!","v2a","ok","Green is fully ready."],["lb","v2a","switch","Flip the router: all traffic moves at once.","ok"],["lb","v2b","switch","","ok"],["!","v1a","hot","Blue stays idle for instant rollback."]]},{"name":"Canary","steps":[["lb","v1a","95%","Most traffic stays on v1."],["lb","v2a","5%","A small slice goes to v2.","async"],["v2a","m","errors, latency","Compare v2 metrics with v1."],["m","lb","healthy → widen","Healthy: increase to 25%, 50%, 100%. Unhealthy: roll back.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Readiness probes gate traffic to new instances.
+- Feature flags decouple deploying code from releasing features.
+- Database migrations must be backward compatible (expand, migrate, contract).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Zero-downtime releases and fast rollback.</Pro>
+  <Con>Mixed versions during rollouts; blue-green doubles cost.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A Kubernetes rolling update replaces pods in steps controlled by `maxSurge` (extra pods allowed above the desired count, rounded up) and `maxUnavailable` (pods that may be down, rounded down). Both default to 25%. A new pod receives traffic only after its **readiness probe** passes, and the rollout continues only while new pods become ready.
+
+A **canary** sends a small share of traffic to the new version, compares its error rate and latency with the old version, and widens the share step by step, waiting ("baking") at each step. Rollback is automatic when the alarms fire. **Blue-green** runs a full second environment and switches the router at once, so rollback is one switch, at the cost of double capacity during the release.
+
+During any of these, two versions run at once, against one database. The schema has to work for both, which is why changes are split into expand and contract steps across several deploys:
+
+```stack title="Renaming a column without downtime takes several deploys"
+1 | Expand: add the new column | old code ignores it {ok}
+2 | Deploy code that writes both columns | still reads the old one
+3 | Backfill old rows in small batches | avoid long locks
+4 | Deploy code that reads the new column | still writes both
+5 | Stop writing the old column | one release later
+6 | Contract: drop the old column | nothing reads it now {warn}
+```
+
+### Worked example: the arithmetic of a rollout
+
+- **Rolling update, 10 replicas, defaults:** 25% of 10 is 2.5. `maxSurge` rounds up to 3, so at most 13 pods exist. `maxUnavailable` rounds down to 2, so at least 8 are serving.
+- **Canary at 1% of 100 requests per second:** that is 1 request per second, or 900 requests in a 15-minute bake. With a baseline error rate of 0.1%, you expect about 1 error. A bad build at 0.5% gives about 4 or 5. That difference is easy to miss by eye, so give the canary enough traffic or time, and compare it with a baseline group of the same size.
+
+### What goes wrong
+
+- **Renaming or dropping a column in one deploy.** Old pods still running during the rollout fail on every query that uses it.
+- **Readiness that checks nothing.** A probe that returns `200` before caches are warm and connections are open sends traffic to pods that cannot serve it.
+- **Config changes outside the pipeline.** A flag flip or config push that reaches 100% of servers at once skips every canary. Roll out config like code.
+
+<UseWhen>Rolling by default; canary for risky changes; blue-green when rollback must be instant.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention backward-compatible schema changes; it is the most common reason deploys break.
+
+</Callout>
+
+<Related>[Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Autoscaling
+
+<Lead>Autoscalers add instances when a metric crosses a target and remove them when load falls. They react after the fact, so pair them with headroom and fast startup.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["m","Metrics",120,80,"svc"],["as","Autoscaler",120,300,"svc"],["lb","Load balancer",380,190,"lb"],["i1","Instance 1",640,60,"svc"],["i2","Instance 2",640,170,"svc"],["i3","Instance 3 (new)",640,290,"svc"]],"scenarios":[{"name":"Scale out","steps":[["i1","m","CPU 85%","Average CPU rises above the 60% target.","err"],["i2","m","CPU 82%","","err"],["m","as","alarm","The autoscaler sees the breach for a few minutes."],["!","i3","ok","It launches a new instance (seconds to minutes)."],["lb","i3","traffic","Once ready, it receives traffic and load drops.","ok"],["m","as","CPU 40% for 10 min","Later, a cool-down period passes before scaling in, to avoid flapping."]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Scale on CPU, request rate, queue depth or custom metrics.
+- Set minimums for baseline and maximums to cap cost.
+- Scheduled scaling for predictable peaks.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Matches cost to demand; handles growth automatically.</Pro>
+  <Con>Reactive lag; cold starts; runaway cost without limits.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+The Kubernetes Horizontal Pod Autoscaler runs a control loop every 15 seconds:
+
+```text title="The HPA rule"
+desiredReplicas = ceil(currentReplicas × currentMetric / targetMetric)
+```
+
+It skips changes when the ratio is within 10% of 1.0 (the default tolerance), so small wobbles do nothing. CPU utilisation is measured relative to each pod's CPU **request**, so pods without requests cannot be scaled on CPU at all.
+
+The default behaviour is deliberately lopsided. Scaling up has no stabilisation window and may add, every 15 seconds, either 100% of the current pods or 4 pods, whichever is more. Scaling down uses a 300-second stabilisation window: the HPA picks the highest recommendation of the last 5 minutes, so a brief dip never removes capacity.
+
+The chart applies these rules to a simplified service. Each pod handles 100 units of load at 100% CPU, and the target is 60%, so 240 units need 4 pods and 600 need 10. New pods take 45 s to become ready (an assumption). Load jumps from 240 to 600 at minute 1 and falls back at minute 6:
+
+```chart line unit="pods" x="minute" title="Pods needed and pods ready under default HPA behaviour (simplified model)"
+x: 0 1 2 3 4 5 6 7 8 9 10 11 12
+Pods needed: 4 10 10 10 10 10 4 4 4 4 4 4 4
+Pods ready: 4 4 10 10 10 10 10 10 10 10 10 4 4 {accent}
+```
+
+### Worked example: reading the timeline
+
+At 60 s the CPU reads 150%, so the HPA wants `ceil(4 × 150 / 60) = 10` pods. The scale-up policy allows max(100% of 4, 4) = 4 more per 15 s, so it asks for 8, then 10 at the next sync. For 45 seconds the 4 old pods run at 150% CPU, because new pods are not ready yet; at 105 s, 8 are ready (75%), and at 120 s all 10 (60%). That gap is why you keep headroom. After the load falls at 360 s, the 10 pods idle at 24% for about 5 minutes (until 645 s in this model) before the stabilisation window lets the HPA remove 6 of them.
+
+A smaller case: 4 replicas at 85% CPU with a 60% target give `ceil(4 × 85/60) = 6`. At 63%, the ratio is 1.05, inside the tolerance, so nothing changes.
+
+### What goes wrong
+
+- **Scaling beyond what a dependency can take.** 100 pods with a 20-connection pool each want 2,000 database connections. PostgreSQL's default `max_connections` is 100. Use a connection pooler, and cap `maxReplicas`.
+- **The wrong metric.** I/O-bound services and queue workers barely use CPU while they fall behind. Scale workers on queue depth or the age of the oldest message.
+- **Slow starts.** If a pod needs 2 minutes to load models or warm caches, the autoscaler is 2 minutes late on every spike. Keep a buffer, or scale on a schedule for known peaks.
+
+<UseWhen>Stateless services with variable load; workers scaled by queue depth.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Queue depth is a better scaling signal for workers than CPU.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/) · [Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Disaster Recovery and Multi-Region
+
+<Lead>Plan for losing a whole data centre or region. RPO is how much data you can lose; RTO is how long you can be down.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["dns","Global DNS / LB",400,50,"lb"],["pa","Region A app",200,190,"svc"],["pb","Region B app",600,190,"svc"],["da","Region A DB (primary)",200,320,"db"],["db","Region B DB (replica)",600,320,"db"]],"scenarios":[{"name":"Active-passive failover","steps":[["dns","pa","traffic","Region A serves all traffic."],["pa","da","writes",""],["da","db","async replication","Data replicates to region B continuously.","async"],["!","pa","down","Region A fails."],["!","da","down",""],["!","db","ok","Promote region B’s replica to primary. Writes not yet replicated are lost (RPO)."],["dns","pb","traffic","DNS or the global load balancer shifts traffic. Time to recover is the RTO.","ok"]]}]}} />
+
+| Strategy | RTO | RPO | Cost |
+| --- | --- | --- | --- |
+| Backup and restore | Hours | Hours | Low |
+| Pilot light | Tens of minutes | Minutes | Low–medium |
+| Warm standby | Minutes | Seconds–minutes | Medium |
+| Active-active | Near zero | Near zero | High, plus conflict handling |
+
+<Columns>
+<div>
+
+#### How it works
+
+- Back up regularly and test restores.
+- Automate failover and practise it (game days).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Survives catastrophic failures.</Pro>
+  <Con>Cost and complexity rise sharply as RTO and RPO approach zero.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Your RPO is set by how data reaches the other site. Restoring last night's backup means up to a day of lost writes. Continuous replication shrinks RPO to the replication lag at the moment of failure. Aurora Global Database, for example, typically replicates across regions in under a second, and a secondary region can be promoted in under a minute, according to AWS's disaster-recovery whitepaper.
+
+Your RTO is the sum of every step from failure to serving again: detection, the decision to fail over, promoting the database, starting or scaling compute, and moving traffic. The slowest part is often the human decision, not the machinery.
+
+The AWS whitepaper's four strategies differ in what is already running in the recovery region. **Backup and restore** keeps only data. **Pilot light** replicates the data and keeps core services switched off. **Warm standby** runs a scaled-down copy that can take traffic at once. **Multi-site active-active** serves from both regions all the time. With writes in more than one region, conflicts need rules. DynamoDB global tables, for instance, resolve them with last writer wins.
+
+```timeline title="A warm-standby regional failover, step by step (example durations)" unit="min"
+Detect | 0-4 wait "alarms fire, on-call paged"
+Decide | 4-14 wait "confirm the region is down"
+Promote | 14-15 cpu "promote replica"
+Scale | 15-19 cpu "scale up the standby"
+Redirect | 15-20 dns "DNS TTL and clients"
+mark 20 "serving: RTO 20 min" {ok}
+```
+
+### Worked example: RPO in writes, RTO in hours
+
+- **Replication lag:** at 500 writes per second and 2 seconds of lag, a failover loses about 1,000 writes. Can the business reconcile them from payment-provider records or logs?
+- **Restore time:** a 2 TB database restored at 200 MB/s takes 2,000,000 MB ÷ 200 MB/s = 10,000 s, about 2.8 hours, before replaying any logs. If your RTO is 1 hour, backup and restore cannot meet it, however good the backups are.
+
+### What goes wrong
+
+- **Untested restores.** Backups fail silently: a missing permission, an expired key, an untested format. Restore on a schedule and time it.
+- **Backups in the blast radius.** Backups in the same account and region die with them, whether the cause is an outage, a mistaken deletion or ransomware. Copy them to another account and region.
+- **Single-region dependencies.** The app fails over, but sign-in, secrets, the container registry or the CI pipeline live only in the failed region.
+- **No capacity in the standby.** A pilot light that cannot start enough instances during a regional event does not meet its RTO. Practise at full scale.
+
+<UseWhen>Match strategy to business impact; most products start with tested backups plus multi-AZ.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+A backup you have never restored is not a backup.
+
+</Callout>
+
+<Related>[Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Observability
+
+<Lead>Logs, metrics and traces explain what a distributed system is doing. Traces show where one request spent its time across services.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["gw","Gateway",110,190,"lb"],["ord","Order svc",340,90,"svc"],["pay","Payment svc",340,290,"svc"],["db","DB",580,90,"db"],["col","Collector (OTel)",580,290,"svc"],["ui","Dashboards / traces",760,190,"svc"]],"scenarios":[{"name":"One traced request","steps":[["gw","ord","trace-id=7f…","The gateway starts a trace and passes its ID in headers (W3C traceparent)."],["ord","db","span: query 12ms","Each service records spans with durations."],["ord","pay","span: charge 480ms","The slow span stands out.","err"],["ord","col","spans, metrics, logs","Everything is exported with the same trace ID.","async"],["pay","col","spans","","async"],["col","ui","store + query","Engineers jump from an alert, to metrics, to the trace, to the logs.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Metrics (RED: rate, errors, duration; USE: utilisation, saturation, errors) drive alerts.
+- Structured logs carry request and trace IDs.
+- Traces show cross-service latency.
+- SLOs and error budgets decide when to slow down releases.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Faster detection and diagnosis.</Pro>
+  <Con>Telemetry volume and cost; sampling decisions.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+**Metrics** are cheap numbers aggregated over time, which makes them right for dashboards and alerts. The RED method suits request-serving services: rate, errors and duration. Brendan Gregg's USE method suits resources: utilisation, saturation and errors for every CPU, disk, pool and queue.
+
+**Traces** follow one request across services. The W3C Trace Context standard carries the trace in a `traceparent` header. Every service creates spans with the same trace ID and records its caller's span as the parent:
+
+```wire title="A traceparent header (the example from the W3C spec)"
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+00  # Version
+4bf92f3577b34da6a3ce929d0e0e4736  # trace-id: 16 bytes, shared by every span in the trace
+00f067aa0ba902b7  # parent-id: 8 bytes, the calling span
+01  # Flags: 01 means sampled
+```
+
+A tracing UI draws the spans as a waterfall. Here is an example checkout request:
+
+```timeline title="One trace as a waterfall: the payment provider is the slow part (example)" unit="ms"
+Gateway | 0-182 wait "GET /checkout"
+Order svc | 4-178 cpu "handle"
+Postgres | 9-31 io "SELECT cart"
+Payment svc | 35-171 wait "authorize"
+Provider API | 41-166 err "external call"
+```
+
+**Logs** carry the details. Make them structured (JSON) and include the trace ID, so you can jump from a slow span to its log lines.
+
+**SLOs** tie it together. An SLO of 99.9% of requests succeeding over 30 days allows 0.1% of requests to fail: the **error budget**. Google's SRE workbook recommends alerting on **burn rate**, which is how fast you are spending that budget.
+
+### Worked example: burn-rate alerts for a 99.9% SLO
+
+A 30-day window has 43,200 minutes, so a 99.9% SLO allows the equivalent of 43.2 minutes of total failure. A burn rate of 1 spends the budget in exactly 30 days. The workbook's starting points:
+
+| Alert | Budget spent | Window | Burn rate | Error rate that triggers it |
+| --- | --- | --- | --- | --- |
+| Page | 2% | 1 hour | 14.4 | 1.44% |
+| Page | 5% | 6 hours | 6 | 0.6% |
+| Ticket | 10% | 3 days | 1 | 0.1% |
+
+Each alert also checks a short window, such as 5 minutes for the 1-hour alert, so it stops firing soon after the problem is fixed. In PromQL, with a recording rule for the error ratio:
+
+```text title="The fast-burn page"
+job:slo_errors_per_request:ratio_rate1h{job="checkout"} > (14.4 * 0.001)
+and
+job:slo_errors_per_request:ratio_rate5m{job="checkout"} > (14.4 * 0.001)
+```
+
+### What goes wrong
+
+- **High-cardinality labels.** A user ID or request ID as a metric label creates one time series per value and can overwhelm the metrics store. Put those in logs and traces.
+- **Alerting on causes.** "CPU above 80%" pages someone while users are fine. Page on symptoms users feel, such as errors and latency against the SLO, and keep causes on dashboards.
+- **Sampling away the evidence.** Keeping 1% of traces at random keeps 1% of the error traces too. Tail-based sampling decides after the trace finishes, so it can keep every error and slow request.
+
+<UseWhen>Every production system from day one.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention how you would know the system is broken before customers tell you.
+
+</Callout>
+
+<Related>[Ch. 18: Logging, Monitoring and Observability](/backend/observability/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A request passes through 3 services. Each makes up to 3 attempts at the next one. If the bottom service is down, how many calls can it receive for one user request?" options={["3", "9", "27", "64"]} answer={2}>
+
+Each layer multiplies the attempts below it: 3 × 3 × 3 = 27. If each layer made 3 retries after its first try (4 attempts), it would be 4³ = 64. Retry at one layer, and use a retry budget.
+
+</MCQ>
+
+<MCQ q="A Deployment has 10 replicas and the default rolling-update settings. What are the most pods running and the fewest available during the rollout?" options={["12 running, 8 available", "13 running, 8 available", "13 running, 7 available", "10 running, 10 available"]} answer={1}>
+
+maxSurge is 25% rounded up (3), so up to 13 pods run. maxUnavailable is 25% rounded down (2), so at least 8 stay available.
+
+</MCQ>
+
+<MCQ q="Your SLO is 99.9% over 30 days. For the last hour, 1.5% of requests have failed. What should happen?" options={["Nothing: the monthly budget is still mostly unspent", "Open a ticket for next week", "Page someone: the burn rate is above 14.4", "Roll back automatically, whatever the cause"]} answer={2}>
+
+1.5% errors against a 0.1% budget is a burn rate of 15, above the 14.4 fast-burn threshold. At that rate the whole monthly budget is gone in 2 days.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does full jitter spread retries better than plain exponential backoff?">
+
+Plain backoff gives every client the same wait, so clients that failed together retry together, in waves. Full jitter draws each wait at random between 0 and the exponential cap, so retries are spread across the whole interval.
+
+</Question>
+
+<Question q="With Resilience4j defaults, why might a breaker on a call made once per second take more than a minute and a half to open?">
+
+The minimum number of calls is 100. The failure rate is not evaluated until the window holds 100 calls, which at one call per second takes 100 seconds.
+
+</Question>
+
+<Question q="Recommendations slow from 50 ms to 5 s, at 100 requests per second. What does a 10-permit bulkhead do?">
+
+By Little's law the calls would need 500 concurrent permits. The 10 permits fill almost at once and further calls fail fast to a fallback, while other dependencies keep their own pools.
+
+</Question>
+
+<Question q="Why does a column rename need several deploys?">
+
+During a rollout, old and new versions run together against the same schema. Each step (add the column, write both, backfill, read the new one, stop writing the old one, drop it) must work for both versions at that moment.
+
+</Question>
+
+<Question q="Why does the HPA scale up within seconds but take about 5 minutes to scale down?">
+
+By default scale-up has no stabilisation window, while scale-down picks the highest recommendation over the last 300 seconds. Short dips therefore never remove capacity that might be needed again.
+
+</Question>
+
+<Question q="A 2 TB database restores at 200 MB/s. Can backup and restore meet a 1-hour RTO?">
+
+No. The restore alone takes about 10,000 seconds, roughly 2.8 hours, before logs are replayed or traffic moves. You need a replica that can be promoted instead.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Set timeouts from downstream percentiles and propagate deadlines; retry at one layer, with full jitter and a budget.
+- A circuit breaker fails fast while a dependency is sick; know your library's window, minimum calls and wait time.
+- Bulkheads sized with Little's law contain a slow dependency; shed load at the door, by priority.
+- Rolling updates run two versions at once: make schema changes in expand and contract steps.
+- The HPA scales up fast and down slowly by default; headroom covers the time new pods take to start.
+- RPO comes from replication lag or backup age; RTO is the sum of detection, decision, promotion and redirection.
+- Alert on SLO burn rate (14.4 over 1 hour pages for a 99.9% SLO), and keep trace IDs in your logs.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [Timeouts, retries and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) by Marc Brooker, Amazon Builders' Library.
+- [Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/): the comparison of jitter strategies.
+- [Google SRE book: Handling Overload](https://sre.google/sre-book/handling-overload/) and [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/): retry budgets, criticality and client-side throttling.
+- [Resilience4j CircuitBreaker](https://resilience4j.readme.io/docs/circuitbreaker): states and configuration defaults.
+- [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/), Amazon Builders' Library.
+- [Kubernetes: Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/): the algorithm, tolerance and scaling behaviour.
+- [Disaster Recovery of Workloads on AWS](https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html): backup and restore, pilot light, warm standby and active-active.
+- [W3C Trace Context](https://www.w3.org/TR/trace-context/): the traceparent header.
+- [Google SRE workbook: Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/): burn-rate alerting.
+- [The USE Method](https://www.brendangregg.com/usemethod.html) by Brendan Gregg.
+
+</Reading>

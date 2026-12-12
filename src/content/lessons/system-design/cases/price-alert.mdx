@@ -1,0 +1,442 @@
+---
+title: "Price Drop Alert (CamelCamelCamel)"
+kind: case
+number: 6
+level: easy
+module: cases-easy
+summary: "Watch tens of millions of product prices and notify users when a price falls below their target: a fetch budget shared out by priority, polite fetchers, a range query that finds exactly the crossed alerts, and one notification per drop."
+---
+
+A price tracker inverts the usual web service. Users do not generate the interesting traffic; **you** do, by fetching prices from stores that did not ask to be fetched and that limit how often you may ask. The design is therefore a scheduling problem under a budget (which product deserves the next fetch?) followed by a matching problem (which of 200 million alerts does this one price change fire?). Both have neat answers, and both are easy to get subtly wrong: check the wrong products and drops are missed; match the wrong way and users get the same email five times.
+
+<Outcomes>
+
+- Show that the store's fetch budget, not your servers, is the binding constraint.
+- Schedule fetches by priority with adaptive intervals and a work queue built on `SKIP LOCKED`.
+- Find exactly the alerts a price drop crosses with one indexed range query.
+- Guarantee at most one notification per alert per drop, even with retries.
+- Defend against bad price readings before they turn into thousands of false alerts.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Watch a product (by URL) with a target price.
+- Notify by email or push when the price falls to or below the target.
+- Show a product's price history.
+- Pause, edit or delete an alert.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Popular products: alert within about an hour of a change; long tail: within a day.
+- Respect each store's rate limits and terms; prefer official product APIs.
+- Notify each user **once per drop**, never repeatedly for the same one.
+- A bad reading must not trigger a flood of false alerts.
+
+</div>
+</Columns>
+
+Out of scope: browser extensions, price predictions, and stock-level alerts (the same pipeline with a different field).
+
+## 2. Estimates
+
+Assumptions: **50 million tracked products** and **200 million alerts** (4 per product on average, heavily skewed: a popular console has 100,000 watchers, most products have one). Assume 10% of products are "hot" and checked hourly; the rest daily.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Fetches   5 M hot ÷ 3,600 s              ≈ 1,390 /s
+          45 M long tail ÷ 86,400 s      ≈   520 /s
+          total                          ≈ 1,900 fetches /s, around the clock
+          if one store has 60% of products ≈ 1,150 /s against that one store
+Changes   assume 3% of fetches see a new price ≈ 57 /s ≈ 5 M a day
+History   store changes only: 5 M rows a day × ~60 B ≈ 0.3 GB a day, ~110 GB a year
+Alerts    200 M × ~64 B ≈ 13 GB, plus ~6 GB for the (product, target) index
+```
+
+Two conclusions shape everything:
+
+1. **The fetch budget is the bottleneck.** 1,900 small HTTP calls a second is easy for your fetchers. But if the biggest store allows, say, 1,000 requests a second from you, then 1,150 is over budget, and the scheduler must decide which products are worth the calls. That makes priority a first-class part of the design.
+2. **Matching is small if indexed by product.** 57 price changes a second, each fanning out to a handful of alerts on average: tiny, provided the lookup is "alerts for this product with a target in this range", not a scan.
+
+## 3. API
+
+```wire http label="POST https://api.pricewatch.example/v1/alerts" dir="client → server" title="Creating an alert"
+POST /v1/alerts HTTP/1.1  # One alert per user per product
+Host: api.pricewatch.example  # Our API
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Signed-in user
+Content-Type: application/json  # How to read the body
+Content-Length: 86  # ^
+  # Empty line: headers end
+{"productUrl":"https://shop.example/p/B0C1234567","targetMinor":4999,"currency":"USD"}  # Money as integer cents: no float rounding
+```
+
+```wire http label="Response" dir="server → client" title="201 Created, with the price we know now"
+HTTP/1.1 201 Created  # The alert exists
+Location: /v1/alerts/al_7Hk2  # Where to read or edit it
+Content-Type: application/json  # How to read the body
+Content-Length: 81  # ^
+  # Empty line: headers end
+{"alertId":"al_7Hk2","productId":"pr_19a4","currentMinor":5999,"status":"active"}  # Above target: waiting
+```
+
+If the current price is already at or below the target, the alert is created with status `triggered` and the user is notified straight away; otherwise they would wait for a drop that already happened.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/alerts` | Watch a product at a target price | `201` | `400` unsupported store or URL, `409` already watching this product |
+| `GET /v1/alerts` | The user's alerts with current prices | `200` | `401` |
+| `PATCH /v1/alerts/{id}` | Change the target, pause or resume | `200` | `404` |
+| `DELETE /v1/alerts/{id}` | Stop watching | `204` | `404` |
+| `GET /v1/products/{id}/history?from=&to=` | Price history for a chart | `200` | `404` |
+
+## 4. Data model
+
+Postgres is enough for all of it. Each table is shaped by one access pattern: due products by store, alerts by product and target, history by product and time.
+
+```sql title="schema.sql"
+CREATE TABLE products (
+  id             bigint      PRIMARY KEY,
+  store_id       int         NOT NULL,
+  external_id    text        NOT NULL,              -- the store's own product ID, parsed from the URL
+  currency       char(3)     NOT NULL,
+  last_price     bigint,                            -- minor units; NULL until the first fetch
+  watchers       int         NOT NULL DEFAULT 0,    -- active alerts on this product
+  changes_30d    int         NOT NULL DEFAULT 0,    -- how volatile it is
+  next_check_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (store_id, external_id)                    -- many URLs, one product row
+);
+CREATE INDEX products_due ON products (store_id, next_check_at);
+
+CREATE TABLE alerts (
+  id            bigint  PRIMARY KEY,
+  user_id       bigint  NOT NULL,
+  product_id    bigint  NOT NULL REFERENCES products,
+  target_price  bigint  NOT NULL,                   -- minor units, in the product's currency
+  active        boolean NOT NULL DEFAULT true,
+  UNIQUE (user_id, product_id)
+);
+-- The matcher's index: by product, then target. Not by user.
+CREATE INDEX alerts_match ON alerts (product_id, target_price) WHERE active;
+
+CREATE TABLE price_history (
+  product_id   bigint      NOT NULL,
+  observed_at  timestamptz NOT NULL,
+  price        bigint      NOT NULL,
+  PRIMARY KEY (product_id, observed_at)             -- only changes are written
+);
+
+CREATE TABLE notifications (
+  alert_id   bigint NOT NULL,
+  change_id  bigint NOT NULL,                       -- the price change that fired it
+  sent_at    timestamptz,
+  PRIMARY KEY (alert_id, change_id)                 -- at most one per alert per drop
+);
+```
+
+Normalising products matters more than it looks: ten users pasting ten different URLs for the same item (tracking parameters, mobile links) must share one `products` row, or you fetch the same price ten times and spend ten times the budget.
+
+## 5. Architecture
+
+```arch title="Price alerts: a budgeted fetch loop feeding an indexed matcher"
+direction down
+sched: Scheduler [cron] (claims due products)
+fetch: Fetchers × N [worker] (per-store rate limits)
+store: Store APIs [external] (their limits, not ours)
+db: Products + history [db] (Postgres)
+bus: Price changes [stream] (Kafka)
+match: Alert matcher [service]
+notify: Notifier [email] (email, push)
+sched -> fetch {main}
+fetch -> store: GET price {main}
+fetch -> db: write change
+fetch ~> bus: PriceChanged
+bus ~> match
+match -> db: range query
+match -> notify
+```
+
+Fetchers only write when the price **changed**: an unchanged price updates `next_check_at` and nothing else. Changes go to a stream, so the matcher, the history chart and any analytics consume them independently.
+
+<Viz kind="flow" spec={{"nodes":[["sch","Scheduler",80,90,"queue"],["f","Price fetchers",290,90,"svc"],["store","Store API / site",500,40,"ext"],["db","Products + history",500,190,"db"],["m","Alert matcher",290,290,"svc"],["al","Alerts (by product, target)",500,330,"db"],["n","Notifier",80,290,"ext"]],"scenarios":[{"name":"Detect a drop","steps":[["sch","f","products due for a check","Priority by watcher count and price volatility."],["f","store","fetch price (rate-limited)",""],["f","db","price 4,999 (was 5,999)","Append to history; only changes trigger work."],["db","m","PriceDropped event","","async"],["m","al","target ≥ 4,999 for this product","Index on (product_id, target_price) makes this a range scan."],["m","n","notify 1,240 users","Mark each alert as fired to avoid repeat notifications.","ok"]]}]}} />
+
+### A drop, step by step
+
+```wire label="PriceChanged event" title="What a fetcher emits when a price changes"
+{"changeId":"pc_88231","productId":"pr_19a4",  # A unique ID per change: the dedupe key downstream
+ "oldMinor":5999,"newMinor":4999,"currency":"USD",  # Both prices: the matcher needs the range
+ "observedAt":"2026-12-12T09:41:07Z"}  # When the fetcher saw it
+```
+
+```sequence title="From one fetched price to 1,240 notifications, each sent once"
+F: Fetcher [worker]
+D: Postgres [db]
+M: Matcher [service]
+N: Notifier [email]
+note over F: 59.99 → 49.99
+F -> D: write change
+F ~> M: PriceChanged pc_88231
+M -> D: INSERT … SELECT
+    WHERE target >= 4999
+    AND target < 5999
+D --> M: 1,240 new rows {ok}
+M ~> N: 1,240 jobs
+note over N: send, set sent_at
+```
+
+## 6. Matching: which alerts did this drop cross?
+
+The tempting query is "alerts for this product with `target >= new price`". It is wrong: it also returns every alert that was **already** satisfied before this drop, so a product that slides from 59.99 to 54.99 to 49.99 would notify the 54.99 watchers twice. The right question is which targets the price **crossed**:
+
+> A drop from `old` to `new` fires exactly the alerts with `new ≤ target < old`.
+
+Targets at or above `old` were satisfied by an earlier price and already fired. Targets below `new` have not been reached. With the index on `(product_id, target_price)`, that interval is one contiguous range scan, and the insert into `notifications` does the matching and the deduplication in a single statement:
+
+```sql title="Match and dedupe in one statement"
+INSERT INTO notifications (alert_id, change_id)
+SELECT id, $change_id
+FROM alerts
+WHERE product_id = $product AND active
+  AND target_price >= $new_price          -- reached now
+  AND target_price <  $old_price          -- not reached before
+ON CONFLICT DO NOTHING                    -- a replayed event inserts nothing
+RETURNING alert_id;                       -- only these get a notification job
+```
+
+The same logic in memory, with the scheduling heuristic that decides when to fetch again:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="alerts.js"
+// Prices are integers in minor units (cents): 4999 means 49.99.
+
+// How soon to check a product again: more watchers and more frequent changes mean sooner.
+// A heuristic, clamped to [1 h, 24 h]; tune it against the fetch budget each store allows.
+export function nextCheckHours(watchers, changesLast30d) {
+  const demand = Math.log2(1 + watchers) + 2 * Math.log2(1 + changesLast30d);
+  return Math.min(24, Math.max(1, 24 / (1 + demand)));
+}
+
+// First index whose target is >= price (alerts sorted by target, ascending).
+function lowerBound(alerts, price) {
+  let lo = 0, hi = alerts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (alerts[mid].target < price) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+// A drop from oldPrice to newPrice fires exactly the alerts with newPrice <= target < oldPrice.
+export function crossedAlerts(alertsByTarget, oldPrice, newPrice) {
+  if (newPrice >= oldPrice) return [];                       // not a drop
+  return alertsByTarget.slice(lowerBound(alertsByTarget, newPrice), lowerBound(alertsByTarget, oldPrice));
+}
+
+// targets 3999, 4499, 4999, 5499, 5999:
+// crossedAlerts(alerts, 5999, 4999) → [ { id: 'al_3', target: 4999 }, { id: 'al_4', target: 5499 } ]
+// nextCheckHours(0, 0) → 24, nextCheckHours(10, 2) → 3.1, nextCheckHours(10000, 30) → 1
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="alerts.py"
+import math
+from bisect import bisect_left
+
+# Prices are integers in minor units (cents): 4999 means 49.99.
+
+def next_check_hours(watchers: int, changes_last_30d: int) -> float:
+    """More watchers and more frequent changes mean sooner. A heuristic, clamped to [1 h, 24 h]."""
+    demand = math.log2(1 + watchers) + 2 * math.log2(1 + changes_last_30d)
+    return min(24.0, max(1.0, 24 / (1 + demand)))
+
+def crossed_alerts(alerts_by_target: list[dict], old_price: int, new_price: int) -> list[dict]:
+    """A drop from old_price to new_price fires exactly the alerts with new_price <= target < old_price."""
+    if new_price >= old_price:
+        return []                                        # not a drop
+    targets = [a["target"] for a in alerts_by_target]   # sorted ascending, like the index
+    return alerts_by_target[bisect_left(targets, new_price):bisect_left(targets, old_price)]
+
+# crossed_alerts(alerts, 5999, 4999) → [{'id': 'al_3', 'target': 4999}, {'id': 'al_4', 'target': 5499}]
+# next_check_hours(10, 2) → 3.1 (hours)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="alerts.go"
+package alerts
+
+import (
+	"math"
+	"sort"
+)
+
+// Prices are integers in minor units (cents): 4999 means 49.99.
+
+type Alert struct {
+	ID     string
+	Target int64
+}
+
+// NextCheckHours: more watchers and more frequent changes mean sooner. Clamped to [1 h, 24 h].
+func NextCheckHours(watchers, changesLast30d int) float64 {
+	demand := math.Log2(1+float64(watchers)) + 2*math.Log2(1+float64(changesLast30d))
+	return min(24, max(1, 24/(1+demand)))
+}
+
+// CrossedAlerts returns the alerts with newPrice <= Target < oldPrice.
+// byTarget must be sorted by Target, ascending.
+func CrossedAlerts(byTarget []Alert, oldPrice, newPrice int64) []Alert {
+	if newPrice >= oldPrice {
+		return nil // not a drop
+	}
+	lowerBound := func(p int64) int {
+		return sort.Search(len(byTarget), func(i int) bool { return byTarget[i].Target >= p })
+	}
+	return byTarget[lowerBound(newPrice):lowerBound(oldPrice)]
+}
+```
+
+</Tab>
+</Tabs>
+
+Crossing semantics also handle re-arming for free. If the price goes back up to 59.99 and later drops to 49.99 again, that is a new change with a new `change_id`, it crosses the same targets again, and users hear about it again, which is what "once per drop" means. Products that oscillate around a target every day deserve a per-alert cooldown (for example, no more than one notification a day), checked by the notifier.
+
+## 7. Deep dives
+
+### Scheduling is budget allocation
+
+Each fetcher claims work from Postgres with a query that is safe to run from many workers at once:
+
+```sql title="Claim the next batch of due products for one store"
+UPDATE products
+SET next_check_at = now() + interval '15 minutes'     -- a lease: if the worker dies, it comes back
+WHERE id IN (
+  SELECT id FROM products
+  WHERE store_id = $1 AND next_check_at <= now()
+  ORDER BY next_check_at
+  LIMIT 500
+  FOR UPDATE SKIP LOCKED                              -- other workers skip these rows, no waiting
+)
+RETURNING id, external_id, last_price;
+```
+
+After a fetch, the worker sets the real `next_check_at` from `nextCheckHours`, plus a few minutes of random jitter so that products added together do not stay synchronised forever. Before each request it takes a token from that store's **rate limiter**; if the store's budget is spent, the batch waits. When demand exceeds the budget, the products with the earliest `next_check_at` win, and the heuristic has already pulled popular, volatile products forward. The long tail slips from daily to every day and a half, which is the right thing to sacrifice.
+
+### Politeness
+
+Use a store's official product API or affiliate price feed when one exists: the data is structured, the limits are explicit, and you are allowed to be there. For everything else, respect `robots.txt` and the store's terms, identify your fetcher honestly, back off exponentially on `429` and `503`, and never try to get around bot protection. A store that blocks you takes every alert for its products down with it, so being a good citizen is also an availability strategy.
+
+### Bad readings
+
+Parsers break when a page changes. A product shows a placeholder price of 0.01, or a third-party seller's price, or a different variant's price. One bad reading on a popular product would email 100,000 people. Guard rails:
+
+- **Plausibility check**: a drop of more than, say, 50% against the 30-day median is held, and the product is re-fetched (ideally through a different path) before the change is published.
+- **Identity check**: the fetched page must still be the same product (title, variant, seller) as the row.
+- **Currency check**: a price in a different currency is not a drop.
+
+### Notifications
+
+The `notifications` table is the dedupe ledger: its primary key `(alert_id, change_id)` means a replayed event or a restarted matcher inserts nothing new. The notifier sends each row, sets `sent_at`, and passes the same pair as an idempotency key to the email or push provider. A drop on a popular product creates a burst (100,000 jobs at once), so jobs go through a queue at the provider's allowed rate; a few minutes of spread is fine for a one-hour freshness target.
+
+### Price history
+
+Writing only changes keeps history small: about 110 GB a year at our rates. Partition `price_history` by month so old months can be compressed or moved to cheaper storage, and serve charts from a downsampled daily minimum and maximum per product for long ranges.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Store rate-limits or blocks fetchers | Its products go stale; drops are missed | Per-store budgets, backoff on `429`, official APIs; alert on staleness per store |
+| Parser breaks after a site redesign | Wrong prices, possibly false drops | Plausibility and identity checks; hold big drops for a confirming fetch |
+| Fetcher dies holding a batch | Those products are not checked | The 15-minute lease in `next_check_at` returns them to the queue |
+| Matcher processes an event twice | Duplicate emails | `(alert_id, change_id)` primary key; idempotency key at the provider |
+| Popular product drops | 100,000 notifications at once | Queue with rate-limited sending; batch per channel |
+| Demand exceeds a store's budget | Long tail checked less often | Priority by watchers and volatility; jittered intervals |
+| Same product added via different URLs | Budget wasted on duplicate fetches | Normalise to `(store_id, external_id)` |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Say early that the binding constraint is external: "1,900 fetches a second is nothing for us, but the store decides how many we get, so the scheduler is a budget allocator with priorities." Then nail the matcher: index alerts by product and target, not by user, and fire only the crossed range `new ≤ target < old`, with a unique `(alert, change)` row as the dedupe. Interviewers like hearing about bad readings: one parser bug should not email 100,000 people.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A price falls from 59.99 to 54.99, then from 54.99 to 49.99. Which alerts should the second drop fire?" options={["All alerts with target ≥ 49.99", "Alerts with 49.99 ≤ target < 54.99", "Alerts with target < 49.99", "Alerts with 49.99 ≤ target < 59.99"]} answer={1}>
+
+Alerts with a target of 54.99 or above were already satisfied by the first drop and have fired. The second drop crosses only the targets in `[49.99, 54.99)`. Querying `target ≥ 49.99` would notify the 54.99 watchers a second time.
+
+</MCQ>
+
+<MCQ q="Twenty fetcher processes poll the products table for due work. What stops two of them from fetching the same product at the same time without making them wait for each other?" options={["A global mutex in Redis", "SELECT … FOR UPDATE SKIP LOCKED inside the claim, plus a lease on next_check_at", "Each fetcher checks a random product", "Running only one fetcher per store"]} answer={1}>
+
+`FOR UPDATE` locks the claimed rows, and `SKIP LOCKED` makes other workers pass over them instead of blocking, so twenty workers take twenty disjoint batches. Moving `next_check_at` forward acts as a lease: if a worker dies, its products become due again after 15 minutes.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the fetch rate from 50 million products, 10% checked hourly and the rest daily.">
+
+5 M ÷ 3,600 ≈ 1,390 per second for hot products plus 45 M ÷ 86,400 ≈ 520 per second for the tail: about 1,900 fetches per second, all day. If one store holds 60% of products, that is about 1,150 per second against that store alone.
+
+</Question>
+
+<Question q="Why index alerts by (product_id, target_price) rather than by user?">
+
+The event that triggers work is a price change on one product. The question is "which alerts on this product have a target in this range", which the composite index answers as a single range scan. An index by user would force a scan of all alerts for the product, or worse.
+
+</Question>
+
+<Question q="A user creates an alert with a target above the current price. What should happen?">
+
+Create it as already triggered and notify immediately (or show it in the response). The crossing rule only fires on future drops, so otherwise the user would wait for a drop that has already happened.
+
+</Question>
+
+<Question q="A parser bug reports a 0.01 price for a console with 100,000 watchers. How does the design avoid 100,000 false emails?">
+
+Large drops against the recent median are held and confirmed by a second fetch before a PriceChanged event is published, and the fetch checks product identity and currency. Only confirmed changes reach the matcher.
+
+</Question>
+
+<Question q="How does the system guarantee one notification per alert per drop if Kafka redelivers an event?">
+
+Each change has a unique `change_id`, and the matcher inserts `(alert_id, change_id)` rows with `ON CONFLICT DO NOTHING`. A redelivered event inserts no new rows, so no new notification jobs are created; the provider also receives the pair as an idempotency key.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- The store's fetch budget is the real constraint; the scheduler spends it by priority.
+- Claim work with `FOR UPDATE SKIP LOCKED` and a lease; add jitter to intervals.
+- Fire the crossed range only: `new ≤ target < old`, from an index on (product, target).
+- A unique (alert, change) row makes notifications exactly-once in effect.
+- Distrust surprising prices: confirm big drops before telling anyone.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [PostgreSQL: SELECT, the locking clause](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE): `FOR UPDATE` and `SKIP LOCKED`.
+- [PostgreSQL: partial indexes](https://www.postgresql.org/docs/current/indexes-partial.html): indexing only active alerts.
+- [RFC 9309: Robots Exclusion Protocol](https://www.rfc-editor.org/rfc/rfc9309): the standard behind `robots.txt`.
+- [RFC 6585, section 4: 429 Too Many Requests](https://www.rfc-editor.org/rfc/rfc6585#section-4): what a store's rate limit response means.
+- [Rate limiter case](/system-design/cases/rate-limiter-service/): the token bucket each fetcher uses per store.
+
+</Reading>

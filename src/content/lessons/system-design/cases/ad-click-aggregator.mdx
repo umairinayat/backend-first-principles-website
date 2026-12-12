@@ -1,0 +1,587 @@
+---
+title: "Ad Click Aggregator"
+kind: case
+number: 50
+level: hard
+module: cases-hard
+summary: "Count a billion ad clicks a day for billing and live dashboards: event-time windows, watermarks, deduplication, idempotent sinks, hot ads, and a batch job that keeps the stream honest."
+---
+
+An ad click aggregator counts clicks per ad per minute. Advertisers watch the counts on a dashboard and pay by them, so the numbers have to be right. The volume is not the hard part: Kafka handles a few tens of megabytes a second easily. The hard part is that clicks arrive late, out of order and sometimes twice, while machines crash in the middle of counting. This case is about how a stream processor still produces a count you can bill on.
+
+<Outcomes>
+
+- Derive throughput, state size and storage from one assumption (clicks per day).
+- Keep the click redirect fast and durable, and keep counting off its path.
+- Count by event time with tumbling windows, watermarks and allowed lateness, and explain each one.
+- Get exactly-once results from at-least-once delivery: dedupe, checkpoints and idempotent sinks.
+- Handle a viral ad, bots and very late data, and reconcile the stream against a batch recount.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Record a click and redirect the user to the advertiser's landing page.
+- Query clicks per ad (and per campaign and country) per minute, hour and day.
+- Show the top N ads over the last few minutes.
+- Filter bots and duplicate clicks; keep invalid clicks for audit but never bill them.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Correct counts.** They are invoices: no click counted twice, none lost after the redirect.
+- **Fresh.** Dashboards lag reality by about a minute.
+- **Fast redirect.** Logging adds a few milliseconds at most.
+- **Recomputable.** Raw clicks are kept so any count can be rebuilt.
+
+</div>
+</Columns>
+
+Out of scope: the ad auction and ad serving, impression counting (same pipeline, ten times the volume), conversion attribution, and the machine-learning side of fraud detection. We assume the ad server signs each impression so a click can be traced back to it.
+
+## 2. Estimates
+
+One assumption drives everything: **1 billion clicks a day** across **2 million active ads**.
+
+```text title="Back of the envelope (assumptions, rounded)"
+Clicks      1 B / 86,400 s                          ≈ 11,600 /s   (peak ×4 ≈ 46,000 /s)
+Raw event   ~300 bytes (ids, ad, time, country, UA hash)
+Ingest      46,000 /s × 300 B                       ≈ 14 MB/s at peak
+Raw log     1 B × 300 B                             = 300 GB/day, 9 TB for 30 days
+Per ad      1 B ÷ 2 M ads ÷ 1,440 min               ≈ 0.35 clicks per ad per minute
+Aggregates  at most one row per (ad, minute) with clicks: under 1 B rows/day
+            2 M ads × 1,440 min = 2.9 B rows is the ceiling
+Dedupe      IDs kept for window + lateness (3 min): 11,600 × 180 ≈ 2.1 M IDs
+            × ~64 B each                            ≈ 130 MB of state, cluster-wide
+```
+
+What the numbers say:
+
+1. **Throughput is easy.** 14 MB/s is a small Kafka topic. Do not spend the interview on ingest scaling.
+2. **State is small**, as long as dedupe state only lives as long as a window can still change. That rule, worked out in section 6, keeps it at about 130 MB instead of growing without limit.
+3. **Pre-aggregation is the whole query story.** A dashboard asking for one ad over a day reads 1,440 rows instead of scanning 300 GB of raw clicks.
+4. **Most ads are quiet.** At 0.35 clicks per ad per minute, most (ad, minute) cells are empty. Store only the ones with clicks.
+
+## 3. API
+
+Two very different interfaces. The click endpoint is hit by browsers, must be fast, and its only output is a redirect:
+
+```wire http label="GET https://clk.adnet.example/c?…" dir="browser → server" title="A click: signed impression in, redirect out"
+GET /c?imp=01JF3Q8Z5K7M2N4P6R8T0V2X4Y&ad=77&sig=Hk3vQ9pL2xR7 HTTP/1.1  # imp: the impression ID; sig: HMAC from the ad server
+Host: clk.adnet.example  # A separate host: cookies and caching stay isolated
+User-Agent: Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0  # Input to bot filtering
+Referer: https://news.example/article/123  # Where the ad was shown
+```
+
+```wire http label="Response" dir="server → browser" title="302, never cached, so every click reaches us"
+HTTP/1.1 302 Found  # Temporary redirect
+Location: https://shop.example/winter-sale?utm_source=adnet  # Looked up from ad 77, never taken from the URL
+Cache-Control: no-store  # A cached redirect would hide repeat clicks
+Content-Length: 0  # No body
+```
+
+The destination comes from the ad record, not from a query parameter: an endpoint that redirects anywhere it is told is an open redirect that phishers love. The query API serves dashboards and billing:
+
+```wire http label="GET /v1/ads/77/clicks?from=…&to=…&step=1m" dir="server → client" title="Minute counts, with the last one still provisional"
+HTTP/1.1 200 OK  # Read from pre-aggregated rows
+Content-Type: application/json  # How to read the body
+Content-Length: 100  # ^
+  # Empty line: headers end
+{"ad":77,"step":"1m","from":"2026-12-12T12:00Z","clicks":[4210,3987,4102],"final":[true,true,false]}  # Exactly 100 bytes
+```
+
+`final: false` marks a window that late clicks can still change. Billing only reads final windows; dashboards show everything.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /c?imp=&ad=&sig=` | Log a click, redirect | `302` | `404` unknown ad; a bad signature still redirects but the click is marked invalid |
+| `GET /v1/ads/{id}/clicks?from=&to=&step=` | Counts over time | `200` | `400` range too large for the step, `404` |
+| `GET /v1/campaigns/{id}/clicks?…` | Same, per campaign | `200` | `403` not your campaign |
+| `GET /v1/top-ads?window=5m&n=10` | Top N right now | `200` | `400` |
+| `GET /v1/invoices/{month}` | Billable clicks, final windows only | `200` | `409` month not reconciled yet |
+
+## 4. Data model
+
+Three stores, each with one job. The **raw click** is an immutable event in Kafka, keyed by impression ID so retries of one click land in the same partition:
+
+```wire label="One raw click event" title="What the click service writes, and nothing more"
+{"imp":"01JF3Q8Z5K7M2N4P6R8T0V2X4Y","ad":77,"campaign":12,  # Impression ID is the dedupe key
+ "ts":"2026-12-12T12:00:41.207Z",  # Event time: when the click happened
+ "country":"PK","ua":"b41c9e","ipPrefix":"203.0.113.0/24",  # Derived on the server; full IP not kept
+ "sigOk":true}  # Invalid clicks are kept, flagged, never billed
+```
+
+Kafka keeps it for 7 days; a connector also writes it to object storage as hourly Parquet files, which is the source of truth for any recount. The **aggregates** live in a column store built for time-series scans. In ClickHouse:
+
+```sql title="aggregates.sql (ClickHouse)"
+CREATE TABLE ad_clicks_1m
+(
+    ad_id        UInt64,
+    window_start DateTime,               -- the minute, UTC
+    country      LowCardinality(String),
+    campaign_id  UInt64,
+    clicks       UInt64,                 -- the absolute count for this window, never a delta
+    version      UInt64                  -- emit time in ms; the batch recount writes a higher one
+)
+ENGINE = ReplacingMergeTree(version)     -- same key, higher version wins
+PARTITION BY toDate(window_start)        -- expiry drops whole days
+ORDER BY (ad_id, window_start, country)  -- every query filters by ad, then a time range
+TTL window_start + INTERVAL 90 DAY;      -- older data lives in hourly roll-ups
+```
+
+The sort key matches the access pattern: "one ad, a time range" is a contiguous range read. Storing **absolute counts with a version** rather than increments is the key decision. Writing `(ad 77, 12:00) = 4,210` twice is harmless; adding 4,210 twice is a billing error. `ReplacingMergeTree` collapses rows with the same key in the background, and queries add `FINAL` to collapse at read time:
+
+```sql title="Dashboard queries"
+-- One ad, minute by minute
+SELECT window_start, sum(clicks) AS clicks
+FROM ad_clicks_1m FINAL
+WHERE ad_id = 77 AND window_start >= '2026-12-12 12:00:00' AND window_start < '2026-12-12 13:00:00'
+GROUP BY window_start ORDER BY window_start;
+
+-- Top 10 ads in the last five minutes
+SELECT ad_id, sum(clicks) AS clicks
+FROM ad_clicks_1m FINAL
+WHERE window_start >= now() - INTERVAL 5 MINUTE
+GROUP BY ad_id ORDER BY clicks DESC LIMIT 10;
+```
+
+## 5. Architecture
+
+```arch title="Ad clicks: the hot path, the stream path and the batch path"
+direction down
+user: Browser [browser]
+click: Click service × N [server] (stateless)
+kafka: Raw clicks [stream] (Kafka, 7 days)
+flink: Stream job [worker] (dedupe, 1-min windows)
+lake: Raw archive [storage] (Parquet, hourly)
+batch: Daily recount [cron] (reconcile)
+olap: Aggregates [db] (ClickHouse)
+api: Query API [server] (dashboards, invoices)
+user => click {main}
+click -> kafka {main}
+kafka -> flink {main}
+kafka ~> lake
+flink -> olap: upsert {main}
+lake -> batch
+batch -> olap: correct
+api -> olap
+```
+
+The click service is stateless and does two things: append the raw event durably, then redirect. Everything after Kafka is asynchronous. If the stream job falls behind, dashboards lag but no click is lost and no redirect slows down. Press Play to follow one click:
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,190,"client"],["cs","Click service",260,190,"svc"],["k","Kafka (raw clicks)",450,190,"queue"],["fl","Stream aggregator (Flink)",650,100,"svc"],["ol","OLAP store",650,300,"db"],["raw","Raw archive",450,330,"db"],["adv","Advertiser site",260,50,"ext"]],"scenarios":[{"name":"Count a click","steps":[["u","cs","click ad 77","A signed impression ID prevents forged clicks."],["cs","k","append raw event",""],["cs","u","302 redirect","","ok"],["u","adv","landing page","","ok"],["k","fl","consume","Dedupe by impression ID, drop bots, then count in 1-minute tumbling windows by event time."],["fl","ol","write (ad 77, 12:01) = 4,210","Exactly-once via Flink checkpoints + transactional sink.","ok"],["k","raw","archive","A nightly batch job recomputes counts to reconcile.","async"]]}]}} />
+
+### The click, step by step
+
+```sequence title="One click: make it durable, then redirect"
+B: Browser [browser]
+C: Click service [server]
+K: Kafka [stream] (raw clicks)
+A: Advertiser [external]
+B -> C: GET /c?imp=…&sig=…
+note over C: Check HMAC, find ad 77
+C -> K: produce (key: imp ID)
+alt ack within 50 ms
+K --> C: ack (acks=all) {ok}
+else Kafka slow or down
+note over C: Append to local spool file {warn}
+end
+C --> B: 302 to the landing page {ok}
+B -> A: GET /sale
+```
+
+Unlike the URL shortener, a click here is money, so the click service waits for Kafka's acknowledgement before redirecting. The wait is bounded: if Kafka does not answer within about 50 ms, the event goes to a local spool file that a sidecar replays later, and the user is redirected anyway. The producer runs with idempotence enabled, so its own retries cannot create duplicates inside a partition.
+
+## 6. Counting correctly
+
+### Event time, windows and the watermark
+
+A click that happened at 12:00:41 belongs to the 12:00 minute even if it reaches the stream job at 12:01:40, because a phone was on a train. Counting by **event time** (when the click happened) rather than processing time (when we saw it) makes the result independent of delays and of replays: re-running yesterday's events gives yesterday's counts.
+
+The catch: when is the 12:00 window finished? The stream job never knows for sure, so it uses a **watermark**, a running claim that "no events older than T should still arrive". A simple watermark is the largest event time seen so far minus a bound, here 5 seconds. When the watermark passes 12:01:00 the window **fires**: its count is written out. **Allowed lateness** (here 2 minutes) keeps the window's state a little longer; a late click re-fires the window with the corrected count. After that the state is dropped, and anything later still goes to a side output for the batch job.
+
+```timeline title="Two windows, assuming the watermark trails the clock by 5 s" unit="s after 12:00"
+Window 12:00 (events 12:00–12:01) | 0-60 io "collecting", 60-65 idle, 65-185 wait "late clicks re-fire it"
+Window 12:01 (events 12:01–12:02) | 60-120 io "collecting", 120-125 idle, 125-245 wait "late clicks re-fire it"
+Click at 12:00:40 (arrives 12:01:40) | 100-103 ok "counted, re-fired"
+Click at 12:00:30 (arrives 12:04:00) | 240-243 err "too late: batch"
+mark 65 "12:00 fires" {ok}
+mark 185 "12:00 state dropped" {warn}
+```
+
+Tumbling windows (fixed, non-overlapping minutes) are right for billing because every click lands in exactly one window. Sliding windows ("the last 5 minutes, updated every 10 seconds") are for the top-N view, and are cheapest computed by summing the last five one-minute rows.
+
+### Where duplicates come from
+
+Exactly-once delivery does not exist on a network; exactly-once **results** do. Duplicates enter at four points, and each has its own fix:
+
+| Source | Example | Fix |
+| --- | --- | --- |
+| The user | Double-click, back button, page reload | One billable click per impression ID |
+| The click service | Retry after a lost Kafka ack | Idempotent producer (sequence numbers per partition) |
+| The stream job | Crash, restore from checkpoint, re-read Kafka | Checkpoint state and offsets together; idempotent sink |
+| The sink | Retry of a write that actually succeeded | Write absolute counts keyed by window, not increments |
+
+Flink's checkpoints snapshot the job's state (open windows, seen IDs) together with the Kafka offsets it had read up to. After a crash the job restarts from the last checkpoint and re-reads everything after it. State and input stay consistent, so the internal counts come out exactly once. What leaves the job, though, may be emitted twice, and the sink must absorb that.
+
+<Compare left="Idempotent sink (upsert)" right="Transactional sink (two-phase commit)">
+<div>
+
+Write `(ad, window) = count` with a version. A replay writes the same row again.
+
+- Works with any store that can upsert: ClickHouse `ReplacingMergeTree`, Cassandra, Postgres `ON CONFLICT`.
+- Results are visible as soon as a window fires.
+- Needs a deterministic result per key, which absolute counts give.
+
+</div>
+<div>
+
+The sink writes inside a transaction that commits only when the checkpoint completes (Flink's two-phase commit sinks, Kafka transactions).
+
+- Works even for append-only outputs, such as a Kafka topic of results.
+- Results appear only once per checkpoint interval, adding latency.
+- Consumers must read only committed data (`read_committed` in Kafka).
+
+</div>
+</Compare>
+
+We choose the idempotent sink: the output is naturally keyed, and it gives fresher dashboards.
+
+### The algorithm
+
+Here is the core of the stream job in miniature: dedupe by impression ID, tumbling one-minute windows by event time, a watermark with a 5-second bound, two minutes of allowed lateness, and an idempotent sink. The demo replays the same events into fresh state, as a restore from an old checkpoint would, and the sink does not change.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="aggregator.js"
+const WINDOW = 60, BOUND = 5, LATENESS = 120;   // seconds
+
+export class ClickAggregator {
+  constructor(sink) {
+    this.sink = sink;               // Map "ad@start" -> count: written with set(), never +=
+    this.seen = new Map();          // impression ID -> event time, for dedupe
+    this.counts = new Map();        // open and recently closed windows
+    this.dirty = new Set();         // windows changed since they last fired
+    this.watermark = -Infinity;     // "no events older than this should still arrive"
+  }
+
+  process({ id, ad, ts }) {
+    const start = ts - (ts % WINDOW);
+    if (start + WINDOW + LATENESS <= this.watermark) return 'too late';  // the batch job fixes it
+    if (this.seen.has(id)) return 'duplicate';
+    this.seen.set(id, ts);
+    const key = `${ad}@${start}`;
+    this.counts.set(key, (this.counts.get(key) ?? 0) + 1);
+    this.dirty.add(key);
+    this.watermark = Math.max(this.watermark, ts - BOUND);
+    this.fire();
+    return 'counted';
+  }
+
+  fire() {
+    for (const key of this.dirty) {
+      const start = Number(key.split('@')[1]);
+      if (start + WINDOW <= this.watermark) {
+        this.sink.set(key, this.counts.get(key));   // upsert the absolute count
+        this.dirty.delete(key);
+      }
+    }
+    // Forget windows and impression IDs once no event for them can be accepted.
+    const horizon = this.watermark - WINDOW - LATENESS;
+    for (const key of this.counts.keys()) if (Number(key.split('@')[1]) <= horizon) this.counts.delete(key);
+    for (const [id, ts] of this.seen) if (ts - (ts % WINDOW) <= horizon) this.seen.delete(id);
+  }
+}
+
+const t = (m, s) => m * 60 + s;               // seconds after 12:00:00
+const events = [
+  { id: 'c1', ad: 77, ts: t(0, 10) }, { id: 'c2', ad: 77, ts: t(0, 50) },
+  { id: 'c2', ad: 77, ts: t(0, 50) },         // the same click, retried
+  { id: 'c3', ad: 9, ts: t(0, 55) },
+  { id: 'c4', ad: 77, ts: t(1, 20) },         // watermark 12:01:15: window 12:00 fires
+  { id: 'c5', ad: 77, ts: t(0, 40) },         // late but allowed: 12:00 fires again
+  { id: 'c6', ad: 77, ts: t(4, 0) },          // watermark 12:03:55
+  { id: 'c7', ad: 77, ts: t(0, 30) },         // 12:00 stopped accepting at 12:03:00
+];
+const sink = new Map();
+const agg = new ClickAggregator(sink);
+events.map((e) => agg.process(e));
+// counted, counted, duplicate, counted, counted, counted, counted, too late
+// sink: { '77@0': 3, '9@0': 1, '77@60': 1 }
+const replay = new ClickAggregator(sink);     // crash, restore, replay the same events
+events.forEach((e) => replay.process(e));
+// sink unchanged: { '77@0': 3, '9@0': 1, '77@60': 1 }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="aggregator.py"
+WINDOW, BOUND, LATENESS = 60, 5, 120   # seconds
+
+class ClickAggregator:
+    def __init__(self, sink: dict):
+        self.sink = sink                  # (ad, start) -> count: assigned, never +=
+        self.seen = {}                    # impression ID -> event time, for dedupe
+        self.counts = {}                  # open and recently closed windows
+        self.dirty = set()                # windows changed since they last fired
+        self.watermark = float("-inf")    # "no events older than this should still arrive"
+
+    def process(self, click_id: str, ad: int, ts: int) -> str:
+        start = ts - ts % WINDOW
+        if start + WINDOW + LATENESS <= self.watermark:
+            return "too late"             # the batch job fixes it
+        if click_id in self.seen:
+            return "duplicate"
+        self.seen[click_id] = ts
+        key = (ad, start)
+        self.counts[key] = self.counts.get(key, 0) + 1
+        self.dirty.add(key)
+        self.watermark = max(self.watermark, ts - BOUND)
+        self._fire()
+        return "counted"
+
+    def _fire(self):
+        for key in list(self.dirty):
+            if key[1] + WINDOW <= self.watermark:
+                self.sink[key] = self.counts[key]     # upsert the absolute count
+                self.dirty.discard(key)
+        # Forget windows and impression IDs once no event for them can be accepted.
+        horizon = self.watermark - WINDOW - LATENESS
+        self.counts = {k: v for k, v in self.counts.items() if k[1] > horizon}
+        self.seen = {c: ts for c, ts in self.seen.items() if ts - ts % WINDOW > horizon}
+
+
+def t(m, s): return m * 60 + s   # seconds after 12:00:00
+
+events = [("c1", 77, t(0, 10)), ("c2", 77, t(0, 50)), ("c2", 77, t(0, 50)),
+          ("c3", 9, t(0, 55)), ("c4", 77, t(1, 20)), ("c5", 77, t(0, 40)),
+          ("c6", 77, t(4, 0)), ("c7", 77, t(0, 30))]
+sink = {}
+agg = ClickAggregator(sink)
+[agg.process(*e) for e in events]
+# ['counted', 'counted', 'duplicate', 'counted', 'counted', 'counted', 'counted', 'too late']
+# sink == {(77, 0): 3, (9, 0): 1, (77, 60): 1}
+replay = ClickAggregator(sink)          # crash, restore, replay the same events
+for e in events:
+    replay.process(*e)
+# sink unchanged: {(77, 0): 3, (9, 0): 1, (77, 60): 1}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="aggregator.go"
+package clicks
+
+import "math"
+
+const window, bound, lateness = 60, 5, 120 // seconds
+
+type Key struct{ Ad, Start int64 }
+
+// Aggregator counts clicks in tumbling one-minute event-time windows.
+type Aggregator struct {
+	Sink      map[Key]int64    // absolute count per window: assigned, never added to
+	seen      map[string]int64 // impression ID -> event time, for dedupe
+	counts    map[Key]int64    // open and recently closed windows
+	dirty     map[Key]bool     // windows changed since they last fired
+	watermark int64
+}
+
+func New(sink map[Key]int64) *Aggregator {
+	return &Aggregator{Sink: sink, seen: map[string]int64{}, counts: map[Key]int64{},
+		dirty: map[Key]bool{}, watermark: math.MinInt64 / 2}
+}
+
+func (a *Aggregator) Process(id string, ad, ts int64) string {
+	start := ts - ts%window
+	if start+window+lateness <= a.watermark {
+		return "too late" // the batch job fixes it
+	}
+	if _, dup := a.seen[id]; dup {
+		return "duplicate"
+	}
+	a.seen[id] = ts
+	k := Key{ad, start}
+	a.counts[k]++
+	a.dirty[k] = true
+	a.watermark = max(a.watermark, ts-bound)
+	a.fire()
+	return "counted"
+}
+
+func (a *Aggregator) fire() {
+	for k := range a.dirty {
+		if k.Start+window <= a.watermark {
+			a.Sink[k] = a.counts[k] // upsert the absolute count
+			delete(a.dirty, k)
+		}
+	}
+	// Forget windows and impression IDs once no event for them can be accepted.
+	horizon := a.watermark - window - lateness
+	for k := range a.counts {
+		if k.Start <= horizon {
+			delete(a.counts, k)
+		}
+	}
+	for id, ts := range a.seen {
+		if ts-ts%window <= horizon {
+			delete(a.seen, id)
+		}
+	}
+}
+
+// Same events as the other tabs: Sink ends as
+// {77, 0}: 3, {9, 0}: 1, {77, 60}: 1, and a replay into New(sink) leaves it unchanged.
+```
+
+</Tab>
+</Tabs>
+
+Notice the last loop in `fire`: dedupe state is dropped at the same moment as the window it protects. A duplicate arriving after that is too late for its window anyway. This is why the estimate found only 130 MB of dedupe state.
+
+## 7. Deep dives
+
+### Very late data and the batch recount
+
+Some clicks arrive after allowed lateness: a mobile SDK that batches events offline, a Kafka consumer stuck for an hour. And some corrections only appear later: a fraud model that flags a click farm the next morning. A daily batch job recounts each day from the Parquet archive, with full-day dedupe and the latest bot lists, and writes its counts with a higher `version`, which supersedes the stream's numbers. Invoices are generated only from reconciled days.
+
+<Compare left="Lambda: stream + batch" right="Kappa: stream only, replay to fix">
+<div>
+
+- Stream for freshness, batch for truth; the batch result wins.
+- Two code paths that must agree on what a click is: share the filtering code as a library.
+- The batch job is the safety net for every bug in the stream job.
+
+</div>
+<div>
+
+- One code path. To fix history, run the same stream job over the retained log into a new table, then switch.
+- Needs the raw log retained for as long as you may need to recompute (object storage, not just 7 days of Kafka).
+- Simpler to reason about; reprocessing a month is a big one-off job.
+
+</div>
+</Compare>
+
+For billing, most teams keep a batch reconciliation even with a Kappa-style pipeline, because "we recounted from the raw log and it matched" is what finance and auditors want to hear.
+
+### A viral ad
+
+Windows are keyed by ad, so every click for ad 77 goes to one task. If ad 77 suddenly gets 20% of all traffic, that task becomes the bottleneck while the others idle. Two fixes:
+
+- **Pre-aggregate before the shuffle.** Each upstream task counts locally for a second or two and sends `(ad 77, 12:00, +812)` instead of 812 separate events. Flink and Spark both support this kind of local combining.
+- **Salt the key.** Count `(ad 77, salt 0..7)` in eight parallel tasks, then merge the eight partial counts per window in a second, tiny stage.
+
+Dedupe is keyed by impression ID, not ad, so it stays evenly spread even during a spike. This is also why the Kafka topic is partitioned by impression ID rather than by ad.
+
+### Bots and fraud
+
+Invalid clicks are kept and flagged, never deleted: advertisers dispute bills, and you need the evidence. Layers, cheapest first:
+
+- **Signature.** The impression ID and ad ID are signed by the ad server with an HMAC. A forged click fails verification.
+- **One click per impression.** A second click on the same impression is not billed.
+- **Known crawlers.** User agents on industry bot lists (the IAB/ABC International Spiders and Bots List is the common one) are filtered.
+- **Rate rules.** Too many clicks from one IP prefix or device on one ad within a minute: a keyed window, the same machinery as counting.
+- **Offline models** that find click farms later; their verdicts flow in through the batch recount.
+
+### Rolling up and retention
+
+Minute rows for 90 days, hourly rows for two years, daily rows forever. Each roll-up is a scheduled `INSERT … SELECT` that sums the finer table, and queries pick the coarsest table that matches the requested step. A one-year chart then reads about 365 daily rows, not half a million minute rows.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Kafka unavailable | Clicks cannot be appended | Redirect anyway; spool to local disk and replay; alert |
+| Stream job crashes | Dashboards stall | Restart from the last checkpoint; replays are absorbed by the idempotent sink |
+| Job down for an hour | Watermark stops; on restart everything is "late" | Event-time watermarks advance with the replayed data, so windows fire normally; size allowed lateness for normal delays only |
+| Viral ad | One task saturated, lag grows | Local pre-aggregation or salted keys |
+| Clock skew on devices | Event times in the future or far past | Use server receive time when the client time is implausible; cap future timestamps |
+| ClickHouse node lost | Some queries fail | Replicated tables; the stream re-emits from Kafka if needed |
+| Stream and batch disagree | Invoice risk | Batch wins; alert when the gap exceeds a small threshold, since it usually means a bug |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Say early that throughput is modest and correctness is the problem. Then walk through the pipeline: signed click, durable append, redirect; event-time tumbling windows with a watermark and allowed lateness; dedupe by impression ID with state that expires with the window; checkpoints that snapshot state and offsets together; an idempotent upsert of absolute counts. Finish with the batch recount that makes invoices auditable and the hot-ad fix. Interviewers listen for the difference between exactly-once delivery (impossible) and exactly-once results (achievable).
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="The stream job crashes and restarts from a checkpoint taken 30 seconds earlier, re-reading those 30 seconds of clicks. Which sink design keeps the counts correct with no extra coordination?" options={["Increment a counter per (ad, minute) for every window result", "Upsert the absolute count per (ad, minute), so a replayed result overwrites itself", "Append every window result to a log and sum the log at query time", "Disable checkpoints so nothing is replayed"]} answer={1}>
+
+An absolute count keyed by window is idempotent: writing it twice leaves the same value. Increments and appends double-count replayed results unless they are wrapped in a transaction tied to the checkpoint. Disabling checkpoints loses state on every crash.
+
+</MCQ>
+
+<MCQ q="A click happened at 12:00:58 and reaches the job at 12:02:30. The watermark bound is 5 s and allowed lateness is 2 minutes. What happens?" options={["It is counted in the 12:02 window", "It is dropped as a duplicate", "It is added to the 12:00 window, which fires again with the new count", "It is sent straight to the batch job"]} answer={2}>
+
+By event time it belongs to the 12:00 window. That window fired when the watermark passed 12:01:00, but its state is kept until the watermark passes 12:03:00, so the late click updates the count and the window re-fires. The upsert replaces the earlier value.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why count by event time rather than processing time?">
+
+Processing time depends on delays, backlogs and replays: re-running a day would give different numbers, and a click delayed by a slow network would be billed in the wrong minute. Event time makes the result a function of the data alone, which is what you want for billing and recomputation.
+
+</Question>
+
+<Question q="How long must dedupe state be kept, and why is that enough?">
+
+As long as the window the click belongs to can still change: window length plus allowed lateness. After that, any event for that window is rejected as too late anyway, so remembering its IDs would not change any result. Here that is 3 minutes of IDs, about 130 MB.
+
+</Question>
+
+<Question q="What does a watermark trade off?">
+
+Latency against completeness. A tight bound fires windows sooner but sends more events down the late path; a loose bound waits longer for stragglers. Allowed lateness adds a second knob: fire early, then correct.
+
+</Question>
+
+<Question q="Why partition the raw topic by impression ID rather than by ad ID?">
+
+Retries of one click then land in the same partition, which keeps dedupe local, and the load spreads evenly even when one ad goes viral. Counting by ad happens after a shuffle inside the stream job, where hot keys can be pre-aggregated or salted.
+
+</Question>
+
+<Question q="Why should the click service never take the redirect URL from the query string?">
+
+That would be an open redirect: attackers could wrap phishing URLs in your trusted click domain. Look the landing URL up from the signed ad ID instead.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Throughput is modest; correctness is the problem.
+- Count by event time in tumbling windows; a watermark decides when to fire, allowed lateness decides how long to keep correcting.
+- Exactly-once results = replayable input + checkpointed state and offsets + idempotent (or transactional) sink.
+- Write absolute counts keyed by window, never increments.
+- Dedupe by impression ID, and let dedupe state expire with its window.
+- Keep the raw log; a batch recount is the audit trail for invoices.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Apache Flink: timely stream processing](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/): event time, watermarks and lateness, from the engine's own docs.
+- [An overview of end-to-end exactly-once processing in Apache Flink](https://flink.apache.org/2018/02/28/an-overview-of-end-to-end-exactly-once-processing-in-apache-flink-with-apache-kafka-too/): checkpoints and two-phase commit sinks.
+- [The Dataflow Model (Akidau et al., VLDB 2015)](https://research.google/pubs/the-dataflow-model-a-practical-approach-to-balancing-correctness-latency-and-cost-in-massive-scale-unbounded-out-of-order-data-processing/): the paper behind windows, watermarks and triggers.
+- [KIP-98: exactly-once delivery and transactional messaging](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging): idempotent producers and Kafka transactions.
+- [ClickHouse: ReplacingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree): how rows with the same key are collapsed, and why queries use `FINAL`.
+
+</Reading>

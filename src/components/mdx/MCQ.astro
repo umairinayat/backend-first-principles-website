@@ -1,0 +1,21 @@
+---
+/**
+ * Multiple-choice question with instant feedback.
+ * <MCQ q="Which method is idempotent?" options={["POST", "PUT", "PATCH"]} answer={1}>Why: …</MCQ>
+ */
+import { inlineMd } from '../../lib/inline';
+interface Props { q: string; options: string[]; answer: number }
+const { q, options, answer } = Astro.props;
+---
+<div class="mcq" data-mcq data-answer={answer}>
+  <p class="mcq-q" set:html={inlineMd(q)} />
+  <div class="mcq-opts">
+    {options.map((o, i) => (
+      <button type="button" class="mcq-opt" data-i={i}>
+        <span class="mcq-letter">{String.fromCharCode(65 + i)}</span>
+        <span set:html={inlineMd(o)} />
+      </button>
+    ))}
+  </div>
+  <div class="mcq-why" hidden><slot /></div>
+</div>

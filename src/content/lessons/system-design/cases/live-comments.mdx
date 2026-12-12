@@ -1,0 +1,593 @@
+---
+title: "Live Comments (Facebook Live / YouTube Live Chat)"
+kind: case
+number: 28
+level: medium
+module: cases-medium
+summary: "Deliver comments to millions of viewers of one live stream within a second: two-level fan-out through gateways, sampling because no one can read 10,000 comments a second, batched server-sent events, and reconnects that resume where they left off."
+---
+
+Live comments are chat turned inside out. In a chat room, a few people talk and a few people read. On a big live stream, a few thousand people type and millions read, all at once, about the same few seconds of video. The numbers make the naive design physically impossible, so this case is about three ideas: deliver through a small number of **gateway** servers instead of to each viewer separately, **sample** comments because nobody can read thousands per second anyway, and accept that this is a **best-effort** product where speed matters more than completeness.
+
+<Outcomes>
+
+- Show with arithmetic why pushing every comment to every viewer cannot work.
+- Design two-level fan-out: publish once per video, deliver once per gateway, then to local connections.
+- Sample and batch comments per tick, and know why sampling early matters.
+- Choose between server-sent events and WebSockets, and resume a dropped stream with `Last-Event-ID`.
+- Handle joins, moderation, gateway failure and reconnect storms.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Post a comment on a live video.
+- Viewers see new comments in near real time.
+- On joining, show the most recent comments.
+- The creator and moderators can pin, hide and ban.
+
+</div>
+<div>
+
+#### Non-functional
+
+- New comments reach viewers in **1 to 2 seconds**.
+- One stream may have **millions** of concurrent viewers.
+- **Best effort:** under load, a viewer sees a sample of comments; nobody sees all of them.
+- A commenter always sees their own comment.
+
+</div>
+</Columns>
+
+Out of scope: the video itself (see [video streaming](/system-design/cases/video-streaming/)), reactions and likes (the same pipeline with counters instead of text), and replaying comments in sync with a recording.
+
+## 2. Estimates
+
+Assumptions for the hottest stream: **5 million concurrent viewers**, **10,000 comments a second** at peak, about **200 bytes** per comment, gateways holding **50,000 connections** each, and a delivery cap of **5 comments per viewer per 200 ms tick** (25 a second, already more than anyone can read).
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Naive      10,000 comments/s × 5 M viewers                     = 50 B deliveries/s
+Gateways   5 M viewers ÷ 50,000 connections                    = 100 gateways for this stream
+Sampled    25 comments/s × 5 M viewers                         = 125 M comments/s delivered
+Batched    5 ticks/s × 5 M viewers                             = 25 M frames/s (250,000 per gateway)
+Broker     unsampled: 10,000/s × 100 gateways                  = 1 M messages/s
+           sampled to 50/s before the broker: 50 × 100         = 5,000 messages/s
+Egress     25 comments/s × 200 B × 5 M                         = 25 GB/s ≈ 200 Gbit/s (2 Gbit/s per gateway)
+Storage    10,000/s × 200 B                                    = 2 MB/s: trivial
+```
+
+```chart bar scale=log unit="/s" title="Messages per second for one stream with 5 M viewers"
+Every comment to every viewer: 50000000000 {err}
+Sampled, 25/s per viewer: 125000000
+Batched, 5 frames/s per viewer: 25000000 {accent}
+Broker to gateways, sampled early: 5000
+```
+
+What the numbers decide:
+
+1. **Delivering everything is impossible and pointless.** 50 billion deliveries a second is beyond any fleet, and 10,000 comments a second is beyond any reader. Sampling is a requirement, not an optimisation.
+2. **Fan out in two levels.** The broker sends one copy per **gateway** (about 100), not one per viewer (5 million). Each gateway then writes to its own connections.
+3. **Sample before the broker, not only after.** If every gateway receives all 10,000 comments a second just to throw most away, the broker carries a million messages a second for one stream. Capping each video's channel upstream cuts that to thousands.
+4. **Writes are easy.** Storing 10,000 small comments a second is ordinary for a wide-column store.
+
+## 3. API
+
+Posting is a plain request. The client sends its own `clientId` so it can show the comment instantly and later match it with the server's copy:
+
+```wire http label="POST https://live.example/v1/videos/v9/comments" dir="viewer → server" title="Post a comment"
+POST /v1/videos/v9/comments HTTP/1.1  # Comments belong to a video
+Host: live.example  # The comments API
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…  # Who is commenting: needed for bans and rate limits
+Content-Type: application/json  # How to read the body
+Content-Length: 44  # ^
+  # Empty line: headers end
+{"text":"What a six!","clientId":"c-4f1a9b"}  # clientId: echo locally, dedupe retries
+```
+
+The server answers `201` with the comment's ID. Receiving is a long-lived **server-sent events** stream: an ordinary HTTP response that never ends, with one event per tick. (Over HTTP/1.1 the body is sent in chunks; the chunk framing is left out here.)
+
+```wire http label="GET https://live.example/v1/videos/v9/comments/stream" dir="server → viewer" title="Server-sent events: one batch per tick"
+HTTP/1.1 200 OK  # The stream stays open
+Content-Type: text/event-stream  # Server-sent events
+Cache-Control: no-cache  # Never cache a live stream
+  # Empty line: headers end; events follow
+id: 1839048518268154901  # Sent back as Last-Event-ID on reconnect
+data: [{"id":"1839048518268154901","user":"ana","text":"What a six!"}]  # One sampled batch
+  # A blank line ends the event
+: ping  # A comment line: keeps proxies from closing an idle stream
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/videos/{id}/comments` | Post a comment | `201` | `403` banned, `410` stream ended, `429` too fast |
+| `GET /v1/videos/{id}/comments/stream` | Live stream of sampled comments (SSE) | `200` | `404`, `503` with `Retry-After` |
+| `GET /v1/videos/{id}/comments?before=&limit=` | Recent comments on join, or scrolling back | `200` | `404` |
+| `PUT /v1/videos/{id}/pinned` | Pin a comment (creator, moderators) | `204` | `403` |
+| `DELETE /v1/comments/{id}` | Hide a comment | `204` | `403` |
+
+<Compare left="Server-sent events" right="WebSocket">
+<div>
+
+- Plain HTTP: works through proxies and load balancers, multiplexes over HTTP/2.
+- One direction (server to client), which is what delivery needs; posting uses a normal `POST`.
+- The browser reconnects by itself and sends `Last-Event-ID`.
+
+</div>
+<div>
+
+- Full duplex: the client can send on the same connection.
+- Needs its own upgrade handling at every proxy, and its own reconnect and resume logic.
+- Worth it when the client also sends a lot, as in a game or an editor.
+
+</div>
+</Compare>
+
+## 4. Data model
+
+Comments are stored for scroll-back, moderation and replay. The access pattern is "the latest N comments of a video, newest first", which a wide-column store such as Cassandra serves as one partition read:
+
+```sql title="comments.cql"
+CREATE TABLE comments (
+  video_id    bigint,
+  bucket      int,         -- 10-second window of the stream: bounds partition size on hot videos
+  comment_id  bigint,      -- 64-bit, time-sortable
+  user_id     bigint,
+  text        text,
+  hidden      boolean,     -- set by moderation after the fact
+  PRIMARY KEY ((video_id, bucket), comment_id)
+) WITH CLUSTERING ORDER BY (comment_id DESC);
+```
+
+Without the `bucket`, a hot stream would put 600,000 comments a minute into a single partition. Ten-second buckets keep each one to about 100,000 rows (20 MB) and spread a long stream across the cluster; reading the latest comments means reading the newest bucket or two.
+
+The other piece of state lives in memory: **which gateways have viewers of which video**. The pub/sub system keeps it implicitly as subscriptions: a gateway subscribes to `video:v9` when its first viewer of `v9` arrives and unsubscribes when its last one leaves.
+
+## 5. Architecture
+
+```arch title="Publish once per video; each gateway delivers to its own viewers"
+direction down
+w: Commenters [mobile]
+cs: Comment service × N [service] (checks, store)
+db: Comment store [db] (Cassandra)
+samp: Per-video sampler [worker] (cap per second)
+ps: Pub/sub [stream] (channel per video)
+gw: Gateways × 100 [server] (SSE connections)
+v: Viewers × 5 M [browser]
+w -> cs
+cs -> db
+cs ~> samp
+samp ~> ps
+ps ~> gw: one copy each {main}
+gw ~> v: frames {main}
+```
+
+The comment service checks the comment (rate limit, bans, a fast spam filter), stores it, and hands it to the sampler, partitioned by video so all of a stream's comments meet in one place. The sampler forwards at most a fixed number per second to the video's channel, always keeping pinned and creator comments. Gateways do the last mile. Press Play to watch a comment fan out:
+
+<Viz kind="flow" spec={{"nodes":[["w","Writer",70,100,"client"],["cs","Comment service",270,100,"svc"],["db","Comments DB",270,300,"db"],["ps","Pub/sub (per video)",480,100,"queue"],["r1","Realtime server 1",690,60,"lb"],["r2","Realtime server 2",690,200,"lb"],["v","Viewers",690,330,"client"]],"scenarios":[{"name":"Post and fan out","steps":[["w","cs","comment \"What a six!\"","Moderation and spam checks first."],["cs","db","store",""],["cs","ps","publish to video 9","Only servers that have viewers of video 9 subscribe to its channel."],["ps","r1","comment","Two-level fan-out: one message per server, not per viewer.","async"],["ps","r2","comment","","async"],["r2","v","push over SSE to local viewers","Each server pushes to its own thousands of connections.","ok"]]}]}} />
+
+### Joining a stream, and resuming after a drop
+
+```sequence title="Join, receive batches, reconnect without a gap"
+V: Viewer [browser]
+G: Gateway [server]
+B: Pub/sub [stream]
+S: Comment store [db]
+V -> G: GET …/stream
+alt first local viewer of v9
+G -> B: SUBSCRIBE v9
+end
+G -> S: latest 50 comments
+S --> G: 50 comments
+G --> V: 200 event stream {ok}
+loop every 200 ms
+B ~> G: sampled comments
+G ~> V: ≤ 5 comments
+end
+... the connection drops ...
+V -> G: GET …/stream
+    Last-Event-ID: …4901
+G --> V: the gap, then live {ok}
+```
+
+The `id:` of every event lets the browser's `EventSource` reconnect with `Last-Event-ID`, and the gateway fills the gap from its recent buffer or the store. For a viewer, a dropped connection looks like a short pause, not a hole.
+
+## 6. Fan-out at the gateway
+
+This is the heart of the case. A gateway holds tens of thousands of connections. It subscribes once per video that its viewers are watching, samples what arrives with **reservoir sampling** (keep each new comment with probability `k / seen`, so every comment in the tick is equally likely to survive), and every tick serialises **one** frame per video and writes the same bytes to every viewer:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="gateway.mjs"
+// One realtime gateway: thousands of viewer connections, one subscription per live video.
+class Gateway {
+  constructor(broker, { perTick = 5 } = {}) {
+    this.broker = broker;          // pub/sub: subscribe(video, fn), unsubscribe(video)
+    this.perTick = perTick;        // max ordinary comments per viewer per tick
+    this.viewers = new Map();      // video → Set of connections on this gateway
+    this.windows = new Map();      // video → { seen, sample, pinned } for this tick
+    this.serialized = 0;
+  }
+  join(video, conn) {
+    if (!this.viewers.has(video)) {               // first local viewer: subscribe once
+      this.viewers.set(video, new Set());
+      this.windows.set(video, { seen: 0, sample: [], pinned: [] });
+      this.broker.subscribe(video, (c) => this.offer(video, c));
+    }
+    this.viewers.get(video).add(conn);
+  }
+  leave(video, conn) {
+    const set = this.viewers.get(video);
+    if (!set) return;
+    set.delete(conn);
+    if (set.size === 0) {                         // last local viewer: unsubscribe
+      this.viewers.delete(video);
+      this.windows.delete(video);
+      this.broker.unsubscribe(video);
+    }
+  }
+  offer(video, c) {                               // reservoir sampling within one tick
+    const w = this.windows.get(video);
+    if (c.pinned) { w.pinned.push(c); return; }   // creator and moderators always go out
+    w.seen++;
+    if (w.sample.length < this.perTick) w.sample.push(c);
+    else {
+      const j = Math.floor(Math.random() * w.seen);   // keep with probability perTick / seen
+      if (j < this.perTick) w.sample[j] = c;
+    }
+  }
+  tick() {                                        // called every 200 ms
+    for (const [video, w] of this.windows) {
+      const batch = [...w.pinned, ...w.sample].sort((a, b) => a.id - b.id);
+      this.windows.set(video, { seen: 0, sample: [], pinned: [] });
+      if (batch.length === 0) continue;
+      const frame = `data: ${JSON.stringify(batch)}\n\n`;   // serialise once per video
+      this.serialized++;
+      for (const conn of this.viewers.get(video)) conn.write(frame);
+    }
+  }
+}
+
+// A fake broker and fake connections, to count what happens.
+const subs = new Map();
+const broker = { subscribe: (v, fn) => subs.set(v, fn), unsubscribe: (v) => subs.delete(v) };
+const conns = [1, 2, 3].map(() => ({
+  frames: 0, comments: 0,
+  write(frame) { this.frames++; this.comments += JSON.parse(frame.slice(6)).length; },
+}));
+
+const gw = new Gateway(broker);
+for (const c of conns) gw.join('v9', c);
+console.log(subs.size);                                    // 1 subscription for 3 viewers
+subs.get('v9')({ id: 0, pinned: true, text: 'Welcome!' });
+for (let i = 1; i <= 2000; i++) subs.get('v9')({ id: i, text: 'What a six!' });
+gw.tick();
+console.log(conns.map((c) => [c.frames, c.comments]), gw.serialized);  // [ [ 1, 6 ], [ 1, 6 ], [ 1, 6 ] ] 1
+for (const c of conns) gw.leave('v9', c);
+console.log(subs.size);                                    // 0: unsubscribed
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="gateway.py"
+import json
+import random
+
+
+class Gateway:
+    """One realtime gateway: many viewer connections, one subscription per live video."""
+
+    def __init__(self, broker, per_tick=5):
+        self.broker = broker          # pub/sub: subscribe(video, fn), unsubscribe(video)
+        self.per_tick = per_tick      # max ordinary comments per viewer per tick
+        self.viewers = {}             # video -> set of connections on this gateway
+        self.windows = {}             # video -> {"seen", "sample", "pinned"} for this tick
+        self.serialized = 0
+
+    @staticmethod
+    def _empty():
+        return {"seen": 0, "sample": [], "pinned": []}
+
+    def join(self, video, conn):
+        if video not in self.viewers:             # first local viewer: subscribe once
+            self.viewers[video] = set()
+            self.windows[video] = self._empty()
+            self.broker.subscribe(video, lambda c: self.offer(video, c))
+        self.viewers[video].add(conn)
+
+    def leave(self, video, conn):
+        conns = self.viewers.get(video)
+        if conns is None:
+            return
+        conns.discard(conn)
+        if not conns:                             # last local viewer: unsubscribe
+            del self.viewers[video], self.windows[video]
+            self.broker.unsubscribe(video)
+
+    def offer(self, video, c):                    # reservoir sampling within one tick
+        w = self.windows[video]
+        if c.get("pinned"):
+            w["pinned"].append(c)                 # creator and moderators always go out
+            return
+        w["seen"] += 1
+        if len(w["sample"]) < self.per_tick:
+            w["sample"].append(c)
+        else:
+            j = random.randrange(w["seen"])       # keep with probability per_tick / seen
+            if j < self.per_tick:
+                w["sample"][j] = c
+
+    def tick(self):                               # called every 200 ms
+        for video, w in list(self.windows.items()):
+            batch = sorted(w["pinned"] + w["sample"], key=lambda c: c["id"])
+            self.windows[video] = self._empty()
+            if not batch:
+                continue
+            frame = f"data: {json.dumps(batch)}\n\n"   # serialise once per video
+            self.serialized += 1
+            for conn in self.viewers[video]:
+                conn.write(frame)
+
+
+class FakeBroker:
+    def __init__(self):
+        self.subs = {}
+    def subscribe(self, video, fn):
+        self.subs[video] = fn
+    def unsubscribe(self, video):
+        del self.subs[video]
+
+
+class FakeConn:
+    def __init__(self):
+        self.frames = self.comments = 0
+    def write(self, frame):
+        self.frames += 1
+        self.comments += len(json.loads(frame[6:]))
+
+
+broker, conns = FakeBroker(), [FakeConn() for _ in range(3)]
+gw = Gateway(broker)
+for c in conns:
+    gw.join("v9", c)
+print(len(broker.subs))                                    # 1 subscription for 3 viewers
+broker.subs["v9"]({"id": 0, "pinned": True, "text": "Welcome!"})
+for i in range(1, 2001):
+    broker.subs["v9"]({"id": i, "text": "What a six!"})
+gw.tick()
+print([(c.frames, c.comments) for c in conns], gw.serialized)  # [(1, 6), (1, 6), (1, 6)] 1
+for c in conns:
+    gw.leave("v9", c)
+print(len(broker.subs))                                    # 0: unsubscribed
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="gateway.go"
+package live
+
+import (
+	"cmp"
+	"encoding/json"
+	"math/rand/v2"
+	"slices"
+)
+
+type Comment struct {
+	ID     int64  `json:"id"`
+	Text   string `json:"text"`
+	Pinned bool   `json:"pinned,omitempty"`
+}
+
+type Conn interface{ Write(frame []byte) error }
+
+type Broker interface {
+	Subscribe(video string, fn func(Comment))
+	Unsubscribe(video string)
+}
+
+type window struct {
+	seen           int
+	sample, pinned []Comment
+}
+
+// Gateway holds many viewer connections and one subscription per live video.
+// Its methods run on one goroutine (an event loop); add a mutex otherwise.
+type Gateway struct {
+	broker     Broker
+	perTick    int                          // max ordinary comments per viewer per tick
+	viewers    map[string]map[Conn]struct{} // video → connections on this gateway
+	windows    map[string]*window           // video → this tick's sample
+	Serialized int
+}
+
+func NewGateway(b Broker, perTick int) *Gateway {
+	return &Gateway{broker: b, perTick: perTick,
+		viewers: map[string]map[Conn]struct{}{}, windows: map[string]*window{}}
+}
+
+func (g *Gateway) Join(video string, c Conn) {
+	if _, ok := g.viewers[video]; !ok { // first local viewer: subscribe once
+		g.viewers[video] = map[Conn]struct{}{}
+		g.windows[video] = &window{}
+		g.broker.Subscribe(video, func(cm Comment) { g.offer(video, cm) })
+	}
+	g.viewers[video][c] = struct{}{}
+}
+
+func (g *Gateway) Leave(video string, c Conn) {
+	conns, ok := g.viewers[video]
+	if !ok {
+		return
+	}
+	delete(conns, c)
+	if len(conns) == 0 { // last local viewer: unsubscribe
+		delete(g.viewers, video)
+		delete(g.windows, video)
+		g.broker.Unsubscribe(video)
+	}
+}
+
+func (g *Gateway) offer(video string, c Comment) { // reservoir sampling within one tick
+	w := g.windows[video]
+	if c.Pinned {
+		w.pinned = append(w.pinned, c) // creator and moderators always go out
+		return
+	}
+	w.seen++
+	if len(w.sample) < g.perTick {
+		w.sample = append(w.sample, c)
+	} else if j := rand.IntN(w.seen); j < g.perTick { // keep with probability perTick/seen
+		w.sample[j] = c
+	}
+}
+
+// Tick runs every 200 ms.
+func (g *Gateway) Tick() {
+	for video, w := range g.windows {
+		batch := append(slices.Clone(w.pinned), w.sample...)
+		slices.SortFunc(batch, func(a, b Comment) int { return cmp.Compare(a.ID, b.ID) })
+		g.windows[video] = &window{}
+		if len(batch) == 0 {
+			continue
+		}
+		body, _ := json.Marshal(batch) // serialise once per video
+		frame := append(append([]byte("data: "), body...), '\n', '\n')
+		g.Serialized++
+		for c := range g.viewers[video] {
+			c.Write(frame) // a full send buffer means a slow viewer: drop it, never block
+		}
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+In the run, three viewers each received one frame with six comments (the pinned one plus a sample of five out of 2,000), the frame was serialised once, and the gateway held a single subscription for all three. With 50,000 viewers the saving from serialising once is 49,999 `JSON.stringify` calls per tick.
+
+## 7. Deep dives
+
+### Which comments survive sampling
+
+Uniform sampling is the fair baseline. Real products bias it: the creator's and moderators' comments always pass, comments from the viewer's friends are prioritised, and comments that many viewers react to can be resurfaced. Friend priority is per viewer, which is expensive to compute for millions; a common approach is to deliver friends' comments through each viewer's personal channel alongside the shared, sampled stream. And one rule is absolute: **the author always sees their own comment.** The client inserts it locally the moment it is sent and matches it with the server's copy by `clientId`, whether or not the sampler picked it.
+
+### Where viewers connect
+
+If the load balancer spreads a stream's viewers across all gateways, every gateway subscribes to almost every popular video and the broker sends each comment to all of them. Routing by video (consistent hashing on the video ID, falling back to more gateways as a stream grows) concentrates each stream on as few gateways as it needs, so most gateways never subscribe to most videos.
+
+### Moderation after the fact
+
+Fast checks run before a comment is accepted: rate limits per user, bans, a blocklist. Slower checks, such as a machine-learning classifier, run asynchronously. When one flags a comment that was already delivered, a small "hide comment X" event goes out on the same channel and clients remove it. Being briefly visible and then removed is the price of a one-second delivery target.
+
+### Keeping millions of connections healthy
+
+- **Heartbeats:** a `: ping` comment line every 15 to 30 seconds stops proxies and load balancers from closing idle streams.
+- **Slow viewers:** a viewer on a bad network fills its send buffer. Drop frames for that viewer, or disconnect it; never let one slow socket block the tick for everyone else.
+- **Gateway failure:** 50,000 clients reconnect at once. Clients wait a random delay before reconnecting (jitter), the fleet keeps spare capacity, and `Last-Event-ID` fills each gap.
+- **Deploys:** drain a gateway by closing connections gradually, not all at once.
+
+### Ordering and delivery guarantees
+
+There is no global order and no need for one: comments carry time-sortable IDs and each batch is sorted before sending. Delivery is at most once end to end: the pub/sub layer may drop messages (Redis Pub/Sub, for example, delivers at most once), and that is acceptable here. Durability lives in the comment store, not in the delivery path.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Comment rate spikes on one stream | Broker and gateways flooded | Per-video sampler caps the channel; gateways sample again |
+| A gateway dies | 50,000 viewers disconnected | Jittered reconnect, spare capacity, `Last-Event-ID` resume |
+| Pub/sub node lost | Some comments never delivered | Acceptable (best effort); comments are still stored and appear on scroll-back |
+| Slow viewer connections | Send buffers grow; tick slows | Drop frames or disconnect slow viewers; never block |
+| Spam wave | Junk in the sample | Rate limits and bans before accept; async classifier issues hide events |
+| Comment store slow | Posting slows | Accept and publish first, store asynchronously with a retry queue |
+| Proxy closes idle streams | Silent disconnects | Heartbeat comment lines; client reconnect logic |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Do the multiplication out loud: "10,000 comments a second to 5 million viewers is 50 billion deliveries a second, so we must sample, and we must fan out in two levels." Then describe the gateway: subscribe on first viewer, unsubscribe on last, sample per tick, serialise once, write to every local connection. Choose SSE with `Last-Event-ID` for resume, keep posting as a normal `POST`, and say explicitly that delivery is best effort while storage is durable. The detail interviewers remember: the author always sees their own comment.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A stream has 5 million viewers and 10,000 comments per second. Which design is viable?" options={["Push every comment to every viewer over WebSockets", "Publish once per video to about 100 gateways, sample to a readable rate, and batch per tick to local viewers", "Have every client poll the comments table once a second", "Write each comment into a per-viewer inbox"]} answer={1}>
+
+Pushing everything is 50 billion deliveries a second, and per-viewer inboxes are the same number of writes. Polling is 5 million queries a second against the database. Two-level fan-out with sampling and batching reduces it to about 5 frames per viewer per second, written by gateways that each serialise one frame per tick.
+
+</MCQ>
+
+<MCQ q="The sampler did not pick a viewer's own comment. What should that viewer see?" options={["Nothing, since sampling is fair", "Their comment, immediately: the client shows it locally and matches it with the server's copy by clientId", "An error asking them to post again", "Their comment after a delay, once the sampler picks it"]} answer={1}>
+
+Sampling decides what other people see. The author must always see their own comment, or the product feels broken. The client inserts it the moment it is sent; the `clientId` lets it recognise the server's confirmation and avoid a duplicate if the comment does arrive in the stream.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why must comments be sampled on a hot stream, not just delivered faster?">
+
+10,000 comments a second to 5 million viewers is 50 billion deliveries a second, far beyond any realistic fleet. And no human can read more than a few comments a second, so delivering all of them would add cost without adding anything a viewer could notice.
+
+</Question>
+
+<Question q="Why does a gateway subscribe when its first viewer of a video arrives, and unsubscribe when the last one leaves?">
+
+So the broker sends each comment only to gateways that have someone to deliver it to. Subscriptions track where viewers actually are, which keeps broker traffic proportional to the number of gateways involved, not to the number of videos or viewers.
+
+</Question>
+
+<Question q="Why sample before the broker as well as at the gateway?">
+
+If gateways receive every comment and sample locally, the broker carries 10,000 messages a second to each of 100 gateways: a million messages a second for one stream. Capping the per-video channel upstream (say 50 a second) cuts that to 5,000, and the gateways' own sampling still adapts per viewer.
+
+</Question>
+
+<Question q="A viewer's connection drops for three seconds. How do they avoid missing comments?">
+
+Every server-sent event carries an `id:`. The browser reconnects automatically and sends `Last-Event-ID` with the last one it saw; the gateway sends what came after it from a short buffer or the store, then continues live.
+
+</Question>
+
+<Question q="A gateway holding 50,000 connections crashes. What goes wrong, and how do you soften it?">
+
+All 50,000 clients reconnect at the same moment, and the burst can overload the remaining gateways. Clients add random jitter to their reconnect delay, the fleet keeps spare capacity, and `Last-Event-ID` makes the reconnect seamless.
+
+</Question>
+
+<Question q="Why is it acceptable that the pub/sub layer delivers at most once?">
+
+Live comments are best effort by design: viewers already see only a sample, so an occasional lost delivery is invisible. Durability matters for the stored comments (scroll-back, moderation, replay), and those are written to the comment store independently of delivery.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Multiply first: comments per second × viewers shows that naive fan-out is impossible.
+- Two-level fan-out: one copy per gateway, then local writes to each connection.
+- Sample early (per video, before the broker) and again per tick; batch into frames and serialise once.
+- SSE fits one-way delivery and resumes with `Last-Event-ID`; posting is a normal `POST`.
+- Delivery is best effort; storage is durable. The author always sees their own comment.
+- Plan for reconnect storms: jitter, spare capacity, resume.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [HTML Living Standard: server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html): `EventSource`, event IDs and `Last-Event-ID` reconnection.
+- [RFC 6455: The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455): the alternative, for when clients also send a lot.
+- [Redis Pub/Sub](https://redis.io/docs/latest/develop/pubsub/): channels, sharded pub/sub and at-most-once delivery.
+- [Vitter, Random Sampling with a Reservoir (ACM TOMS, 1985)](https://doi.org/10.1145/3147.3165): the reservoir sampling algorithms behind fair per-tick samples.
+
+</Reading>

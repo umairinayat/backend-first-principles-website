@@ -1,0 +1,470 @@
+---
+title: "URL Shortener"
+kind: case
+number: 1
+level: easy
+module: cases-easy
+summary: "Turn long links into seven-character codes and redirect billions of clicks in a few milliseconds: estimates, API, schema, code generation, caching, analytics and abuse."
+---
+
+A URL shortener looks like a toy: store a pair of strings, look one up. It is the classic first interview question because every real system design idea fits inside it: an extreme read/write ratio, unique ID generation across many servers, caching, HTTP semantics, an analytics pipeline that must stay off the hot path, and abuse. Get this one right and the shape of every later case will feel familiar.
+
+<Outcomes>
+
+- Size the system from one number (new links per month) to requests per second, storage and cache memory.
+- Design the API with the right status codes, and explain 301 versus 302 in terms of caching and analytics.
+- Generate unique, non-sequential seven-character codes across many servers without a single point of contention.
+- Keep redirects fast with a cache, and keep analytics off the request path.
+- Name the failure modes and the abuse cases before the interviewer does.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Create a short link for a long URL, optionally with a custom alias and an expiry date.
+- Redirect a short link to its original URL.
+- Show click counts per link (by day, country and referrer).
+- Owners can disable a link; operators can take one down.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Very read-heavy: about **100 redirects per new link**.
+- Redirects add only a few milliseconds; the redirect path is highly available.
+- A code, once issued, always points to the same URL.
+- Codes must not be guessable in sequence.
+
+</div>
+</Columns>
+
+Out of scope, and worth saying so out loud: link previews, QR codes, user accounts beyond an API key, and editing a link's destination (it would break the guarantee above).
+
+## 2. Estimates
+
+Start from one assumption, **100 million new links a month**, and derive everything else. Round aggressively: the goal is the order of magnitude.
+
+```text title="Back of the envelope"
+Writes    100 M links / month ÷ 2.6 M seconds per month   ≈ 40 /s     (peak ×5 ≈ 200 /s)
+Reads     100 redirects per link                          ≈ 4,000 /s  (peak ≈ 20,000 /s)
+Links     100 M × 12 months × 5 years                     = 6 billion
+Storage   6 B rows × ~500 bytes                           ≈ 3 TB, before replicas and indexes
+Cache     4,000 /s × 86,400 s ≈ 350 M redirects a day
+          hottest 20% at most: 70 M entries × 500 B       ≈ 35 GB of RAM
+Codes     62⁷ ≈ 3.5 trillion; 6 B links use about 0.2% of the space
+```
+
+Three conclusions fall out of these numbers, and each one shapes the design:
+
+1. **The write path is tiny.** 40 writes per second fits on a single database. Nothing clever is needed to accept writes.
+2. **The read path is everything.** 20,000 redirects per second at peak, and each one is a single key lookup. That is a cache-shaped problem.
+3. **Seven characters are plenty.** Base62 (digits plus lower and upper case letters) gives 62 choices per character:
+
+```chart bar scale=log unit="billion codes" title="How many codes each length gives (base62)"
+5 characters: 0.916
+6 characters: 56.8
+7 characters: 3522 {accent}
+8 characters: 218340
+```
+
+Six characters would hold our 6 billion links too, but only ten times over: a sparse space is what makes random-looking codes hard to guess. Seven is the usual choice.
+
+## 3. API
+
+Two endpoints carry almost all the traffic. Creating a link is an ordinary authenticated `POST`:
+
+```wire http label="POST https://api.sho.rt/v1/links" dir="client → server" title="Creating a short link"
+POST /v1/links HTTP/1.1  # Versioned, plural resource
+Host: api.sho.rt  # The API lives on its own host
+Authorization: Bearer sk_live_…  # API key: needed for rate limits and takedowns
+Content-Type: application/json  # How to read the body
+Content-Length: 81  # ^
+  # Empty line: headers end
+{"url":"https://example.com/blog/2026/01/scaling-postgres?utm_source=newsletter"}  # Exactly 81 bytes
+```
+
+```wire http label="Response" dir="server → client" title="201 Created, with the new resource's address"
+HTTP/1.1 201 Created  # A new resource exists
+Location: https://api.sho.rt/v1/links/aZ3k9Qx  # Where to read it (and its stats)
+Content-Type: application/json  # How to read the body
+Content-Length: 54  # ^
+  # Empty line: headers end
+{"code":"aZ3k9Qx","shortUrl":"https://sho.rt/aZ3k9Qx"}  # Exactly 54 bytes
+```
+
+The redirect is a plain `GET` on the short domain, answered with a redirect status and a `Location` header. No body is needed:
+
+```wire http label="GET https://sho.rt/aZ3k9Qx" dir="server → browser" title="The redirect: one header does the work"
+HTTP/1.1 302 Found  # Temporary: the browser asks us again next time
+Location: https://example.com/blog/2026/01/scaling-postgres?utm_source=newsletter  # Where to go
+Content-Length: 0  # No body
+```
+
+The full surface:
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/links` | Create a link (optional `alias`, `expiresAt`) | `201` | `400` bad URL, `409` alias taken, `429` too many |
+| `GET /{code}` | Redirect | `302` | `404` unknown, `410` expired or taken down |
+| `GET /v1/links/{code}` | Read a link and its totals | `200` | `404` |
+| `GET /v1/links/{code}/stats?from=&to=` | Clicks over time | `200` | `404` |
+| `DELETE /v1/links/{code}` | Disable a link | `204` | `403` not the owner |
+
+`410 Gone` for an expired link is more honest than `404`: it tells crawlers and clients the link existed and will not come back.
+
+### 301 or 302?
+
+<Compare left="301 Moved Permanently" right="302 Found">
+<div>
+
+- Heuristically cacheable: browsers and proxies may reuse it with no explicit `Cache-Control`.
+- A returning visitor's browser goes **straight** to the destination: we never see the click.
+- Less load on us, but click counts undercount repeat visits, and a taken-down link can live on in caches.
+
+</div>
+<div>
+
+- Not cached unless the response says so.
+- **Every click reaches us**, so analytics are complete and takedowns work immediately.
+- More load, which the cache absorbs easily.
+
+</div>
+</Compare>
+
+Most shorteners care about analytics and abuse control, so **302** is the safer default. If load ever matters more, `302` plus `Cache-Control: private, max-age=300` is a middle ground: browsers reuse the redirect for five minutes, and no shared cache keeps it.
+
+## 4. Data model
+
+The data is a single key-value mapping plus some metadata. The access pattern is "fetch one row by its code", always. A relational database is fine for the first few billion rows; a key-value store (DynamoDB, Cassandra, ScyllaDB) is the natural choice at larger scale because it partitions by key with no extra work.
+
+```sql title="schema.sql"
+CREATE TABLE links (
+  code        varchar(16) PRIMARY KEY,         -- 7 chars generated, longer for custom aliases
+  long_url    text        NOT NULL CHECK (long_url ~ '^https?://'),
+  owner_id    bigint      NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  expires_at  timestamptz,                     -- NULL means never
+  disabled_at timestamptz                      -- set on owner delete or takedown
+);
+
+-- Owners list their own links; the redirect path never uses this index.
+CREATE INDEX links_owner_created ON links (owner_id, created_at DESC);
+
+-- One row per counter. Each app server reserves a block of 1,000 IDs at a time.
+CREATE TABLE id_ranges (name text PRIMARY KEY, next_id bigint NOT NULL);
+INSERT INTO id_ranges VALUES ('links', 1);
+```
+
+Clicks are **not** stored in this table. Updating a counter on every redirect would turn a read-only hot path into 4,000 writes per second on the busiest rows. Clicks go to an event stream instead (section 7).
+
+## 5. Architecture
+
+```arch title="URL shortener: the redirect path and the analytics path"
+direction down
+user: Browser [browser]
+edge: Edge + load balancer [cdn] (TLS, DDoS protection)
+api: Shortener × N [server] (stateless)
+cache: Redis [cache] (code → URL)
+db: Links store [db] (source of truth)
+stream: Click events [stream] (Kafka)
+agg: Aggregator [worker] (counts per minute)
+olap: Analytics store [db] (ClickHouse)
+user => edge: GET /aZ3k9Qx
+edge -> api {main}
+api -> cache: 1. GET
+api -> db: 2. on a miss
+api ~> stream: click
+stream ~> agg
+agg -> olap
+```
+
+Every shortener server is **stateless**: any one of them can answer any request, so we scale by adding servers behind the load balancer. The state lives in three places with very different jobs: the links store is the source of truth, Redis holds the hot links, and the event stream carries clicks to analytics without slowing the redirect.
+
+Press Play to watch both paths:
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,190,"client"],["cdn","CDN / edge",230,190,"cdn"],["api","Shortener service",430,190,"svc"],["cache","Redis",640,70,"cache"],["db","Key-value DB",640,190,"db"],["kgs","ID / key generator",430,330,"svc"],["q","Click events",640,320,"queue"]],"scenarios":[{"name":"Create","steps":[["u","api","POST /links","Request a short link."],["api","kgs","next code","Get a unique code: counter range encoded in base62, or pre-generated keys."],["kgs","api","aZ3k9Qx","","ok"],["api","db","put code → url","Store the mapping (conditional put to avoid overwriting)."],["api","u","201 short.ly/aZ3k9Qx","","ok"]]},{"name":"Redirect","steps":[["u","cdn","GET /aZ3k9Qx","Popular links can be served by the edge."],["cdn","api","miss",""],["api","cache","get code","Hot links are in Redis."],["cache","api","hit: url","","ok"],["api","q","click event","Analytics are recorded asynchronously, off the hot path.","async"],["api","u","302 Location","302 keeps clicks visible to analytics; 301 lets browsers cache the redirect.","ok"]]}]}} />
+
+### The redirect, step by step
+
+```sequence title="One redirect: cache first, database on a miss"
+B: Browser [browser]
+S: Shortener [server]
+R: Redis [cache]
+D: Links store [db]
+B -> S: GET /aZ3k9Qx
+S -> R: GET link:aZ3k9Qx
+alt cache hit (most requests)
+R --> S: URL + expiry {ok}
+else cache miss
+R --> S: (nil)
+S -> D: SELECT … WHERE code = $1
+D --> S: one row
+S ~> R: SET … EX 86400
+end
+note over S: Check expiry, emit click
+S --> B: 302 Found {ok}
+    Location: <long URL>
+```
+
+Two details matter here. First, Redis stores the URL **together with its expiry time**, so the server can check expiry on a hit as well as on a miss, and a takedown deletes the Redis key so it applies from the very next click. Second, the click event is fire-and-forget: if the event stream is slow, the redirect must not wait for it.
+
+## 6. Generating codes
+
+This is the heart of the interview. We need codes that are **unique** across many servers, **short**, and **not sequential**. There are three classic approaches.
+
+<Compare left="Hash the URL" right="Counter + base62">
+<div>
+
+Take `MD5(url)` or `SHA-256(url)`, encode in base62, keep 7 characters.
+
+- The same URL always gets the same code (sometimes useful).
+- **Collisions are certain at scale.** With 6 billion links in a space of 3.5 trillion, the birthday bound predicts about `n² / 2N ≈ 5 million` collisions. Every insert must check and retry with a salt.
+- Each create needs a read before the write.
+
+</div>
+<div>
+
+Hand out integers from a counter, encode each one in base62.
+
+- **No collisions, ever**: distinct integers give distinct codes.
+- The counter is a bottleneck only if every create touches it. Fix: each server **reserves a block** of 1,000 IDs in one `UPDATE`, then hands them out from memory.
+- Raw counters are sequential: `…k9Qx`, `…k9Qy`. Fix: scramble the integer first with a reversible permutation.
+
+</div>
+</Compare>
+
+The third approach, a **key generation service** that pre-computes random codes into a table and hands them out, also works and gives truly random codes. It costs an extra service, a table of unused keys, and care so two servers never receive the same key. Counter plus scramble gets the same result with less machinery, so that is what we build.
+
+Reserving a block takes one statement. The row lock serialises concurrent reservations, and 40 creates per second means one reservation every 25 seconds across the whole fleet:
+
+```sql title="Reserve the next 1,000 IDs"
+UPDATE id_ranges
+SET next_id = next_id + 1000
+WHERE name = 'links'
+RETURNING next_id - 1000 AS first_id;   -- this server now owns first_id … first_id + 999
+```
+
+Then each ID becomes a code. Multiplying by a constant that shares no factor with `62⁷` is a **bijection** on the code space: every ID maps to a different code, but neighbouring IDs land far apart. ID 1 becomes `CjINSl5`, ID 2 becomes `eDrBKGa`.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="code.js"
+const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const SPACE = 62n ** 7n;              // 3,521,614,606,208 possible codes
+const MULT = 2_176_477_521_739n;      // odd and not a multiple of 31, so coprime with 62^7
+
+// id: a unique counter value, as a BigInt (products exceed Number.MAX_SAFE_INTEGER)
+export function toCode(id) {
+  let n = (id * MULT) % SPACE;        // scramble: neighbours end up far apart
+  let code = '';
+  for (let i = 0; i < 7; i++) {
+    code = ALPHABET[Number(n % 62n)] + code;
+    n /= 62n;
+  }
+  return code;
+}
+
+toCode(1n); // 'CjINSl5'
+toCode(2n); // 'eDrBKGa'
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="code.py"
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+SPACE = 62 ** 7                # 3,521,614,606,208 possible codes
+MULT = 2_176_477_521_739       # odd and not a multiple of 31, so coprime with 62^7
+
+def to_code(id: int) -> str:
+    n = (id * MULT) % SPACE    # scramble: neighbours end up far apart
+    chars = []
+    for _ in range(7):
+        n, r = divmod(n, 62)
+        chars.append(ALPHABET[r])
+    return "".join(reversed(chars))
+
+to_code(1)  # 'CjINSl5'
+to_code(2)  # 'eDrBKGa'
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="code.go"
+package shortener
+
+import "math/bits"
+
+const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const space uint64 = 3_521_614_606_208 // 62^7 possible codes
+const mult uint64 = 2_176_477_521_739  // odd and not a multiple of 31, so coprime with 62^7
+
+// ToCode(1) == "CjINSl5", ToCode(2) == "eDrBKGa"
+func ToCode(id uint64) string {
+	hi, lo := bits.Mul64(id, mult)  // 128-bit product: id × mult overflows uint64
+	n := bits.Rem64(hi, lo, space) // (id × mult) mod 62^7
+	var b [7]byte
+	for i := 6; i >= 0; i-- {
+		b[i] = alphabet[n%62]
+		n /= 62
+	}
+	return string(b[:])
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="warning" title="Scrambled is not secret">
+
+The multiplication hides the order from casual users, but anyone who collects a few codes can solve for the constant. If links must be unguessable (private documents, password resets), use random codes from a cryptographic generator with enough length, for example 12 or more base62 characters, and check for collisions on insert.
+
+</Callout>
+
+**Custom aliases** skip the generator. They need one guarantee: two users asking for `/launch` at the same moment must not both succeed. Let the database decide, with a conditional insert:
+
+```sql title="First writer wins"
+INSERT INTO links (code, long_url, owner_id)
+VALUES ('launch', 'https://example.com/launch-2026', 42)
+ON CONFLICT (code) DO NOTHING
+RETURNING code;              -- no row returned means the alias was taken: answer 409
+```
+
+In DynamoDB the same idea is a `PutItem` with the condition `attribute_not_exists(code)`. Never check first and insert second: that leaves a window where both requests see the alias as free.
+
+## 7. Deep dives
+
+### Keeping redirects fast
+
+The cache does almost all the work. Popularity follows a steep curve: a small fraction of links gets most of the clicks, so even a modest Redis cluster holds the hot set.
+
+- **Cache-aside with a TTL.** Read Redis, fall back to the store, write the result back with a TTL (a day is fine, because mappings never change).
+- **Eviction policy `allkeys-lru`** (or `allkeys-lfu`), so Redis drops the least-used links when memory is full instead of refusing writes.
+- **Negative caching.** Scanners hammer random codes. Cache "not found" for a minute too, or every miss reaches the database.
+- **The edge.** A CDN in front terminates TLS close to the user and absorbs floods. With `302` and no cache headers it still forwards every redirect to us; we can let it cache viral links briefly if we accept less precise analytics.
+
+### Analytics without slowing anything down
+
+A click event is about 200 bytes: code, timestamp, country (from the IP, which we then drop), referrer and user agent family. The shortener writes it to a log-based stream such as Kafka **without waiting for the acknowledgement on the hot path**. A consumer aggregates per code per minute and writes the counts into a column store built for this kind of query, such as ClickHouse.
+
+```wire label="One click event" title="What the redirect emits, and nothing more"
+{"code":"aZ3k9Qx","ts":"2026-12-12T09:41:07.312Z",  # Which link, when
+ "country":"DE","referrer":"news.ycombinator.com",  # Derived on the server; the raw IP is not kept
+ "ua":"Firefox/Linux"}  # Browser family only
+```
+
+If the stream is down, the redirect still succeeds and the event is dropped or buffered locally. Losing a few clicks is acceptable; failing a redirect is not. That is a product decision worth stating explicitly in the interview.
+
+### Expiry and deletion
+
+Check `expires_at` on every read, which is cheap because we already have the row. A nightly job deletes long-expired rows and returns `410` in the meantime. Do **not** reissue an expired code to a new URL: old copies of the short link are still out there in emails and PDFs, and they would now point somewhere new.
+
+### Abuse
+
+Shorteners are a favourite tool for hiding phishing and malware links, so abuse handling is part of the design, not an afterthought:
+
+- **Rate-limit creation** per API key and per IP (see the rate limiter case).
+- **Check the destination** against a blocklist such as Google Safe Browsing at creation, and re-check popular links periodically, because a clean page can turn malicious later.
+- **Accept only `http` and `https`** destinations. A `javascript:` or `data:` URL in a `Location` header is an attack, not a link.
+- **Takedowns** set `disabled_at`, delete the Redis key, and return `410` from then on. This is one more reason to prefer `302`.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Redis node lost | Its keys miss; the store takes that share of reads | Replicas plus failover; the store is sized to survive a cold cache briefly |
+| Links store primary down | New links fail; cached redirects still work | Automatic failover to a replica; creation degrades, redirects do not |
+| Kafka slow or down | Clicks lost or buffered | Never block the redirect on it; alert on the gap in counts |
+| A link goes viral (100,000 clicks per second) | One Redis key gets every read | Cache very hot keys in each server's memory for a few seconds, or let the edge cache them |
+| Scanner tries random codes | Misses reach the database | Negative caching, per-IP rate limits at the edge |
+| ID range server dies holding a block | Up to 999 IDs are never used | Harmless: the space is 3.5 trillion codes |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Lead with the read/write ratio and let it drive everything: "40 writes a second is nothing; 20,000 reads a second is the whole problem, and every read is one key, so this is a cache in front of a key-value store." Then go deep on code generation (collisions, counters, ranges, scrambling) and on 301 versus 302. Interviewers listen for whether you keep analytics off the redirect path and whether you mention abuse without being asked.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Your shortener must report every click, and operators must be able to take a malicious link down instantly. Which redirect status fits best?" options={["301 Moved Permanently", "302 Found", "200 OK with a meta refresh tag", "308 Permanent Redirect"]} answer={1}>
+
+`302` is not cached unless the response says so, so every click comes back to the server: analytics stay complete and a takedown applies to the very next click. `301` and `308` are heuristically cacheable, so browsers may skip the server entirely. An HTML page with a meta refresh works, but it is slower and loses the semantics that crawlers and clients understand.
+
+</MCQ>
+
+<MCQ q="Codes come from a counter encoded in base62. Three servers each reserve blocks of 1,000 IDs. What guarantees two servers never issue the same code?" options={["Each server checks Redis before issuing a code", "The UPDATE … RETURNING on the counter row hands each server a disjoint block, and distinct integers encode to distinct codes", "The hash of the URL is unique", "The load balancer sends all creates to one server"]} answer={1}>
+
+The database serialises the `UPDATE` on the counter row, so every reservation returns a different block. Within a block the server counts in memory. Base62 encoding (and the multiply-mod scramble, which is a bijection) maps distinct integers to distinct codes, so uniqueness needs no lookup at all.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the redirect rate and cache size from &quot;100 million new links a month&quot;.">
+
+100 M ÷ 2.6 M seconds ≈ 40 writes per second. With 100 reads per write that is about 4,000 redirects per second, roughly 20,000 at peak. A day is 4,000 × 86,400 ≈ 350 M redirects; caching at most the hottest 20% at 500 bytes each is about 35 GB, which fits in a small Redis cluster.
+
+</Question>
+
+<Question q="Why not store a click counter in the links table?">
+
+It turns every redirect into a write, on exactly the rows that are hottest, so the busiest links would contend on row locks and the read path would lose its cache-friendliness. Clicks are events: emit them to a stream and aggregate elsewhere.
+
+</Question>
+
+<Question q="Why does hashing the URL need collision handling at this scale?">
+
+Truncating a hash to 7 base62 characters leaves 3.5 trillion possible codes. With 6 billion links the birthday bound predicts about n²/2N ≈ 5 million collisions, so every insert must check for an existing different URL and retry with a salt.
+
+</Question>
+
+<Question q="How do you make two concurrent requests for the same custom alias safe?">
+
+Let the database arbitrate with a conditional write: `INSERT … ON CONFLICT DO NOTHING` in Postgres, or a `PutItem` with `attribute_not_exists` in DynamoDB. Exactly one succeeds; the other gets no row back and answers 409. A read-then-write check has a race window.
+
+</Question>
+
+<Question q="An expired code has been unused for a year. Can you give it to a new link?">
+
+No. Copies of the old short link still exist in emails, documents and bookmarks, and they would silently point to the new destination. Codes are cheap; never reuse them.
+
+</Question>
+
+<Question q="The analytics stream is down. What should the redirect do?">
+
+Redirect anyway. Drop or buffer the click event and alert. A redirect is the product; a click count is a report about the product.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- One assumption (links per month) gives you writes, reads, storage and cache size. Show the arithmetic.
+- 100:1 reads to writes makes this a cache in front of a key-value lookup.
+- Counter blocks plus base62 give unique codes with no collisions; a multiply-mod scramble hides the order.
+- `302` keeps every click and makes takedowns instant; `301` saves load but hides repeat clicks.
+- Clicks are events on a stream, never writes on the hot path.
+- Validate destinations, rate-limit creation, and never reuse a code.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [RFC 9110, section 15.4: Redirection 3xx](https://www.rfc-editor.org/rfc/rfc9110#name-redirection-3xx): what 301, 302, 307 and 308 promise, including which are cacheable by default.
+- [Redis: key eviction](https://redis.io/docs/latest/develop/reference/eviction/): `allkeys-lru`, `allkeys-lfu` and the other `maxmemory` policies.
+- [Amazon DynamoDB: condition expressions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.ConditionExpressions.html): conditional writes such as `attribute_not_exists`.
+- [Google Safe Browsing](https://developers.google.com/safe-browsing): checking URLs against lists of unsafe sites.
+
+</Reading>

@@ -1,0 +1,665 @@
+---
+title: "Ride Sharing (Uber / Careem)"
+kind: case
+number: 34
+level: hard
+module: cases-hard
+summary: "Match riders with nearby drivers in seconds: 250,000 location updates a second kept in memory and sharded by city, a geospatial index (geohash or H3) that turns \"nearby\" into key lookups, ETA-based ranking, an atomic driver claim so nobody is double-booked, and the ride lifecycle from request to payment."
+---
+
+A ride-sharing app is a two-sided marketplace running in real time. A million drivers report where they are every few seconds; a rider taps "Request" and expects a car within seconds; the driver must be close in **driving time**, not just in a straight line; and no driver may ever be sent to two riders at once. Three ideas carry the design. Location is a **firehose of tiny, short-lived facts**, so it lives in memory, not in a database. "Nearby" becomes a **key lookup** once the map is cut into cells. And assigning a driver is a **compare-and-set**, because two matching servers will eventually race for the same car.
+
+<Outcomes>
+
+- Derive the location write rate and the number of trips in progress from two assumptions, and explain why live positions stay in memory.
+- Build a geospatial index with geohash cells, and compare it with H3 hexagons and S2.
+- Rank candidates by road ETA, and choose between greedy and batched matching.
+- Guarantee that a driver is never assigned to two rides, with a claim that survives races and timeouts.
+- Shard by geography and handle the edges: city borders, stale positions and surge pricing.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Riders see a **price and ETA** before booking, then request a ride.
+- Drivers stream their **location** while online and accept or decline **offers**.
+- Both sides watch the trip **live** on a map.
+- Fare at the end, then payment, receipt and ratings.
+
+</div>
+<div>
+
+#### Non-functional
+
+- A match within a few seconds of the request.
+- Sustain **hundreds of thousands** of location writes per second.
+- A driver is **never** assigned to two rides; a rider never gets two cars.
+- Positions shown to riders are at most a few seconds old.
+- Each city keeps working if another city's servers fail.
+
+</div>
+</Columns>
+
+Out of scope: the payment system itself (see [payments](/system-design/cases/payments/)), driver onboarding and documents, shared rides (pooling) and food delivery. Mention pooling as an extension: it turns matching into a routing problem.
+
+## 2. Estimates
+
+Two assumptions: **1 million drivers online at peak, each sending a position every 4 seconds**, and **10 million rides a day**, averaging 20 minutes.
+
+```text title="Back of the envelope"
+Updates      1 M drivers ÷ 4 s                      = 250,000 location writes/s
+Ingress      250,000 × ~100 B                       ≈ 25 MB/s
+Live state   1 M drivers × ~100 B                   ≈ 100 MB: tiny, but rewritten every 4 s
+Requests     10 M rides ÷ 86,400 s                  ≈ 116 ride requests/s (peak ×3 ≈ 350/s)
+In progress  116/s × 1,200 s per trip (Little's law) ≈ 140,000 trips at any moment
+Rider pushes 140,000 trips ÷ 4 s                    ≈ 35,000 driver-position pushes/s
+Traces       20 min ÷ 4 s = 300 points × ~50 B
+             × 10 M rides                           ≈ 150 GB a day ≈ 55 TB a year
+```
+
+The conclusions:
+
+1. **Location is a firehose of facts that expire in four seconds.** Writing 250,000 rows per second to a database, only to overwrite them moments later, is pure waste. Keep the latest position in memory and persist only what has lasting value: the traces of actual trips.
+2. **Ride requests are rare.** A few hundred per second means each match can afford real work, such as asking a routing engine for the driving time of several candidates.
+3. **Everything is local.** A rider in Karachi never needs a driver in Lagos. Partition by **city** (or region), and each partition is small, independent and close to its users.
+
+## 3. API
+
+Before booking, the app asks for a **fare quote**: a price and ETA for this pickup and drop-off, with any surge multiplier locked in for a few minutes. The ride request then refers to the quote, so the price the rider saw is the price they get:
+
+```wire http label="POST https://api.rides.example/v1/rides" dir="rider app → server" title="Requesting a ride"
+POST /v1/rides HTTP/1.1  # Create a ride
+Host: api.rides.example  # Routed to the rider's city
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # The rider
+Idempotency-Key: 0c5e8f1a-6d2b-4f7e-9a13-2b8c4d6e0f71  # A retry must not order a second car
+Content-Type: application/json  # How to read the body
+Content-Length: 98  # ^
+  # Empty line: headers end
+{"quoteId":"fq_9xK2","pickup":{"lat":24.8138,"lng":67.03},"dropoff":{"lat":24.8607,"lng":67.0011}}  # Exactly 98 bytes
+```
+
+```wire http label="Response" dir="server → rider app" title="201 Created: matching has started"
+HTTP/1.1 201 Created  # The ride exists; the driver comes later
+Location: /v1/rides/r_7Hq2  # Its address
+Content-Type: application/json  # How to read the body
+Content-Length: 72  # ^
+  # Empty line: headers end
+{"rideId":"r_7Hq2","status":"matching","fare":"640.00","currency":"PKR"}  # Exactly 72 bytes; money as a decimal string
+```
+
+Everything after that is pushed over a WebSocket: `driver_assigned`, `driver_location`, `trip_started`, `trip_completed`. Drivers use the same connection in the other direction. A location update is one small text frame, 87 bytes of JSON plus 6 bytes of WebSocket framing (a 2-byte header and the 4-byte mask every client frame carries):
+
+```wire label="WebSocket text frame, driver → server" title="One location update, every 4 seconds (a single line on the wire)"
+{"t":"loc",  # Message type
+"lat":24.81502,"lng":67.03204,  # Five decimals is about one metre
+"hdg":87,"spd":9.4,"acc":5,  # Heading (°), speed (m/s), GPS accuracy (m)
+"ts":1797069600123}  # Device time in ms: the server drops anything older than what it has
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/fare-quotes?pickup=&dropoff=` | Price and ETA, surge locked for a few minutes | `200` | `422` outside the service area |
+| `POST /v1/rides` | Request a ride with a quote | `201` | `409` rider already has an active ride, `410` quote expired |
+| `GET /v1/rides/{id}` | Current state (the app mostly relies on pushes) | `200` | `404` |
+| `POST /v1/rides/{id}/cancel` | Rider or driver cancels | `200` | `409` the trip has already started |
+| `POST /v1/offers/{id}/accept` | Driver accepts an offer | `200` | `409` offer expired or given to someone else |
+| `GET /v1/driver/stream` (WebSocket) | Locations up, offers down | `101` | `401` |
+
+## 4. Data model
+
+There are two kinds of data with nothing in common. **Live state** (where every online driver is right now, and whether they are free) lives in memory in the city's geo index, is rewritten every four seconds and can be rebuilt from scratch in four seconds if lost. **Durable state** (rides, fares, traces) goes to databases.
+
+```sql title="rides.sql: one database per group of cities"
+CREATE TABLE rides (
+  ride_id      bigint      PRIMARY KEY,
+  city_id      int         NOT NULL,            -- the shard key: a ride never leaves its city
+  rider_id     bigint      NOT NULL,
+  driver_id    bigint,                          -- NULL until a driver accepts
+  status       text        NOT NULL,            -- matching, accepted, arrived, in_progress, completed, cancelled
+  pickup       point       NOT NULL,
+  dropoff      point       NOT NULL,
+  quote_id     text        NOT NULL,            -- the price the rider agreed to
+  fare         numeric(12,2),
+  requested_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- The database itself refuses a second active ride for the same rider or the same driver.
+CREATE UNIQUE INDEX one_active_ride_per_rider ON rides (rider_id)
+  WHERE status IN ('matching', 'accepted', 'arrived', 'in_progress');
+CREATE UNIQUE INDEX one_active_ride_per_driver ON rides (driver_id)
+  WHERE status IN ('accepted', 'arrived', 'in_progress');
+```
+
+The two partial unique indexes are the last line of defence for the most important invariant. Whatever races happen above, the database rejects a second active ride for the same driver.
+
+Trip traces are append-only time series, read back whole (for the receipt map, fare disputes and safety reviews), so a wide-column store fits:
+
+```sql title="trip_points.cql (Cassandra)"
+CREATE TABLE trip_points (
+  ride_id  bigint,
+  ts       timestamp,
+  lat      double,
+  lng      double,
+  speed    float,
+  PRIMARY KEY ((ride_id), ts)      -- one partition per trip, points sorted by time
+);
+```
+
+One partition per ride puts a trip's 300 points together on one replica set, already in order, so the receipt map is a single sequential read.
+
+## 5. Architecture
+
+```arch title="Ride sharing: a location firehose into memory, matching on top of it"
+direction down
+driver: Driver app [mobile] (position every 4 s)
+rider: Rider app [mobile]
+gw: Edge gateways × N [gateway] (WebSockets, HTTPS)
+loc: Location service [service] (sharded by city)
+match: Matching service [service] (candidates, offers)
+geo: Geo index [memory] (per city, in RAM)
+rides: Rides DB [db] (sharded by city)
+stream: Location stream [stream] (Kafka)
+jobs: Traces + surge [worker] (stream processing)
+driver => gw: location
+rider => gw: request ride
+gw -> loc {main}
+gw -> match
+loc -> geo: update cell {main}
+match -> geo: nearby?
+match -> rides: claim driver
+loc ~> stream
+stream ~> jobs
+```
+
+**Gateways** hold the long-lived WebSocket connections and route each message to the shard for the user's city. The **location service** updates the city's **geo index** in memory and also appends every update to a **stream**. Stream consumers do everything that can wait: they write traces for drivers on a trip, compute supply and demand per area for surge pricing, and feed analytics. The **matching service** reads the geo index, ranks candidates, claims a driver and sends the offer back through the gateway that holds the driver's connection.
+
+Press Play to watch a match:
+
+<Viz kind="flow" spec={{"nodes":[["d","Driver app",70,90,"client"],["r","Rider app",70,310,"client"],["loc","Location service",290,90,"svc"],["geo","Geo index (Redis)",520,90,"cache"],["match","Matching service",290,310,"svc"],["trip","Trip DB",520,310,"db"],["notify","Notifications / WS",700,200,"lb"]],"scenarios":[{"name":"Request a ride","steps":[["d","loc","location every 4s","Drivers stream locations.","async"],["loc","geo","update cell","Update their position in the in-memory geo index."],["r","match","request ride","A rider requests a trip."],["match","geo","nearby drivers?","Query the rider’s cell plus neighbours, sorted by ETA."],["geo","match","5 candidates","","ok"],["match","trip","claim driver (conditional update)","Atomically mark the driver busy so no second rider gets them."],["match","notify","offer to driver",""],["notify","d","accept?","If the driver declines or times out, offer the next candidate."],["notify","r","driver assigned","The rider sees the driver approaching live.","ok"]]}]}} />
+
+### Requesting a ride, step by step
+
+```sequence title="Requesting a ride: candidates, an offer, an answer"
+R: Rider app [mobile]
+M: Matching [service]
+G: Geo index [memory]
+D: Driver app [mobile]
+R -> M: POST /rides (fq_9xK2)
+M --> R: 201 matching
+M -> G: drivers near pickup?
+G --> M: 6 nearest drivers
+note over M: Rank by ETA, claim the best
+M -> D: offer r_7Hq2, 15 s
+alt driver accepts
+D -> M: accept
+M --> R: driver 4 min away {ok}
+else declined or timed out
+note over M: Release, offer the next
+end
+```
+
+Notice that the rider gets `201` immediately and the match arrives later as a push. Matching can take ten or twenty seconds if the first drivers decline, and holding an HTTP request open that long would be fragile on a mobile network.
+
+A ride then moves through a short lifecycle. Every transition is a conditional update on the ride row (`… WHERE status = 'accepted'`), so two events racing, a driver tapping "Arrived" as the rider cancels, cannot both win:
+
+```state title="A ride's lifecycle"
+direction down
+match: Matching {warn}
+acc: Driver assigned {accent}
+arr: Driver arrived
+trip: In progress {accent}
+done: Completed {ok}
+cxl: Cancelled {err}
+match -> acc {main}
+acc -> arr {main}
+arr -> trip {main}
+trip -> done {main}
+match -> cxl: no driver
+acc -> cxl: cancelled
+arr -> cxl: no-show
+```
+
+## 6. Turning "nearby" into key lookups
+
+The question "which available drivers are within two kilometres of this point" is a range query in two dimensions, and ordinary indexes are one-dimensional. The standard trick is to **cut the map into cells** with stable IDs. A driver's position becomes a cell ID, the index becomes "cell ID → set of drivers", and a nearby search reads a handful of cells: the rider's cell and its neighbours.
+
+<Compare left="Geohash (squares)" right="H3 (hexagons)">
+<div>
+
+Interleave the bits of longitude and latitude, encode in base32. Precision 6 (six characters) is a cell of about 1.2 km × 0.6 km at the equator.
+
+- **Prefix property**: a longer hash is inside a shorter one, so cells nest and ranges work in any sorted store. Redis's `GEOADD` stores a 52-bit geohash as a sorted-set score.
+- Neighbours are at different distances: the corner cells are farther away than the edge cells.
+- Cells shrink in width toward the poles.
+
+</div>
+<div>
+
+A hierarchical grid of hexagons, open-sourced by Uber. `latLngToCell` gives a cell; `gridDisk` gives it plus its rings of neighbours.
+
+- Every neighbour's centre is the **same distance** away, which suits "within k rings" searches and smooth heat maps such as surge pricing.
+- Cell sizes are nearly uniform across the globe.
+- Children do not nest exactly inside parents (hexagons cannot tile into hexagons), and you need the library.
+
+</div>
+</Compare>
+
+Google's **S2** is a third option: it projects the sphere onto a cube and orders cells along a Hilbert curve, which is excellent for covering arbitrary regions with a few cell ranges. All three work. Geohash fits in twenty lines, so the code below uses it.
+
+The search reads 9 cells: the rider's and its 8 neighbours. Why not just one? A rider standing near the edge of a cell may have the nearest driver 50 metres away **in the next cell**. Reading the neighbours guarantees that every driver within one cell height of the rider is considered, wherever the rider stands in their cell. If fewer than k drivers turn up, widen the search with a coarser precision (or, in H3, a larger `gridDisk`).
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="driver-index.js"
+const BASE32 = '0123456789bcdefghjkmnpqrstuvwxyz';
+
+// Geohash: alternately halve the longitude and latitude ranges; each halving is one bit, 5 bits a character.
+export function geohash(lat, lng, precision = 6) {
+  let lat0 = -90, lat1 = 90, lng0 = -180, lng1 = 180, hash = '', ch = 0, bit = 0, even = true;
+  while (hash.length < precision) {
+    if (even) { const mid = (lng0 + lng1) / 2; ch = ch * 2 + (lng >= mid ? 1 : 0); lng >= mid ? (lng0 = mid) : (lng1 = mid); }
+    else { const mid = (lat0 + lat1) / 2; ch = ch * 2 + (lat >= mid ? 1 : 0); lat >= mid ? (lat0 = mid) : (lat1 = mid); }
+    even = !even;
+    if (++bit === 5) { hash += BASE32[ch]; ch = 0; bit = 0; }
+  }
+  return hash;
+}
+
+// The cell containing the point plus its 8 neighbours: step one cell width/height in each direction.
+function cellAndNeighbours(lat, lng, precision) {
+  const bits = 5 * precision;
+  const w = 360 / 2 ** Math.ceil(bits / 2), h = 180 / 2 ** Math.floor(bits / 2);   // cell size in degrees
+  const cells = new Set();
+  for (const dy of [-1, 0, 1]) for (const dx of [-1, 0, 1]) {
+    const x = ((lng + dx * w + 540) % 360) - 180;                                  // wrap at ±180°
+    cells.add(geohash(Math.max(-90, Math.min(90, lat + dy * h)), x, precision));
+  }
+  return cells;
+}
+
+const metres = (a, b) => {                                                            // haversine distance
+  const r = Math.PI / 180, dLat = (b.lat - a.lat) * r, dLng = (b.lng - a.lng) * r;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLng / 2) ** 2;
+  return 2 * 6_371_000 * Math.asin(Math.sqrt(x));
+};
+
+// One per city shard, in memory. Precision 6 cells are about 1.2 km × 0.6 km at the equator.
+export class DriverIndex {
+  cells = new Map();     // geohash -> Set of driver IDs
+  drivers = new Map();   // driver ID -> { lat, lng, cell, available }
+
+  constructor(precision = 6) { this.precision = precision; }
+
+  update(id, lat, lng, available = true) {           // 250,000 times a second, fleet-wide
+    const cell = geohash(lat, lng, this.precision);
+    const old = this.drivers.get(id);
+    if (old && old.cell !== cell) this.cells.get(old.cell)?.delete(id);
+    if (!this.cells.has(cell)) this.cells.set(cell, new Set());
+    this.cells.get(cell).add(id);
+    this.drivers.set(id, { lat, lng, cell, available });
+  }
+
+  nearby(lat, lng, k = 5) {
+    const here = { lat, lng }, found = [];
+    for (const cell of cellAndNeighbours(lat, lng, this.precision))
+      for (const id of this.cells.get(cell) ?? []) {
+        const d = this.drivers.get(id);
+        if (d.available) found.push({ id, metres: Math.round(metres(here, d)) });
+      }
+    return found.sort((a, b) => a.metres - b.metres).slice(0, k);   // then re-rank the few by road ETA
+  }
+}
+
+const idx = new DriverIndex();
+idx.update('d1', 24.8150, 67.0320);
+idx.update('d2', 24.8100, 67.0250);
+idx.update('d3', 24.9000, 67.1000);          // 12 km away: not in the 9 cells
+idx.update('d4', 24.8140, 67.0305, false);   // close, but on a trip
+geohash(24.8138, 67.0300);                   // 'tkrtjm'
+idx.nearby(24.8138, 67.0300);                // [ { id: 'd1', metres: 242 }, { id: 'd2', metres: 658 } ]
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="driver_index.py"
+import math
+
+BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz"
+
+# Geohash: alternately halve the longitude and latitude ranges; each halving is one bit, 5 bits a character.
+def geohash(lat, lng, precision=6):
+    lat_r, lng_r = [-90.0, 90.0], [-180.0, 180.0]
+    out, ch, bit, even = [], 0, 0, True
+    while len(out) < precision:
+        rng, v = (lng_r, lng) if even else (lat_r, lat)
+        mid = (rng[0] + rng[1]) / 2
+        if v >= mid:
+            ch, rng[0] = ch * 2 + 1, mid
+        else:
+            ch, rng[1] = ch * 2, mid
+        even = not even
+        bit += 1
+        if bit == 5:
+            out.append(BASE32[ch])
+            ch, bit = 0, 0
+    return "".join(out)
+
+# The cell containing the point plus its 8 neighbours: step one cell width/height in each direction.
+def cell_and_neighbours(lat, lng, precision):
+    bits = 5 * precision
+    w, h = 360 / 2 ** math.ceil(bits / 2), 180 / 2 ** (bits // 2)   # cell size in degrees
+    return {
+        geohash(max(-90, min(90, lat + dy * h)), (lng + dx * w + 540) % 360 - 180, precision)
+        for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+    }
+
+def metres(lat1, lng1, lat2, lng2):                                  # haversine distance
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    d_lat, d_lng = p2 - p1, math.radians(lng2 - lng1)
+    x = math.sin(d_lat / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(d_lng / 2) ** 2
+    return 2 * 6_371_000 * math.asin(math.sqrt(x))
+
+# One per city shard, in memory. Precision 6 cells are about 1.2 km × 0.6 km at the equator.
+class DriverIndex:
+    def __init__(self, precision=6):
+        self.precision = precision
+        self.cells = {}      # geohash -> set of driver IDs
+        self.drivers = {}    # driver ID -> (lat, lng, cell, available)
+
+    def update(self, driver_id, lat, lng, available=True):   # 250,000 times a second, fleet-wide
+        cell = geohash(lat, lng, self.precision)
+        old = self.drivers.get(driver_id)
+        if old and old[2] != cell:
+            self.cells[old[2]].discard(driver_id)
+        self.cells.setdefault(cell, set()).add(driver_id)
+        self.drivers[driver_id] = (lat, lng, cell, available)
+
+    def nearby(self, lat, lng, k=5):
+        found = []
+        for cell in cell_and_neighbours(lat, lng, self.precision):
+            for driver_id in self.cells.get(cell, ()):
+                d_lat, d_lng, _, available = self.drivers[driver_id]
+                if available:
+                    found.append((round(metres(lat, lng, d_lat, d_lng)), driver_id))
+        return sorted(found)[:k]          # then re-rank the few by road ETA
+
+
+idx = DriverIndex()
+idx.update("d1", 24.8150, 67.0320)
+idx.update("d2", 24.8100, 67.0250)
+idx.update("d3", 24.9000, 67.1000)          # 12 km away: not in the 9 cells
+idx.update("d4", 24.8140, 67.0305, False)   # close, but on a trip
+geohash(24.8138, 67.0300)                   # 'tkrtjm'
+idx.nearby(24.8138, 67.0300)                # [(242, 'd1'), (658, 'd2')]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="driverindex.go"
+package geo
+
+import (
+	"math"
+	"sort"
+)
+
+const base32 = "0123456789bcdefghjkmnpqrstuvwxyz"
+
+// Geohash: alternately halve the longitude and latitude ranges; each halving is one bit, 5 bits a character.
+func Geohash(lat, lng float64, precision int) string {
+	latR, lngR := [2]float64{-90, 90}, [2]float64{-180, 180}
+	out := make([]byte, 0, precision)
+	ch, bit, even := 0, 0, true
+	for len(out) < precision {
+		r, v := &latR, lat
+		if even {
+			r, v = &lngR, lng
+		}
+		mid := (r[0] + r[1]) / 2
+		if v >= mid {
+			ch, r[0] = ch*2+1, mid
+		} else {
+			ch, r[1] = ch*2, mid
+		}
+		even = !even
+		if bit++; bit == 5 {
+			out = append(out, base32[ch])
+			ch, bit = 0, 0
+		}
+	}
+	return string(out)
+}
+
+// The cell containing the point plus its 8 neighbours: step one cell width/height in each direction.
+func cellAndNeighbours(lat, lng float64, precision int) map[string]bool {
+	bits := 5 * precision
+	w := 360 / math.Exp2(float64((bits+1)/2)) // cell size in degrees
+	h := 180 / math.Exp2(float64(bits/2))
+	cells := map[string]bool{}
+	for dy := -1.0; dy <= 1; dy++ {
+		for dx := -1.0; dx <= 1; dx++ {
+			x := math.Mod(lng+dx*w+540, 360) - 180 // wrap at ±180°
+			y := math.Max(-90, math.Min(90, lat+dy*h))
+			cells[Geohash(y, x, precision)] = true
+		}
+	}
+	return cells
+}
+
+func metres(lat1, lng1, lat2, lng2 float64) float64 { // haversine distance
+	rad := math.Pi / 180
+	dLat, dLng := (lat2-lat1)*rad, (lng2-lng1)*rad
+	x := math.Pow(math.Sin(dLat/2), 2) + math.Cos(lat1*rad)*math.Cos(lat2*rad)*math.Pow(math.Sin(dLng/2), 2)
+	return 2 * 6_371_000 * math.Asin(math.Sqrt(x))
+}
+
+type driver struct {
+	lat, lng  float64
+	cell      string
+	available bool
+}
+
+type Candidate struct {
+	ID     string
+	Metres float64
+}
+
+// One per city shard, in memory, owned by one goroutine (or guarded by a sync.RWMutex).
+type DriverIndex struct {
+	precision int
+	cells     map[string]map[string]bool // geohash -> set of driver IDs
+	drivers   map[string]driver
+}
+
+func NewDriverIndex(precision int) *DriverIndex {
+	return &DriverIndex{precision: precision, cells: map[string]map[string]bool{}, drivers: map[string]driver{}}
+}
+
+func (x *DriverIndex) Update(id string, lat, lng float64, available bool) {
+	cell := Geohash(lat, lng, x.precision)
+	if old, ok := x.drivers[id]; ok && old.cell != cell {
+		delete(x.cells[old.cell], id)
+	}
+	if x.cells[cell] == nil {
+		x.cells[cell] = map[string]bool{}
+	}
+	x.cells[cell][id] = true
+	x.drivers[id] = driver{lat, lng, cell, available}
+}
+
+func (x *DriverIndex) Nearby(lat, lng float64, k int) []Candidate {
+	var found []Candidate
+	for cell := range cellAndNeighbours(lat, lng, x.precision) {
+		for id := range x.cells[cell] {
+			if d := x.drivers[id]; d.available {
+				found = append(found, Candidate{id, metres(lat, lng, d.lat, d.lng)})
+			}
+		}
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i].Metres < found[j].Metres })
+	return found[:min(k, len(found))] // then re-rank the few by road ETA
+}
+```
+
+</Tab>
+</Tabs>
+
+In the example, `d4` is the closest car but is on a trip, so it is filtered out, and `d3`, twelve kilometres away, is never even looked at: its cell is not among the nine.
+
+## 7. Deep dives
+
+### Nearest is not best
+
+Straight-line distance ignores rivers, one-way streets, motorways and traffic. A driver 300 metres away on the other side of a highway may be ten minutes out; one 1.5 km away on the same road may be three. So the geo index produces **candidates** (cheap, a few cells), and a **routing engine** computes the driving ETA for the best few (expensive, a road-graph search each). That split is why the request rate matters: at a few hundred requests per second, a dozen ETA computations each is affordable.
+
+<Compare left="Greedy matching" right="Batched matching">
+<div>
+
+Each request, as it arrives, takes the best available driver.
+
+- Simple, and the rider is matched as fast as possible.
+- Locally optimal, globally wasteful: the first request may take the driver who was the **only** good option for the next rider, while it had another option almost as good.
+
+</div>
+<div>
+
+Collect the requests in an area for a short window (a second or two), compute an ETA matrix of requests × drivers, and choose the assignment with the lowest total waiting time.
+
+- Better for everyone on average, especially at busy times.
+- Adds the window to every match, and the assignment computation grows with the batch size, so batches stay small and local.
+
+</div>
+</Compare>
+
+A common approach is to start greedy and batch only in dense areas at peak times, where the gains are largest.
+
+### Never double-booking a driver
+
+Two matching servers handling two nearby riders will both see driver `d1` as the best candidate. Both must not win. The claim is a compare-and-set on the driver's live state:
+
+```text title="Claiming a driver in the city's in-memory store (Redis)"
+SET driver:d1:claim r_7Hq2 NX PX 15000      # only if nobody holds a claim; expires in 15 s
+→ OK      the offer goes to d1
+→ (nil)   another ride holds d1: try the next candidate
+```
+
+The claim **expires on its own**, so a driver who never answers (phone in a pocket, tunnel) is released after 15 seconds without any cleanup job. When the driver accepts, the ride row changes with a conditional update, and the partial unique index from section 4 rejects the write if, through some bug, the driver already has an active ride:
+
+```sql title="Accepting an offer"
+UPDATE rides
+SET    driver_id = $1, status = 'accepted'
+WHERE  ride_id = $2 AND status = 'matching'       -- the rider may have cancelled meanwhile
+RETURNING ride_id;                                 -- no row: answer 409 to the driver
+```
+
+Defence in depth: the short claim keeps concurrent matchers apart, and the database constraint makes a double booking impossible even if the claim logic fails.
+
+### The location write path
+
+- **Shard by city.** Each city's geo index lives on its own nodes, with a replica. A rider near a city boundary queries both shards; a driver who crosses the boundary is moved by the location service.
+- **Keep only the latest.** Updates carry the device timestamp, and the index ignores anything older than what it holds, because mobile networks deliver messages late and out of order.
+- **Drop stale drivers.** A driver whose last update is more than 30 seconds old is excluded from matching; the app may have been killed without saying goodbye.
+- **Adapt the rate.** Every 4 seconds while available or on a trip; much less often when parked or offline.
+- **Smooth on the client.** The rider's app animates the car along the route between updates, so a 4-second update rate still looks continuous.
+
+If a geo index node dies, nothing durable is lost: within one update interval every online driver has reported again and the replacement index is full.
+
+### Surge pricing
+
+Surge is a stream-processing job. For each cell (H3 hexagons suit this well) and each minute, it counts **demand** (ride requests and app opens) and **supply** (available drivers), and turns the ratio into a price multiplier, smoothed over neighbouring cells and over time so prices do not flicker. The multiplier is written to a small key-value table that the fare-quote endpoint reads. Because the quote locks the multiplier for a few minutes, a rider never sees one price and pays another.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A city's geo index node dies | No matches in that city for a moment | Replica takes over; otherwise rebuilt from the next 4 s of updates |
+| A driver's phone goes silent mid-offer | The ride waits for an answer that never comes | Claims expire after 15 s; stale drivers drop out of matching |
+| Two matchers pick the same driver | Risk of a double booking | `SET … NX` claim, conditional update, partial unique index |
+| Location stream lags | Traces and surge fall behind | Matching reads the in-memory index, not the stream; alert on lag |
+| Rider taps Request twice | Two cars sent | `Idempotency-Key`, and the one-active-ride-per-rider index |
+| A stadium empties | Thousands of requests in one cell | Surge, batched matching, designated pickup zones |
+| GPS jumps (tunnels, tall buildings) | Wrong distances and fares | Reject impossible speeds; snap traces to the road network for fares |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the asymmetry: "250,000 location writes a second, but only a few hundred ride requests, so locations stay in memory and each match can afford real work." Then cut the map into cells (geohash or H3), search the rider's cell and its neighbours, rank the candidates by road ETA, and claim the driver with an expiring compare-and-set backed by a database constraint. Interviewers listen for city sharding, why neighbours matter, how a non-responding driver is released, and that surge is locked into the quote.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="The index stores drivers by geohash cell. Why does a nearby search read the rider's cell and its 8 neighbours instead of just the rider's cell?" options={["To spread load across more Redis keys", "Because the nearest driver may be just across a cell boundary", "Because geohash cells overlap", "To find drivers in other cities"]} answer={1}>
+
+A rider near the edge of their cell can have a driver 50 metres away in the adjacent cell and none in their own. Reading the 3 × 3 block guarantees that every driver within one cell size of the rider is considered, wherever the rider stands.
+
+</MCQ>
+
+<MCQ q="Two matching servers both pick driver d1 at the same moment. Which mechanism guarantees d1 is not assigned to both rides?" options={["Each server checks d1's status before sending the offer", "An atomic claim (SET … NX with an expiry) plus a conditional update and a unique index on active rides per driver", "Sorting candidates by distance so servers choose differently", "Sending offers from the driver's app one at a time"]} answer={1}>
+
+Checking and then writing leaves a gap in which both servers see d1 as free. An atomic set-if-absent lets exactly one claim succeed, and the database constraint rejects a second active ride for d1 even if something above it goes wrong.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the location write rate, and explain why it does not go to a database.">
+
+1 million online drivers each sending a position every 4 seconds is 250,000 writes per second. Each position is useful for about 4 seconds before the next one replaces it, so the data is a constantly overwritten in-memory map, roughly 100 MB. Only trip traces have lasting value, and they go to a stream and then to storage in batches.
+
+</Question>
+
+<Question q="Why rank candidates by ETA rather than by straight-line distance?">
+
+Roads are not straight lines. Rivers, one-way systems, motorways and traffic mean a driver 300 metres away can be ten minutes out while one 1.5 km away is three minutes away. Distance is a cheap filter to find candidates; ETA from a routing engine decides between them.
+
+</Question>
+
+<Question q="What advantage do H3's hexagons have over geohash's rectangles?">
+
+Every hexagon's six neighbours have their centres at the same distance, and cells are nearly the same size everywhere. That makes "within k rings" searches and per-area statistics such as surge pricing smooth and uniform. Geohash neighbours are at different distances (corners are farther), and cells narrow toward the poles.
+
+</Question>
+
+<Question q="A driver receives an offer and never answers. What happens?">
+
+The claim on the driver was written with a 15-second expiry. When it lapses, the driver is free again (and probably excluded from matching soon anyway, because their position updates have stopped), and the matching service offers the ride to the next candidate. No cleanup job is needed.
+
+</Question>
+
+<Question q="How does the design make sure a rider pays the surge price they were shown?">
+
+The fare quote records the price, including the current multiplier, and expires after a few minutes. The ride request refers to the quote ID, and the fare is computed from the quote, not from the multiplier at the moment of the request. A request with an expired quote gets `410` and the app fetches a new one.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- 250,000 location writes per second go to memory, sharded by city; only trip traces are stored.
+- Cells (geohash, H3, S2) turn "nearby" into key lookups; always read the neighbouring cells too.
+- Distance finds candidates; road ETA chooses between them; batching helps in dense areas.
+- Claim a driver with an expiring compare-and-set, and back it with a unique index on active rides.
+- Every ride transition is a conditional update on the ride's status.
+- Lock surge into a fare quote so the rider pays what they saw.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [H3: a hexagonal hierarchical geospatial indexing system](https://h3geo.org/): Uber's open-source grid, with the `latLngToCell` and `gridDisk` API.
+- [S2 Geometry](https://s2geometry.io/): Google's library for cells on the sphere and region coverings.
+- [Redis: geospatial indexes](https://redis.io/docs/latest/develop/data-types/geospatial/): `GEOADD` and `GEOSEARCH`, built on geohash-scored sorted sets.
+- [Geohash](https://en.wikipedia.org/wiki/Geohash): the encoding, its precision table and its edge cases.
+
+</Reading>

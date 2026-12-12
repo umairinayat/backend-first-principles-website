@@ -1,0 +1,756 @@
+---
+title: "Distributed Systems"
+kind: concepts
+number: 5
+module: building-blocks
+summary: "Agreement, coordination, identity and time across many machines: Raft elections, two-phase commit and sagas, Snowflake and UUIDv7 IDs, logical clocks, failure detection and fenced locks."
+concepts:
+  - { id: "consensus", title: "Consensus and Leader Election (Raft)", type: interactive }
+  - { id: "distributed-transactions", title: "Distributed Transactions: 2PC vs Saga", type: flow }
+  - { id: "unique-ids", title: "Unique ID Generation", type: interactive }
+  - { id: "clocks", title: "Time, Clocks and Ordering", type: reference }
+  - { id: "failure-detection", title: "Heartbeats and Gossip", type: flow }
+  - { id: "distributed-locks", title: "Distributed Locks and Fencing Tokens", type: flow }
+---
+
+<Outcomes>
+
+- Explain how Raft elects one leader per term, and why a majority quorum rules out two leaders.
+- Choose between two-phase commit and a saga, and design compensations that are safe to retry.
+- Pick an ID scheme (UUIDv4, UUIDv7, Snowflake, ranges) and decode a Snowflake ID by hand.
+- Order events with Lamport clocks, and say when wall-clock timestamps are safe to compare.
+- Estimate how long a SWIM-style cluster takes to declare a node dead, and why gossip scales.
+- Protect a shared resource with a lease and a fencing token, and explain why a lease alone fails.
+
+</Outcomes>
+
+## Consensus and Leader Election (Raft)
+
+<Lead>Consensus lets a group of nodes agree on one value or leader even when some fail. In Raft, followers that stop hearing heartbeats become candidates and request votes; a majority makes a leader. Kill the leader and watch a new election.</Lead>
+
+<Viz kind="raft" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Each node waits a random election timeout; random timeouts make split votes rare.
+- A candidate increments the term and asks for votes; each node votes once per term.
+- A majority (3 of 5) wins; the leader sends heartbeats and replicates a log.
+- A cluster of 2f+1 nodes tolerates f failures.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Strongly consistent coordination despite failures.</Pro>
+  <Con>Writes need a majority round trip; minority partitions cannot make progress.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Raft divides time into **terms**, numbered 1, 2, 3 and so on. Each term has at most one leader. Every message carries the sender's term. A server that sees a higher term adopts it and becomes a follower; a message with a lower term is rejected. That is how a deposed leader learns it has been replaced.
+
+Each server writes `currentTerm` and `votedFor` to disk before it replies. A server that forgot its vote after a crash could vote twice in one term and allow two leaders.
+
+An election runs like this:
+
+1. A follower hears nothing from a leader for its **election timeout**. The Raft paper suggests a random value between 150 and 300 ms. etcd defaults to a 100 ms heartbeat and a 1,000 ms election timeout.
+2. It becomes a **candidate**: it increments `currentTerm`, votes for itself, and sends `RequestVote(term, candidateId, lastLogIndex, lastLogTerm)` to every other server.
+3. A server grants its vote if it has not voted in this term **and** the candidate's log is at least as up to date as its own. "Up to date" means the last entry has a higher term, or the same term and a higher index. This rule guarantees that the winner already holds every committed entry.
+4. With votes from a majority, including its own, the candidate becomes **leader** and sends empty `AppendEntries` messages as heartbeats straight away.
+5. If two candidates split the vote, nobody wins. Each waits a new random timeout and tries again in a higher term.
+
+The paper's timing rule is `broadcastTime ≪ electionTimeout ≪ MTBF`: heartbeats must arrive well within the timeout, and the cluster cannot accept writes while it has no leader.
+
+Here is one election in a three-node cluster. S1 was the leader in term 4 and has crashed.
+
+```sequence title="S2 times out first and wins term 5"
+S1: S1 [server] (old leader)
+S2: S2 [server] (follower)
+S3: S3 [server] (follower)
+note over S1: crashed
+note over S2: timeout 212 ms fires first
+S2 -> S3: RequestVote
+    term: 5
+    lastLogIndex: 7
+    lastLogTerm: 4
+S3 --> S2: voteGranted: true {ok}
+note over S2: 2 of 3 votes: leader
+S2 -> S3: AppendEntries (heartbeat)
+... S1 restarts ...
+S2 -> S1: AppendEntries, term 5
+note over S1: 5 is higher than 4: follower
+```
+
+### Worked example: how many nodes?
+
+A cluster of `n` servers needs `floor(n/2) + 1` votes. Work out what each size buys you:
+
+| Servers | Majority | Failures tolerated |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 2 | 2 | 0 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+| 7 | 4 | 3 |
+
+Two servers are worse than one: twice as many machines can fail, and losing either stops the cluster. Four tolerate no more failures than three, so clusters have odd sizes.
+
+How long are writes unavailable after a leader crash? etcd's Raft library picks each follower's timeout at random between one and two times the configured election timeout. With the default 1,000 ms, a new leader usually exists 1 to 2 seconds later; writes sent in that gap fail or wait.
+
+### What goes wrong
+
+- **Three nodes in two availability zones.** Put two in zone A and one in zone B, and losing zone A loses the majority. Use three zones.
+- **Timeouts shorter than the slowest fsync or network blip.** The leader misses heartbeats, followers start elections, and the cluster flaps between leaders. etcd logs warnings when disk writes are slow for this reason.
+- **Reading from any node.** A follower, or a leader that does not yet know it was replaced, can return stale data. Linearizable reads need the leader to confirm it still leads (etcd's ReadIndex) or a lease with a bounded clock drift.
+
+<Callout kind="production" title="Consensus is for small, critical state">
+
+Run three or five members, each in its own failure domain, on fast local disks. Keep the data small: etcd's default storage quota is 2 GiB, because every write is replicated and fsynced on a majority. Store leader identity, configuration and locks in it, not your user data.
+
+</Callout>
+
+<UseWhen>Configuration stores and locks (etcd and Consul use Raft; ZooKeeper uses the similar Zab protocol), Kubernetes state, replicated databases.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Use an existing consensus system; never implement your own in production.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Distributed Transactions: 2PC vs Saga
+
+<Lead>When one business operation spans several services or databases, you either coordinate an atomic commit (two-phase commit) or run a sequence of local transactions with compensations (saga).</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["coord","Coordinator / orchestrator",140,190,"svc"],["ord","Order service",520,60,"svc"],["pay","Payment service",520,190,"svc"],["inv","Inventory service",520,320,"svc"]],"scenarios":[{"name":"Two-phase commit","steps":[["coord","ord","prepare","Phase 1: ask every participant to prepare (lock resources, promise to commit)."],["coord","pay","prepare",""],["coord","inv","prepare",""],["ord","coord","yes","","ok"],["pay","coord","yes","","ok"],["inv","coord","yes","","ok"],["coord","ord","commit","Phase 2: all voted yes, so commit everywhere."],["coord","pay","commit",""],["coord","inv","commit","Atomic, but participants block if the coordinator dies between phases.","ok"]]},{"name":"Saga (orchestrated)","steps":[["coord","ord","create order","Step 1: local transaction in the order service."],["ord","coord","done","","ok"],["coord","pay","charge card","Step 2: charge."],["pay","coord","done","","ok"],["coord","inv","reserve stock","Step 3: reserve."],["inv","coord","out of stock","Step 3 fails.","err"],["coord","pay","refund (compensate)","Undo completed steps with compensating actions, in reverse.","async"],["coord","ord","cancel order","The system ends consistent, but not atomically.","async"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- 2PC: strong atomicity, blocking, poor availability; used inside databases and some XA setups.
+- Sagas: each step commits locally and publishes an event; failures trigger compensations.
+- Choreography: services react to each other’s events. Orchestration: a central coordinator drives the steps.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Sagas stay available and scale across services.</Pro>
+  <Con>Sagas expose intermediate states and need careful compensation design.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+**Two-phase commit** relies on durable logs on both sides.
+
+1. The coordinator sends `PREPARE` to every participant.
+2. Each participant does the work, keeps its locks, writes a prepare record to its log, and votes yes. Or it votes no and rolls back.
+3. If every vote is yes, the coordinator writes `COMMIT` to its own log. **That write is the commit point.** One no vote, or a timeout, means abort.
+4. A participant that voted yes is now **in doubt**. It promised to commit if asked, so it cannot decide alone. It keeps its locks until the coordinator answers.
+
+That last step is why 2PC is called blocking: a coordinator crash between the phases freezes every participant's locked rows.
+
+```sequence title="The coordinator dies after the votes: participants hold their locks"
+C: Coordinator [server]
+O: Orders DB [db]
+P: Payments DB [db]
+C -> O: PREPARE order-981
+C -> P: PREPARE order-981
+O --> C: yes {ok}
+P --> C: yes {ok}
+note over C: logs COMMIT, then crashes {err}
+C -x O: COMMIT
+C -x P: COMMIT
+note over O,P: in doubt: rows stay locked until C recovers
+```
+
+A **saga** gives up atomicity to avoid that blocking. It runs local transactions `T1, T2, T3` in order, and each has a compensation `C1, C2, C3` that semantically undoes it. If `T3` fails, the saga runs `C2`, then `C1`. Garcia-Molina and Salem described sagas in 1987. An orchestrator stores the saga's current step in its database, so it can resume or compensate after a restart.
+
+Two rules make sagas safe in practice:
+
+- **Every step and every compensation must be idempotent.** The orchestrator retries after timeouts, so "charge card" may arrive twice. Send an idempotency key derived from the saga ID and the step name.
+- **Compensations must not fail for good.** If a refund fails, retry it with backoff, and page a human if it keeps failing. You cannot give up halfway through an undo.
+
+### Worked example: 2PC in Postgres, and a saga's compensation table
+
+Postgres exposes the participant side of 2PC directly. It is disabled by default (`max_prepared_transactions = 0`), because a forgotten prepared transaction holds its locks forever:
+
+```sql title="One participant's half of a two-phase commit"
+BEGIN;
+UPDATE accounts SET balance = balance - 4999 WHERE id = 42;
+PREPARE TRANSACTION 'order-981';   -- vote yes: changes are durable, locks are still held
+
+-- later, when the coordinator decides:
+COMMIT PREPARED 'order-981';       -- or: ROLLBACK PREPARED 'order-981';
+
+-- after a coordinator crash, find the in-doubt transactions:
+SELECT gid, prepared, database FROM pg_prepared_xacts;
+```
+
+A saga replaces that with one row per step. Write the compensations down before you write any code:
+
+| Step | Action | Compensation | Retry-safe because |
+| --- | --- | --- | --- |
+| 1 | Create order 981 as `PENDING` | Set status `CANCELLED` | Status update is naturally idempotent |
+| 2 | Charge card $49.99 | Refund $49.99 | Payment API idempotency key `saga-981-charge` |
+| 3 | Reserve 2 units of SKU A-1001 | Release 2 units | Reservation keyed by `saga-981` |
+| 4 | Set status `CONFIRMED`, send email | None: this is the point of no return | Email keyed by order ID |
+
+Step 4 is the **pivot**: once it succeeds, the saga only moves forward. Put irreversible actions, such as emails and shipping, after every step that can still fail.
+
+### What goes wrong
+
+- **Lost isolation.** Other requests see order 981 as `PENDING` and stock as reserved before the saga finishes. Design for it: show "pending" in the UI, and use status fields as semantic locks.
+- **Dual writes inside a step.** A step that commits to its database and then publishes an event can lose the event if it crashes in between. Use the transactional outbox (see the messaging page).
+- **No timeouts on steps.** A saga waiting forever for an answer is a stuck order. Give each step a deadline, then retry or compensate.
+
+<UseWhen>Prefer one database transaction when possible; use sagas across services.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Compensations are business actions (refund, cancel), not database rollbacks.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Unique ID Generation
+
+<Lead>Auto-increment IDs need one central database. Distributed systems generate IDs locally: UUIDs are random; Snowflake-style IDs pack a timestamp, a machine ID and a sequence into 64 bits, so they sort by time.</Lead>
+
+<Viz kind="snowflake" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- UUIDv4: 128 random bits; no coordination, but random index inserts.
+- UUIDv7 and ULID: time-ordered prefix plus randomness; index-friendly.
+- Snowflake: 41-bit millisecond timestamp, 10-bit machine ID, 12-bit sequence (4,096 IDs per ms per machine).
+- Ticket servers or database sequences with ranges hand out blocks of IDs.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>No single point of failure; time-sortable variants index well.</Pro>
+  <Con>Clock skew can break ordering; machine IDs must be unique.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A Snowflake ID is a signed 64-bit integer. The top bit stays 0 so the number is positive in every language. The next 41 bits count milliseconds since a custom epoch, which lasts about 69 years. Then come 10 bits of machine ID and 12 bits of sequence:
+
+```packet title="A Snowflake ID, most significant bit first"
+0: 0 {muted}
+1-41: Milliseconds since the epoch {accent}
+42-51: Machine ID {warn}
+52-63: Sequence {ok}
+```
+
+Each generator keeps two numbers, the last millisecond it used and a sequence counter, and follows three rules:
+
+1. Same millisecond as last time: add 1 to the sequence. If it wraps to 0, all 4,096 IDs for this millisecond are used, so spin until the next millisecond.
+2. New millisecond: reset the sequence to 0.
+3. The clock went **backwards**, for example after an NTP correction: refuse to issue IDs until time catches up. Issuing them anyway can repeat an ID that was already handed out.
+
+Twitter's README promised IDs "k-sorted" within about a second, not perfectly ordered: machines with slightly different clocks interleave.
+
+UUIDv7, standardised in RFC 9562 in 2024, applies the same idea to 128 bits. It needs no machine ID, because 74 random bits make collisions negligible:
+
+```packet title="UUIDv7 (RFC 9562), 128 bits"
+0-47: Unix time in milliseconds {accent}
+48-51: ver = 7 {muted}
+52-63: rand_a {ok}
+64-65: var {muted}
+66-127: rand_b: 62 random bits {ok}
+```
+
+Sort order matters for databases. Random UUIDv4 keys insert into random B-tree leaf pages, so pages split everywhere and the whole index becomes the working set. Time-ordered IDs insert at the right-hand edge, where the hot pages stay in memory.
+
+### Worked example: decode a Snowflake ID
+
+Take the ID `2131685771176857607`, made with Twitter's epoch of `1288834974657` (4 November 2010, 01:42:54.657 UTC):
+
+```text title="Pulling the fields out with shifts and masks"
+id >> 22                        = 508233492655      ms since the epoch
+508233492655 + 1288834974657    = 1797068467312     Unix ms
+                                = 2026-12-12T09:41:07.312Z
+(id >> 12) & 1023               = 5                 machine 5
+id & 4095                       = 7                 8th ID in that millisecond
+```
+
+The generator is short. Run one per process, with a machine ID no other running process has:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="snowflake.js"
+const EPOCH = 1288834974657n; // 2010-11-04T01:42:54.657Z
+let lastMs = -1n, seq = 0n;
+
+export function nextId(machine) { // machine: a BigInt in 0..1023, unique per process
+  let now = BigInt(Date.now());
+  if (now < lastMs) throw new Error('clock moved backwards');
+  if (now === lastMs) {
+    seq = (seq + 1n) & 4095n; // 12 bits
+    if (seq === 0n) while (now <= lastMs) now = BigInt(Date.now()); // 4,096 used: next ms
+  } else seq = 0n;
+  lastMs = now;
+  return ((now - EPOCH) << 22n) | (machine << 12n) | seq; // send it as a string
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="snowflake.py"
+import threading
+import time
+
+EPOCH = 1288834974657  # 2010-11-04T01:42:54.657Z
+_lock, _last_ms, _seq = threading.Lock(), -1, 0
+
+def next_id(machine: int) -> int:  # machine: 0..1023, unique per process
+    global _last_ms, _seq
+    with _lock:
+        now = time.time_ns() // 1_000_000
+        if now < _last_ms:
+            raise RuntimeError("clock moved backwards")
+        if now == _last_ms:
+            _seq = (_seq + 1) & 4095  # 12 bits
+            while _seq == 0 and now <= _last_ms:  # 4,096 used: next ms
+                now = time.time_ns() // 1_000_000
+        else:
+            _seq = 0
+        _last_ms = now
+        return ((now - EPOCH) << 22) | (machine << 12) | _seq
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="snowflake.go"
+package ids
+
+import (
+	"errors"
+	"sync"
+	"time"
+)
+
+const epoch int64 = 1288834974657 // 2010-11-04T01:42:54.657Z
+
+var (
+	mu          sync.Mutex
+	lastMs, seq int64 = -1, 0
+)
+
+func NextID(machine int64) (int64, error) { // machine: 0..1023, unique per process
+	mu.Lock()
+	defer mu.Unlock()
+	now := time.Now().UnixMilli()
+	if now < lastMs {
+		return 0, errors.New("clock moved backwards")
+	}
+	if now == lastMs {
+		seq = (seq + 1) & 4095 // 12 bits
+		for seq == 0 && now <= lastMs { // 4,096 used: next ms
+			now = time.Now().UnixMilli()
+		}
+	} else {
+		seq = 0
+	}
+	lastMs = now
+	return (now-epoch)<<22 | machine<<12 | seq, nil
+}
+```
+
+</Tab>
+</Tabs>
+
+### What goes wrong
+
+- **JavaScript numbers.** A Snowflake ID needs up to 63 bits, but a JSON number read by JavaScript is a double with 53 bits of precision. `2131685771176857607` silently becomes `2131685771176857600`. Send IDs as strings, as Twitter's API does with `id_str`.
+- **Two processes with the same machine ID.** Autoscaling starts a new instance with a copied config, and both issue identical IDs. Lease machine IDs from a coordination service such as etcd or ZooKeeper, or derive them from a unique pod ordinal.
+- **Ignoring a clock that moves backwards.** The generator above refuses instead of guessing.
+
+<UseWhen>Primary keys and event IDs in sharded or multi-region systems.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention that sortable IDs keep B-tree inserts at the right edge of the index, which is much faster than random UUIDs.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Time, Clocks and Ordering
+
+<Lead>Machine clocks drift and jump, so timestamps from different servers cannot reliably order events. Logical clocks capture causality instead.</Lead>
+
+| Tool | What it gives you |
+| --- | --- |
+| Wall clock (NTP) | Roughly correct time; can drift or jump backwards |
+| Monotonic clock | Reliable durations on one machine; meaningless across machines |
+| Lamport timestamp | A total order consistent with causality (if A caused B, then L(A) \< L(B)), with node IDs breaking ties |
+| Vector clock | Detects whether two events are causally related or concurrent |
+| TrueTime (Spanner) | Bounded uncertainty intervals from GPS and atomic clocks |
+
+<Columns>
+<div>
+
+#### How it works
+
+- Never use wall-clock time to measure timeouts; use monotonic clocks.
+- Last-write-wins with timestamps silently drops concurrent writes.
+- Use version numbers or logical clocks for conflict detection.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Logical clocks give correct ordering without synchronised hardware.</Pro>
+  <Con>Vector clocks grow with the number of nodes.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Lamport's 1978 paper defines **happened-before**: event a happened before b if they are on the same process and a came first, or a is the sending of a message and b its receipt, or there is a chain of such steps. Events with no such chain are **concurrent**: neither could have influenced the other.
+
+A **Lamport clock** is one counter per process, with two rules:
+
+1. Before every local event or message send, add 1. A message carries the sender's counter.
+2. On receiving a message stamped `T`, set the counter to `max(counter, T) + 1`.
+
+If a happened before b, then `L(a)` is less than `L(b)`. The converse does not hold: a smaller timestamp does not prove causality. Comparing `(L, nodeId)` pairs gives a total order that every node agrees on, which is enough for things like a fair mutual-exclusion queue. To detect concurrency you need vector clocks, covered on the advanced page.
+
+Physical clocks fail differently. NTP can step a wall clock forward or back. A **monotonic clock** only moves forward, but its zero point is arbitrary, so it is only useful for durations on one machine: `performance.now()` in Node.js, `time.monotonic()` in Python, and `time.Since(start)` in Go.
+
+Google Spanner takes a third route. Its TrueTime API returns an interval `[earliest, latest]` that is guaranteed to contain the true time. The 2012 paper reports the uncertainty ε as a sawtooth between about 1 and 7 ms. On commit, Spanner picks a timestamp and then **waits out the uncertainty** before making the write visible, so timestamp order matches real-time order across the world.
+
+Here is what goes wrong when replicas resolve conflicts with their own clocks. Replica B's clock runs 80 ms behind replica A's:
+
+```sequence title="Last-write-wins with skewed clocks keeps the older write"
+C: Client [browser]
+A: Replica A [db] (clock correct)
+B: Replica B [db] (clock 80 ms slow)
+C -> A: SET price = 10
+note over A: stamped 12:00:00.050
+C -> B: SET price = 12, 30 ms later
+note over B: stamped 12:00:00.000 {warn}
+A ~> B: sync
+B ~> A: sync
+note over A,B: LWW keeps 10: the newer write is lost {err}
+```
+
+### Worked example: Lamport clocks
+
+Here are Lamport clocks on three processes. P1 sends a message to P2, and P2 then sends one to P3:
+
+| Event | Process | Rule applied | Lamport time |
+| --- | --- | --- | --- |
+| a: local write | P1 | 0 + 1 | 1 |
+| b: send m1 to P2 | P1 | 1 + 1 | 2 |
+| c: local write | P3 | 0 + 1 | 1 |
+| d: receive m1 | P2 | max(0, 2) + 1 | 3 |
+| e: send m2 to P3 | P2 | 3 + 1 | 4 |
+| f: receive m2 | P3 | max(1, 4) + 1 | 5 |
+
+Event c has time 1 and event b has time 2, yet c did not happen before b: they are concurrent. Lamport times are consistent with causality, but they cannot tell you that two events are unrelated.
+
+### What goes wrong
+
+- **Timeouts on the wall clock.** A lease computed with `Date.now()` can last minutes too long, or end at once, after a clock step.
+- **Last-write-wins across regions.** Even a few milliseconds of skew decide which of two close writes survives, as the diagram shows.
+
+<Callout kind="production" title="The leap second that crashed a DNS service">
+
+On 1 January 2017, Cloudflare's DNS proxy computed a round-trip time as `time.Now().Sub(start)`. During the leap second the wall clock stepped back, the value went negative, and it was later passed to Go's `rand.Int63n`, which panics on negative input. Some DNS resolutions failed for several hours. Go 1.9 later added a monotonic reading to `time.Time`, so `time.Since` is now safe, but the lesson holds in every language.
+
+</Callout>
+
+<UseWhen>Conflict resolution in replicated data, ordering events across services.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+If you rely on timestamps across machines, state the assumed clock skew bound.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Heartbeats and Gossip
+
+<Lead>Nodes detect failures by expecting periodic heartbeats. In large clusters, gossip protocols spread membership and health information peer to peer, without a central monitor.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["a","Node A",160,80,"svc"],["b","Node B",520,80,"svc"],["c","Node C",640,260,"svc"],["d","Node D",340,330,"svc"],["e","Node E",100,260,"svc"]],"scenarios":[{"name":"Gossip","steps":[["a","b","my view","Every second, each node tells a random peer what it knows.","async"],["b","c","merged view","Peers merge views and pass them on.","async"],["!","d","down","Node D stops sending heartbeats."],["c","e","D silent 5s","Suspicion spreads through the cluster.","err"],["e","a","D suspected","","err"],["a","b","D dead","After a timeout, everyone agrees D is down; information spreads in O(log n) rounds.","err"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Timeouts trade detection speed against false positives.
+- Phi accrual detectors adapt to observed heartbeat timing.
+- Used by Cassandra, Consul (SWIM) and many cluster managers.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Scales to thousands of nodes; no single monitor to fail.</Pro>
+  <Con>Detection is probabilistic and eventually consistent.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+The simplest detector is a heartbeat and a timeout. A node sends "I am alive" every interval `h`. The monitor declares it dead after a timeout `T`, often 3 to 5 times `h`. Detection takes up to about `T`, and any pause longer than `T`, such as a garbage collection or a network blip, produces a false alarm.
+
+All-to-all heartbeats do not scale. With `n` nodes, every node hears from every other, so the cluster sends `n × (n − 1)` messages per interval. **SWIM** (Das, Gupta and Motivala, 2002) separates detecting a failure from spreading the news:
+
+1. Every **protocol period** (1 s in HashiCorp memberlist, the library under Consul's gossip), each member pings one member chosen at random.
+2. No ack within the probe timeout (500 ms by default)? Ask `k` other members (3 by default) to ping the target on your behalf with `ping-req`. This rules out a problem on your own network path.
+3. Still nothing: mark the target **suspect**, and gossip that. A suspect that is in fact alive refutes it by gossiping "alive" with a higher **incarnation number**.
+4. If no refutation arrives before the suspicion timeout, the member is declared **dead**.
+
+Membership updates ride on pings and acks that are already flowing, so each member sends a constant number of messages per period, whatever the cluster size.
+
+```sequence title="One SWIM probe that fails, then an indirect probe"
+A: Member A [server]
+B: Member B [server] (target)
+C: Member C [server]
+D: Member D [server]
+A -x B: ping
+note over A: no ack in 500 ms
+A -> C: ping-req B
+A -> D: ping-req B
+C -x B: ping
+D -x B: ping
+note over A: no ack via C or D: B suspect {warn}
+A ~> C: suspect B, piggybacked
+```
+
+Cassandra gossips instead: every second each node swaps state with one random peer, and a phi accrual detector (see the advanced resilience page) judges silence.
+
+### Worked example: how long until a node is declared dead?
+
+Take a 100-node Consul cluster with memberlist's LAN defaults. memberlist computes the base suspicion timeout as `4 × max(1, log10(n)) × probe interval`:
+
+```text title="Detection time with memberlist's LAN defaults, n = 100"
+wait to be probed           up to 1 s       a random member probes B once per period
+probe timeout               0.5 s
+indirect probes via 3       within the period
+suspicion timeout (min)     4 × log10(100) × 1 s   = 8 s
+suspicion timeout (max)     6 × 8 s                = 48 s    shrinks as other members confirm
+total                       about 10 s to 50 s
+```
+
+Now compare the message load. All-to-all heartbeats once a second cost `100 × 99 = 9,900` messages per second. SWIM costs about 100 pings and 100 acks per second, plus a few `ping-req` messages when something is wrong.
+
+### What goes wrong
+
+- **Timeouts shorter than real pauses.** A JVM with a 3-second GC pause and a 2-second timeout is "dead" several times a day. Measure your worst pauses before choosing.
+- **Acting on suspicion at once.** Re-replicating a terabyte because a node missed two heartbeats causes more load than the failure. Wait for the dead verdict, and rate-limit recovery work.
+
+<Callout kind="production" title="Slow is the hardest failure">
+
+A crashed node is easy to detect: it stops answering. A node that answers heartbeats but serves requests in 5 seconds instead of 5 milliseconds passes every liveness check. Track latency and error rate per instance, and let load balancers eject outliers, so slow nodes are treated as failed ones.
+
+</Callout>
+
+<UseWhen>Cluster membership and peer-to-peer health in large systems.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+A slow node and a dead node look the same from outside; design for both.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/) · [Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Distributed Locks and Fencing Tokens
+
+<Lead>A distributed lock ensures only one worker does something at a time. Because a lock holder can pause (GC, network) and lose its lease without knowing, safe locks issue increasing fencing tokens that storage checks.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["w1","Worker 1",110,90,"svc"],["w2","Worker 2",110,300,"svc"],["lock","Lock service",400,190,"cache"],["st","Storage",680,190,"db"]],"scenarios":[{"name":"Fencing","steps":[["w1","lock","acquire","Worker 1 gets the lock with token 33."],["lock","w1","token 33","","ok"],["!","w1","hot","Worker 1 pauses (long GC); its lease expires."],["w2","lock","acquire","Worker 2 acquires the lock."],["lock","w2","token 34","","ok"],["w2","st","write (34)","Storage records the highest token seen: 34.","ok"],["!","w1","reset","Worker 1 wakes up, unaware it lost the lock."],["w1","st","write (33)","Storage rejects the stale token. Without fencing, this write would corrupt data.","err"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Use leases with expiry so crashed holders release locks.
+- Prefer consensus-backed locks (etcd, ZooKeeper) for correctness-critical work.
+- Redis locks are fine for efficiency (avoid duplicate work), not for strict correctness.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Prevents conflicting concurrent work.</Pro>
+  <Con>Pauses and clock issues make "exactly one holder" hard to guarantee.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A distributed lock is really a **lease**: a lock that expires after a TTL unless the holder renews it. Expiry is what lets the system recover when a holder crashes. It is also the problem. The holder checks "do I still hold the lease?", then does its write, and between those two moments it can be paused for any length of time. Martin Kleppmann lists the usual causes: garbage collection, page faults, CPU starvation, and network delays.
+
+No check made by the *client* can close that gap. The check has to happen at the **resource**, atomically with the write:
+
+1. The lock service hands out a number that increases with every grant: the **fencing token**. In etcd, the revision at which the lock key was created works, because revisions increase across the whole cluster. In ZooKeeper, the `zxid` or a sequential node's number works.
+2. The client sends the token with every write.
+3. The resource remembers the highest token it has accepted and rejects any write with a lower one.
+
+Redis's `SET lock:report 9f2c NX PX 30000` gives a lease but no fencing token, so Redis locks suit **efficiency** (avoid duplicate work), not **correctness**.
+
+Here is the pause from the animation, on a real time axis. The lease TTL is 10 seconds:
+
+```timeline title="A 12-second GC pause outlives a 10-second lease" unit="ms"
+Worker 1 | 0-3000 cpu "token 33", 3000-15000 gc "GC pause", 15000-15600 err "write 33"
+Lease | 0-10000 lock "worker 1", 10050-20050 lock "worker 2"
+Worker 2 | 10050-10400 ok "write 34"
+mark 10000 "lease expires" {warn}
+mark 15000 "worker 1 resumes" {err}
+```
+
+### Worked example: a fenced write
+
+Store the highest accepted token next to the data, and make the write conditional on it. In SQL that is one statement:
+
+```sql title="Accept the write only if no newer lock holder has written"
+UPDATE reports
+SET    body = $1, fence = $2
+WHERE  id = $3 AND fence < $2;   -- 0 rows updated: a holder with a newer token already wrote
+```
+
+With the numbers from the timeline: worker 2 writes with token 34, so `fence` becomes 34. Worker 1 wakes up and writes with token 33. The condition `34 < 33` is false, zero rows change, and worker 1 learns it lost the lock.
+
+### What goes wrong
+
+- **Releasing someone else's lock.** Worker 1's lease expires, worker 2 takes the lock, then worker 1 finishes and runs `DEL lock:report`. Store a random value when you acquire, and release with a compare-and-delete script that deletes only if the value is still yours.
+- **A TTL shorter than the work.** The lease expires while the job is still running. Renew it in the background, and still fence the writes.
+- **Fencing at the wrong place.** The token must be checked by the thing you are protecting (the database row, the storage bucket), not by the client that holds the lock.
+
+<UseWhen>Leader-only jobs, scheduled tasks, exclusive resource access.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Often you can avoid locks with idempotency or conditional updates in the database.
+
+</Callout>
+
+<Related>[Ch. 23: Concurrency and Parallelism](/backend/concurrency/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A five-node Raft cluster is split by a network partition into a group of 2 and a group of 3. The old leader is in the group of 2. What happens to writes?" options={["Both groups keep accepting writes and merge later", "The group of 2 keeps accepting writes because it has the leader", "Only the group of 3 can elect a leader and commit writes; the old leader cannot commit anything", "Neither group can accept writes until the partition heals"]} answer={2}>
+
+Committing needs 3 of 5 acknowledgements. The old leader can still append entries locally but can never commit them. The group of 3 elects a new leader in a higher term and carries on. When the partition heals, the old leader sees the higher term, steps down, and its uncommitted entries are overwritten.
+
+</MCQ>
+
+<MCQ q="Worker 1 holds a lease with fencing token 33, pauses for 12 seconds, and its 10-second lease expires. Worker 2 gets token 34 and writes. Worker 1 wakes and writes with token 33. What stops the corruption?" options={["Worker 1 checks the lease before writing", "The lock service revokes worker 1's TCP connection", "The storage remembers it accepted token 34 and rejects 33", "Redis deletes worker 1's key when the lease expires"]} answer={2}>
+
+Only a check at the resource closes the gap between "I still hold the lease" and "my write arrives". Worker 1 may have checked its lease a millisecond before the pause began, so a client-side check proves nothing.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does a Raft server write currentTerm and votedFor to disk before replying to a vote request?">
+
+If it crashed and forgot its vote, it could vote again in the same term for a different candidate. Two candidates could then both collect a majority, and the term would have two leaders.
+
+</Question>
+
+<Question q="Why is two-phase commit called a blocking protocol?">
+
+A participant that voted yes cannot decide alone whether to commit or abort, because the coordinator may already have logged either outcome. If the coordinator crashes, the participant waits, holding its locks, until the coordinator recovers.
+
+</Question>
+
+<Question q="Why do random UUIDv4 primary keys slow down inserts into a large B-tree index?">
+
+Each insert lands on a random leaf page, so pages split all over the index and the hot working set is the whole index, which stops fitting in memory. Time-ordered keys such as UUIDv7 or Snowflake IDs always insert at the right-hand edge.
+
+</Question>
+
+<Question q="Event x has Lamport time 3 and event y has Lamport time 5. Did x happen before y?">
+
+Not necessarily. Lamport clocks guarantee that if x happened before y then L(x) is less than L(y), but not the reverse. x and y may be concurrent. Vector clocks are needed to tell.
+
+</Question>
+
+<Question q="How does SWIM keep the per-node message load constant as the cluster grows?">
+
+Each member pings one random member per protocol period, and asks a fixed number of others for indirect pings only when a probe fails. Membership changes are piggybacked on those pings and acks instead of being broadcast to everyone.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- A cluster of 2f+1 nodes survives f failures; use odd sizes spread over three failure domains.
+- Raft's terms and its up-to-date vote rule make sure a new leader already holds every committed entry.
+- 2PC blocks when the coordinator dies; sagas stay available but expose intermediate states and need idempotent compensations.
+- Snowflake is 1 + 41 + 10 + 12 bits; UUIDv7 is the standard time-ordered 128-bit alternative. Send 64-bit IDs as strings.
+- Measure durations with a monotonic clock; never resolve conflicts by comparing wall clocks from different machines.
+- Failure detection is a trade-off between speed and false alarms; SWIM keeps the cost per node constant.
+- A lease needs a fencing token checked at the resource; otherwise a paused holder can still corrupt data.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf) by Diego Ongaro and John Ousterhout: Figure 2 summarises the whole protocol on one page.
+- [Sagas](https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf) by Hector Garcia-Molina and Kenneth Salem (1987): the original paper.
+- [RFC 9562: Universally Unique IDentifiers](https://www.rfc-editor.org/rfc/rfc9562): UUIDv4, the time-ordered UUIDv7, and guidance on monotonic generation.
+- [Twitter Snowflake (archived source)](https://github.com/twitter-archive/snowflake/tree/snowflake-2010): the original 41/10/12-bit layout and its clock rules.
+- [Time, Clocks, and the Ordering of Events in a Distributed System](https://lamport.azurewebsites.net/pubs/time-clocks.pdf) by Leslie Lamport (1978).
+- [Spanner: Google's Globally-Distributed Database](https://research.google/pubs/spanner-googles-globally-distributed-database-2/): TrueTime and commit wait.
+- [SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol](https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf): the protocol behind Consul's membership.
+- [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html) by Martin Kleppmann: fencing tokens and the case against Redlock for correctness.
+
+</Reading>

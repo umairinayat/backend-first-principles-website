@@ -1,0 +1,125 @@
+---
+import Base from '../../layouts/Base.astro';
+import Sidebar from '../../components/site/Sidebar.astro';
+import { SITE } from '../../site.config';
+import { getTrees, lessonUrl, readingMinutes, withBase, bulletOf, nameOf, type Lesson } from '../../lib/courses';
+
+export async function getStaticPaths() {
+  const trees = await getTrees();
+  return [...trees.keys()].map((course) => ({ params: { course } }));
+}
+const { course: courseId } = Astro.params;
+const tree = (await getTrees()).get(courseId!)!;
+const c = tree.course.data;
+const all = tree.lessons;
+const hours = Math.round(all.reduce((a, l) => a + readingMinutes(l), 0) / 60);
+const count = (re: RegExp) => all.reduce((a, l) => a + ((l.body || '').match(re) || []).length, 0);
+const diagrams = count(/^```(sequence|arch|flow|state|stack|wire|timeline|chart|packet)\b/gm) + count(/<Viz /g) + count(/<Figure /g);
+const quizzes = count(/<Question /g) + count(/<MCQ /g);
+const first = tree.sequence.find((l) => l.data.kind !== 'module') ?? tree.sequence[0];
+const ids = (ls: Lesson[]) => ls.map((l) => l.id).join(',');
+const caseMods = tree.modules.filter((m) => m.slug.startsWith('cases'));
+const otherMods = tree.modules.filter((m) => !m.slug.startsWith('cases'));
+---
+<Base title={`${c.title} ${c.titleEm ?? ''}`.trim()} description={c.description} bodyClass="home course-home" courseId={courseId} image={c.cover}>
+  <div class="layout">
+    <Sidebar tree={tree} />
+    <main class="content" id="content" style={c.accent ? `--course:${c.accent}` : undefined}>
+      <section class="hero">
+        <div class="hero-text">
+          <div class="eyebrow">Course · by {SITE.author}{c.level && <span class="eb-sep"> · {c.level}</span>}</div>
+          <h1>{c.title} {c.titleEm && <em>{c.titleEm}</em>}</h1>
+          <p class="lead">{c.description}</p>
+          <div class="cta">
+            <a class="btn primary" data-continue={courseId} href={lessonUrl(first)}>Start reading</a>
+            <a class="btn" href="#contents">Browse contents</a>
+          </div>
+          <div class="stats">
+            <div><strong>{tree.modules.length}</strong><span>{courseId === 'system-design' ? 'sections' : 'modules'}</span></div>
+            <div><strong>{all.length}</strong><span>lessons</span></div>
+            <div><strong>{diagrams}+</strong><span>diagrams &amp; sims</span></div>
+            {quizzes > 0 && <div><strong>{quizzes}</strong><span>self-check questions</span></div>}
+            <div><strong>{hours}h</strong><span>of reading</span></div>
+          </div>
+        </div>
+        {c.cover ? (
+          <img class="cover" src={withBase(c.cover)} alt={`Cover: ${c.title} ${c.titleEm ?? ''}`} />
+        ) : (
+          <div class="sd-banner-art hero-art" aria-hidden="true"><span>LB</span><span>Cache</span><span>Queue</span><span>DB</span><span>CDN</span><span>Shard</span></div>
+        )}
+      </section>
+
+      <section class="overall">
+        <div class="overall-head"><h2>Your progress</h2><span class="ov-text" data-progress-text={ids(all)}>0 of {all.length} lessons</span></div>
+        <div class="bar"><div data-progress-bar={ids(all)}></div></div>
+        <p class="hint">Progress is saved in this browser. Mark lessons as complete at the end of each one.</p>
+      </section>
+
+      <section id="contents" class="modules">
+        <h2 class="section-title">{courseId === 'system-design' ? 'What is inside' : `The ${tree.modules.length === 7 ? 'seven' : tree.modules.length} modules`}</h2>
+        {otherMods.some((m) => m.lessons[0]?.data.kind === 'concepts') ? null : null}
+        <div class="mod-grid">
+          {otherMods.filter((m) => m.lessons[0]?.data.kind !== 'concepts').map((m) => (
+            <a class="mod-card" href={m.overview ? lessonUrl(m.overview) : lessonUrl(m.lessons[0])}>
+              <div class="mod-top"><span class="mod-num">{courseId === 'system-design' ? m.title : `Module ${m.index + 1}`}</span><span class="mod-progress" data-progress={ids(m.lessons)} /></div>
+              <h3>{courseId === 'system-design' ? m.lessons[0].data.title : m.title}</h3>
+              <p>{m.summary}</p>
+              <ol>{m.lessons.map((l) => <li data-lesson={l.id}><span class="tick">✓</span><span class="ml-n">{bulletOf(l)}</span>{nameOf(l)}</li>)}</ol>
+              {m.overview && <div class="mod-foot">Overview, cheat sheet, project and interview questions →</div>}
+            </a>
+          ))}
+        </div>
+        {otherMods.filter((m) => m.lessons[0]?.data.kind === 'concepts').map((m) => (
+          <Fragment>
+            <h2 class="section-title sub">{m.title} <small>{m.summary}</small></h2>
+            <div class="sd-cats">
+              {m.lessons.map((l) => (
+                <div class="sd-cat" data-lesson={l.id}>
+                  <a class="sd-cat-h" href={lessonUrl(l)}><span class="mod-num">Part {l.data.number}</span><h3>{l.data.title}</h3><p>{l.data.summary}</p></a>
+                  <ul>
+                    {(l.data.concepts || []).map((k) => (
+                      <li><a href={lessonUrl(l) + '#' + k.id}><span class:list={['badge', k.type === 'interactive' ? 'b-sim' : k.type === 'reference' ? 'b-ref' : 'b-flow']}>{k.type === 'interactive' ? 'interactive' : k.type === 'reference' ? 'reference' : 'flow'}</span>{k.title}</a></li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </Fragment>
+        ))}
+      </section>
+
+      {caseMods.length > 0 && (
+        <section id="case-studies" class="cases">
+          <h2 class="section-title">Case studies</h2>
+          <div class="lvl-filter" role="radiogroup" aria-label="Filter by difficulty">
+            <button type="button" class="vbtn tab on" data-level="">All {caseMods.reduce((a, m) => a + m.lessons.length, 0)}</button>
+            {caseMods.map((m) => <button type="button" class="vbtn tab" data-level={m.lessons[0]?.data.level}>{m.title.replace('Case studies: ', '')} {m.lessons.length}</button>)}
+          </div>
+          <div class="ch-cards wide">
+            {caseMods.flatMap((m) => m.lessons).map((l) => (
+              <a class="ch-card" href={lessonUrl(l)} data-lesson={l.id} data-level={l.data.level}>
+                <div class="ch-num">Case study {l.data.number} <span class:list={['lvl', 'lvl-' + l.data.level]}>{l.data.level}</span></div>
+                <h3>{l.data.title}</h3>
+                <p>{l.data.summary}</p>
+                <div class="ch-foot"><span>⏱ {readingMinutes(l)} min</span><span class="tick">✓ Done</span></div>
+              </a>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {courseId === 'backend' && (
+        <section class="how">
+          <h2 class="section-title">How to study with this course</h2>
+          <div class="how-grid">
+            <div><strong>1. Read the chapter</strong><p>Each chapter is written as a lecture: the story first, then the mechanism, then the trade-offs.</p></div>
+            <div><strong>2. Trace the diagrams</strong><p>Every request, header and handshake is drawn as it really happens. Redraw them from memory.</p></div>
+            <div><strong>3. Run the examples</strong><p>Code comes in Node.js, Python and Go. Pick a language once and every example follows you.</p></div>
+            <div><strong>4. Check yourself</strong><p>Answer the questions at the end of each chapter before you reveal the answers.</p></div>
+            <div><strong>5. Build the project</strong><p>Every module ends with a hands-on project that ties its chapters together.</p></div>
+          </div>
+        </section>
+      )}
+    </main>
+  </div>
+</Base>

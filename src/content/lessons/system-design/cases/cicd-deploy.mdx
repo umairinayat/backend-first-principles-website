@@ -1,0 +1,524 @@
+---
+title: "Code Deployment System (CI/CD)"
+kind: case
+number: 24
+level: medium
+module: cases-medium
+summary: "From merged commit to 10,000 hosts: build once into an immutable, content-addressed artifact, distribute it through layer caches, roll it out in canary waves judged against a baseline, roll back automatically, and keep schema changes reversible."
+---
+
+A deployment system turns a merged commit into running code on thousands of machines, and its real job is to make that boring. Most outages are caused by changes, so the system that ships changes is also the main safety system: it decides how many machines get a new version at once, how long to watch them, what "healthy" means, and how fast the previous version comes back. This case covers the pipeline from commit to artifact, the distribution problem of copying a large image to a whole fleet, and the rollout controller at the centre of it.
+
+<Outcomes>
+
+- Size CI capacity and the cost of copying an artifact to every host.
+- Build once into an immutable artifact identified by its digest, and promote that same artifact everywhere.
+- Compare rolling, blue-green and canary deployments, and where feature flags fit.
+- Implement wave-based progressive delivery with a canary-versus-baseline gate and automatic rollback.
+- Keep database migrations backward compatible so a rollback is always possible.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Build and test every push; block merges that fail.
+- Produce a versioned, immutable artifact per build.
+- Deploy to staging, then production, with rolling, canary or blue-green strategies.
+- Pause, resume and roll back with one action; full audit trail.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Reach 10,000 hosts within an hour, mostly spent watching, not copying.
+- A bad release reaches only a small share of users before it is stopped.
+- Builds are reproducible; what was tested is exactly what runs.
+- The deploy system must keep working during an incident: it is how fixes ship.
+
+</div>
+</Columns>
+
+Out of scope: the source host itself, infrastructure provisioning (Terraform and friends), and mobile app store releases, which follow their own review cycle.
+
+## 2. Estimates
+
+Assumptions: **2,000 commits a day**, mostly within a **10-hour** working day; each pipeline runs **20 minutes on 8 parallel runners**; a **500 MB** container image of which a typical release changes about **50 MB** of layers; a fleet of **10,000 hosts**; one registry with **10 Gbit/s** (1.25 GB/s) of egress; **200 services** deploying **3 times a day**.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+CI load      2,000 commits ÷ 10 h                         = 200 pipelines/hour
+             200 × 20 min × 8 runners                     = 32,000 runner-minutes/hour
+                                                          ≈ 530 runners busy, ~1,000 at peak
+Copy (full)  10,000 hosts × 500 MB                        = 5 TB per deploy
+             5 TB ÷ 1.25 GB/s                             = 4,000 s ≈ 67 minutes
+Copy (delta) 10,000 hosts × 50 MB changed layers          = 500 GB ÷ 1.25 GB/s = 400 s
+  + mirrors  the same through 10 regional mirrors         ≈ 40 s
+Deploys      200 services × 3 a day                       = 600 production deploys/day
+Bake time    4 waves × 15 minutes                         = 1 hour per full rollout
+```
+
+```chart bar scale=log unit="s" title="Time to copy one release to 10,000 hosts"
+Whole image from one registry: 4000 {err}
+Changed layers only: 400
+Changed layers via 10 mirrors: 40 {accent}
+```
+
+What the numbers say:
+
+1. **CI is a compute fleet in its own right.** Hundreds of runners at once means caching (dependencies, build layers) and test sharding pay for themselves quickly.
+2. **Distribution is a bandwidth problem, solved by not copying.** Content-addressed layers mean hosts download only what changed, and regional mirrors spread the rest. Copying becomes seconds.
+3. **The rollout is dominated by watching.** An hour of bake time across four waves is the safety margin, and it is deliberate. The system's job is to make waiting automatic, not to make it shorter.
+
+## 3. API
+
+The pipeline starts with a webhook from the Git host. With GitHub, a push looks like this (the payload is trimmed to the fields used here); the signature header is an HMAC of the body with a shared secret, so the CI system can reject forged events:
+
+```wire http label="POST https://ci.example.com/webhooks/git" dir="Git host → CI" title="A signed push event starts a pipeline"
+POST /webhooks/git HTTP/1.1  # The CI system's public webhook endpoint
+Host: ci.example.com  # Reachable from the Git host
+X-GitHub-Event: push  # What happened
+X-Hub-Signature-256: sha256=7d38cdd6…  # HMAC-SHA256 of the body: verify before trusting it
+Content-Type: application/json  # How to read the body
+Content-Length: 119  # ^
+  # Empty line: headers end
+{"ref":"refs/heads/main","after":"fe2cecc388d5e643dcce347ffbab960058ceb2c6","repository":{"full_name":"shop/checkout"}}  # Branch and commit
+```
+
+A deployment is a resource. The request names a **build**, and the server resolves it to the one immutable image digest that build produced and was tested as:
+
+```wire http label="POST https://deploy.internal/v1/deployments" dir="pipeline → deploy controller" title="Start a canary deployment"
+POST /v1/deployments HTTP/1.1  # Create a deployment
+Host: deploy.internal  # The deploy controller
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…  # The pipeline's identity, recorded in the audit trail
+Idempotency-Key: 3a7f0c1e-2b44-4d1a-9e55-6c0f8d2b7a19  # A retried request starts one deployment
+Content-Type: application/json  # How to read the body
+Content-Length: 76  # ^
+  # Empty line: headers end
+{"service":"checkout","build":"b-8812","strategy":"canary","bakeMinutes":15}  # Build, not tag: one exact artifact
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /webhooks/git` | Push or merge event starts a pipeline | `202` | `401` bad signature |
+| `GET /v1/pipelines/{id}` | Pipeline status, logs, test results | `200` | `404` |
+| `POST /v1/deployments` | Start a deployment of a build | `201` | `409` one already running, or a deploy freeze |
+| `POST /v1/deployments/{id}/pause` | Stop before the next wave | `202` | `409` already finished |
+| `POST /v1/deployments/{id}/rollback` | Return every host to the previous artifact | `202` | `409` nothing to roll back to |
+| `GET /v1/deployments?service=&since=` | Audit: who deployed what, where, when | `200` | `400` |
+
+## 4. Data model
+
+```sql title="schema.sql"
+CREATE TABLE artifacts (
+  digest      text PRIMARY KEY,            -- sha256 of the image manifest: its immutable identity
+  service     text NOT NULL,
+  build_id    text NOT NULL UNIQUE,        -- b-8812
+  commit_sha  char(40) NOT NULL,
+  built_at    timestamptz NOT NULL,
+  provenance  jsonb NOT NULL               -- builder, inputs, test results, signature
+);
+
+CREATE TABLE deployments (
+  id            bigint PRIMARY KEY,
+  service       text NOT NULL,
+  digest        text NOT NULL REFERENCES artifacts,
+  previous      text REFERENCES artifacts, -- what a rollback returns to
+  strategy      text NOT NULL,             -- rolling | canary | blue_green
+  state         text NOT NULL,             -- pending → rolling → succeeded | rolled_back | paused
+  wave          int  NOT NULL DEFAULT 0,   -- position in the wave plan
+  requested_by  text NOT NULL,
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+-- At most one active deployment per service: two concurrent rollouts would fight over hosts.
+CREATE UNIQUE INDEX one_active_deployment ON deployments (service)
+  WHERE state IN ('pending', 'rolling', 'paused');
+
+CREATE TABLE deployment_events (           -- append-only audit trail
+  deployment_id  bigint NOT NULL REFERENCES deployments,
+  at             timestamptz NOT NULL DEFAULT now(),
+  kind           text NOT NULL,            -- wave_started, verdict, rollback, paused …
+  detail         jsonb NOT NULL
+);
+```
+
+The **digest** is the key idea. A tag such as `checkout:latest` or even `checkout:v142` can be moved to point at different bytes; a digest cannot, because it is the hash of the content. Deploying by digest guarantees that staging, canary and the full fleet all run the exact bytes that passed the tests. The **partial unique index** lets the database refuse a second active deployment of the same service, with no locking code in the controller.
+
+## 5. Architecture
+
+```arch title="Build once, store by digest, roll out in waves while watching metrics"
+direction down
+dev: Developer [user]
+git: Git host [external] (webhook on push)
+ci: CI runners × N [container] (build, test, scan)
+reg: Artifact registry [storage] (images by digest)
+cd: Deploy controller [service] (waves, gates)
+fleet: Fleet: 10,000 hosts [server] (agents pull)
+mirror: Regional mirrors [cdn] (layer caches)
+mon: Metrics [monitor] (canary vs baseline)
+dev -> git
+git ~> ci
+ci -> reg {main}
+ci -> cd
+cd -> fleet {main}
+fleet -> mirror
+cd -> mon
+```
+
+The controller never copies images itself. It tells hosts (through their agents or the orchestrator) which digest to run, and they pull layers from the nearest mirror, which in turn fills from the registry on a miss. Peer-to-peer distribution goes further at very large scale: Uber's open-source Kraken, for example, is a P2P-powered registry. Press Play to watch a promotion and an automatic rollback:
+
+<Viz kind="flow" spec={{"nodes":[["dev","Developer",70,190,"client"],["git","Git host",230,190,"ext"],["ci","CI runners",400,80,"svc"],["reg","Artifact registry",590,80,"db"],["cd","Deploy controller",400,300,"lb"],["can","Canary (1%)",640,220,"svc"],["prod","Rest of fleet",640,330,"svc"],["mon","Metrics",790,220,"db"]],"scenarios":[{"name":"Commit to production","steps":[["dev","git","merge PR",""],["git","ci","webhook","Build, unit tests, security scan, in parallel."],["ci","reg","push image v142","Tagged by commit SHA; immutable."],["ci","cd","promote v142","After staging tests pass."],["cd","can","deploy to 1%",""],["cd","mon","compare canary vs baseline","Error rate, latency, saturation for ~15 minutes."],["mon","cd","healthy","","ok"],["cd","prod","roll out in waves","10% → 50% → 100%, pausing between waves.","ok"]]},{"name":"Auto-rollback","steps":[["cd","can","deploy v143 to 1%",""],["cd","mon","compare",""],["mon","cd","errors 4× baseline","","err"],["cd","can","rollback to v142","Only 1% of users saw the bug for a few minutes.","ok"]]}]}} />
+
+### One canary wave, step by step
+
+```sequence title="Drain, install, bake, judge; roll back on a bad verdict"
+C: Controller [service]
+L: Load balancer [lb]
+H: Canary hosts [server]
+M: Metrics [monitor]
+C -> L: drain 100 hosts
+C -> H: run sha256:4c1d… (v143)
+H --> C: ready {ok}
+C -> L: add back: 1% of traffic
+... bake 15 minutes ...
+C -> M: canary vs baseline
+M --> C: errors 2.0% vs 0.5% {err}
+C -> L: drain canary
+C -> H: run previous digest
+C -> L: add back {ok}
+note over C: Rolled back; service frozen
+```
+
+Draining before installing means no request is cut off mid-flight: the load balancer stops sending new requests, waits for in-flight ones to finish, and only then does the host restart. The readiness check confirms the new process actually serves before traffic returns.
+
+## 6. Progressive delivery
+
+### Choosing a strategy
+
+<Compare left="Rolling" right="Blue-green">
+<div>
+
+Replace hosts in batches (`maxUnavailable`), checking health after each batch.
+
+- No extra capacity: the fleet shrinks by one batch at a time.
+- Old and new versions serve side by side during the rollout, so they must be compatible.
+- Rollback is another rolling deploy, so it takes as long as the rollout.
+
+</div>
+<div>
+
+Bring up a complete new copy (green) next to the old one (blue), then switch traffic.
+
+- Instant switch, and instant switch back while blue is still running.
+- Needs double capacity during the change.
+- The switch sends 100% of users to the new version at once, unless combined with a canary.
+
+</div>
+</Compare>
+
+A **canary** is a rolling deployment with a judge: a small first wave, a pause to watch real traffic, and an automated decision before each larger wave. **Feature flags** sit on top of any strategy: the code ships dark and is turned on later, per user or per percentage, which separates deploying (moving bytes) from releasing (changing behaviour). Flags turn many rollbacks into a configuration change, but they are code paths that must be tested and eventually removed.
+
+### The rollout controller
+
+This is the heart of the system. Each wave replaces hosts in batches, waits for the bake time, then compares the canary with a **baseline**: hosts running the old version, started at the same moment and receiving the same share of traffic. Spinnaker's canary guidance recommends exactly this, comparing against a fresh baseline rather than against all of production, so that cold caches and restarts affect both sides equally. The judge refuses to decide on too little traffic, and rolls back on a ratio, not an absolute number:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="rollout.mjs"
+// Progressive delivery: deploy in waves, bake, compare the canary with a baseline,
+// then promote to the next wave or roll everything back.
+const pct = (x) => (x * 100).toFixed(2) + '%';
+
+function judge(canary, baseline, { minRequests = 1_000, maxErrorRatio = 2, maxLatencyRatio = 1.2 } = {}) {
+  if (canary.requests < minRequests) return ['wait', 'not enough traffic yet'];
+  const cErr = canary.errors / canary.requests;
+  const bErr = Math.max(baseline.errors / baseline.requests, 0.001);  // floor: never divide by ~0
+  if (cErr > bErr * maxErrorRatio) return ['rollback', `errors ${pct(cErr)} vs ${pct(bErr)}`];
+  if (canary.p99 > baseline.p99 * maxLatencyRatio) return ['rollback', `p99 ${canary.p99} vs ${baseline.p99} ms`];
+  return ['promote', 'healthy'];
+}
+
+function rollout(version, { fleet, deploy, observe, waves = [0.01, 0.1, 0.5, 1], batch = 500 }) {
+  let updated = 0;
+  for (const share of waves) {
+    const target = Math.ceil(fleet * share);
+    while (updated < target) {                    // never more than `batch` hosts out at once
+      const n = Math.min(batch, target - updated);
+      deploy(version, n);
+      updated += n;
+    }
+    let verdict, why;
+    do {
+      [verdict, why] = judge(...observe(version, share));   // bake until there is enough evidence
+    } while (verdict === 'wait');
+    console.log(`${version} ${share * 100}% (${updated} hosts): ${verdict}, ${why}`);
+    if (verdict === 'rollback') {
+      deploy('previous', updated);                // every updated host goes back
+      return false;
+    }
+  }
+  return true;
+}
+
+// Simulated metrics after each bake: the canary's error rate and p99 against a 0.5%, 180 ms baseline.
+const metrics = (errRate, p99) => (version, share) => [
+  { requests: 200_000 * share, errors: 200_000 * share * errRate, p99 },   // canary
+  { requests: 200_000, errors: 1_000, p99: 180 },                          // baseline
+];
+const batches = [];
+const deploy = (version, n) => batches.push([version, n]);
+rollout('v142', { fleet: 10_000, deploy, observe: metrics(0.005, 185) });
+console.log(batches.length, 'batches');          // 21: 1 + 2 + 8 + 10
+rollout('v143', { fleet: 10_000, deploy, observe: metrics(0.02, 190) });
+console.log(batches.at(-1));                      // [ 'previous', 100 ]
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="rollout.py"
+import math
+
+
+def pct(x):
+    return f"{x * 100:.2f}%"
+
+
+def judge(canary, baseline, min_requests=1_000, max_error_ratio=2, max_latency_ratio=1.2):
+    if canary["requests"] < min_requests:
+        return "wait", "not enough traffic yet"
+    c_err = canary["errors"] / canary["requests"]
+    b_err = max(baseline["errors"] / baseline["requests"], 0.001)  # floor: never divide by ~0
+    if c_err > b_err * max_error_ratio:
+        return "rollback", f"errors {pct(c_err)} vs {pct(b_err)}"
+    if canary["p99"] > baseline["p99"] * max_latency_ratio:
+        return "rollback", f"p99 {canary['p99']} vs {baseline['p99']} ms"
+    return "promote", "healthy"
+
+
+def rollout(version, fleet, deploy, observe, waves=(0.01, 0.1, 0.5, 1), batch=500):
+    """Deploy in waves, bake, compare the canary with a baseline, promote or roll back."""
+    updated = 0
+    for share in waves:
+        target = math.ceil(fleet * share)
+        while updated < target:                    # never more than `batch` hosts out at once
+            n = min(batch, target - updated)
+            deploy(version, n)
+            updated += n
+        verdict, why = "wait", ""
+        while verdict == "wait":                   # bake until there is enough evidence
+            verdict, why = judge(*observe(version, share))
+        print(f"{version} {share * 100:g}% ({updated} hosts): {verdict}, {why}")
+        if verdict == "rollback":
+            deploy("previous", updated)            # every updated host goes back
+            return False
+    return True
+
+
+def metrics(err_rate, p99):
+    # Simulated metrics after each bake: canary vs a 0.5%, 180 ms baseline.
+    def observe(version, share):
+        canary = {"requests": 200_000 * share, "errors": 200_000 * share * err_rate, "p99": p99}
+        baseline = {"requests": 200_000, "errors": 1_000, "p99": 180}
+        return canary, baseline
+    return observe
+
+
+batches = []
+deploy = lambda version, n: batches.append((version, n))
+rollout("v142", 10_000, deploy, metrics(0.005, 185))
+print(len(batches), "batches")                     # 21: 1 + 2 + 8 + 10
+rollout("v143", 10_000, deploy, metrics(0.02, 190))
+print(batches[-1])                                 # ('previous', 100)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="rollout.go"
+package deploy
+
+import (
+	"fmt"
+	"math"
+)
+
+type Stats struct {
+	Requests, Errors float64
+	P99              float64 // milliseconds
+}
+
+// Judge compares a canary with a baseline started at the same time.
+func Judge(canary, baseline Stats) (verdict, why string) {
+	const minRequests, maxErrorRatio, maxLatencyRatio = 1_000, 2.0, 1.2
+	if canary.Requests < minRequests {
+		return "wait", "not enough traffic yet"
+	}
+	cErr := canary.Errors / canary.Requests
+	bErr := math.Max(baseline.Errors/baseline.Requests, 0.001) // floor: never divide by ~0
+	if cErr > bErr*maxErrorRatio {
+		return "rollback", fmt.Sprintf("errors %.2f%% vs %.2f%%", cErr*100, bErr*100)
+	}
+	if canary.P99 > baseline.P99*maxLatencyRatio {
+		return "rollback", fmt.Sprintf("p99 %.0f vs %.0f ms", canary.P99, baseline.P99)
+	}
+	return "promote", "healthy"
+}
+
+// Rollout deploys in waves of batches, bakes, judges, and rolls back on a bad verdict.
+// For v142 (healthy) it promotes through all four waves in 21 batches;
+// for v143 (2% errors) it rolls back the first 100 hosts.
+func Rollout(version string, fleet int, deploy func(version string, n int),
+	observe func(version string, share float64) (canary, baseline Stats)) bool {
+	waves := []float64{0.01, 0.1, 0.5, 1}
+	const batch = 500 // never more than this many hosts out at once
+	updated := 0
+	for _, share := range waves {
+		target := int(math.Ceil(float64(fleet) * share))
+		for updated < target {
+			n := min(batch, target-updated)
+			deploy(version, n)
+			updated += n
+		}
+		verdict, why := "wait", ""
+		for verdict == "wait" { // bake until there is enough evidence
+			verdict, why = Judge(observe(version, share))
+		}
+		fmt.Printf("%s %g%% (%d hosts): %s, %s\n", version, share*100, updated, verdict, why)
+		if verdict == "rollback" {
+			deploy("previous", updated) // every updated host goes back
+			return false
+		}
+	}
+	return true
+}
+```
+
+</Tab>
+</Tabs>
+
+The healthy release went through all four waves in 21 batches (100 hosts, then 900 in two batches, 4,000 in eight, 5,000 in ten). The bad one, with four times the baseline error rate, was stopped at 100 hosts and only those hosts were rolled back. Production systems replace the fixed ratio with a statistical comparison over several metrics, and add business signals (checkouts per minute) next to errors and latency.
+
+## 7. Deep dives
+
+### Migrations that allow rollback
+
+A rollback only works if the old code can still run against the current database. Schema changes therefore follow **expand and contract** (also called parallel change): add the new column or table first and write to both; backfill; switch reads; and only in a later release, once no version that needs it can come back, remove the old one. Every step is compatible with the release before it. A destructive migration in the same release as the code that needs it is the classic way to make a rollback impossible.
+
+### Reproducible, trustworthy builds
+
+- **Build once, promote the artifact.** Never rebuild for production; the bytes tested in staging are the bytes deployed.
+- **Hermetic builds:** pinned dependencies (lock files, base images by digest), clean build containers, no network fetches of "latest".
+- **Provenance and signing:** record which source, builder and inputs produced the artifact, and sign it; the deploy controller refuses unsigned digests. The SLSA framework describes levels of this.
+
+### Keeping CI fast
+
+Cache dependencies and build layers between runs, split the test suite across runners, quarantine flaky tests rather than retrying them silently, and use a merge queue so that `main` is tested with each change on top of the changes merged just before it.
+
+### Guard rails
+
+- **One active deployment per service** (the partial unique index), and deploy freezes for risky periods, enforced by the API with `409`.
+- **Automatic rollback** on a failed gate, and a manual rollback button that is itself tested regularly.
+- **Config is code:** configuration changes go through the same pipeline, waves and gates, because they cause outages just as often.
+- **The deploy system's own availability:** it must work during an incident, so it cannot depend on the services it deploys.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Bad release | Errors on the canary | Gate compares with baseline; automatic rollback after 1% |
+| Bug only under full load | Canary looks healthy | More waves, longer bakes at 50%; watch saturation metrics |
+| Registry overloaded during a deploy | Hosts time out pulling | Layer caching, regional mirrors, P2P distribution |
+| Tag moved after testing | Untested bytes deployed | Deploy by digest only |
+| Destructive migration shipped | Rollback impossible | Expand and contract across releases |
+| Controller crashes mid-rollout | Fleet on mixed versions | State in the database; resume or roll back from the recorded wave |
+| Two deploys of one service | Hosts flip between versions | Partial unique index: one active deployment |
+| Forged webhook | Unwanted pipeline runs | Verify the HMAC signature before doing anything |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Describe the pipeline as "build once into an immutable artifact identified by its digest, then promote that same artifact through environments." Handle distribution with numbers: 5 TB per naive deploy, seconds with layer caching and mirrors. Then spend most of the time on the rollout: waves with a batch limit, a canary judged against a baseline started at the same time, a minimum sample before any verdict, and automatic rollback. Finish with expand-and-contract migrations, because a rollback you cannot perform is not a safety net.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why compare the canary with a fresh baseline group rather than with the rest of production?" options={["The baseline is cheaper to query", "Both start at the same moment, so restarts and cold caches affect both and any difference comes from the code", "Production metrics are not available during a deploy", "It halves the bake time"]} answer={1}>
+
+Freshly restarted hosts behave differently for a while: cold caches, JIT warm-up, new connections. Against long-running production hosts, a healthy canary can look worse and a subtly bad one can hide. A baseline running the old version, started at the same time and given the same share of traffic, cancels those effects.
+
+</MCQ>
+
+<MCQ q="Release N+1 renames the column email to email_address. How do you keep release N+1 safe to roll back?" options={["Rename the column in N+1's migration; roll back the migration if needed", "Add email_address, write both columns, backfill, switch reads, and drop email in a later release", "Deploy the code before running any migration", "Use blue-green so the old version still has its own database"]} answer={1}>
+
+This is expand and contract. Each step works with both the previous and the next version of the code, so any single release can be rolled back. A rename in place breaks the old code the moment it runs, and rolling back a migration after new data has been written is risky in itself.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="How long does it take to copy a 500 MB image to 10,000 hosts from one registry with 10 Gbit/s of egress, and how do you make it faster?">
+
+10,000 × 500 MB = 5 TB; at 1.25 GB/s that is 4,000 seconds, about 67 minutes. Copy only changed layers (say 50 MB: 400 seconds) and serve them from regional mirrors or peer to peer (about 40 seconds with ten mirrors).
+
+</Question>
+
+<Question q="Why deploy by digest instead of by tag?">
+
+A tag is a movable pointer: someone can push different bytes under the same tag. A digest is the hash of the content, so it always names exactly the bytes that were built and tested. Every environment and every wave runs the same artifact.
+
+</Question>
+
+<Question q="Why does the judge refuse to decide before the canary has served enough requests?">
+
+With few requests, the error rate is noise: one failure in 50 requests is 2%. A minimum sample (or a proper statistical test) avoids both rolling back good releases and promoting bad ones on luck.
+
+</Question>
+
+<Question q="What does maxUnavailable (the batch size) protect in a rolling deploy?">
+
+Capacity. Hosts being replaced serve no traffic, so replacing too many at once overloads the rest. Limiting the batch keeps enough healthy capacity serving throughout, at the cost of a longer rollout.
+
+</Question>
+
+<Question q="How do feature flags change the job of the deploy system?">
+
+They separate deploying code from releasing behaviour. Code can ship dark to the whole fleet and be enabled gradually per user or percentage; many bad behaviours are then turned off with a flag instead of a rollback. The deploy system still guards against crashes and performance regressions in the code itself.
+
+</Question>
+
+<Question q="Why must the deploy system not depend on the services it deploys?">
+
+It is the tool for shipping the fix during an outage. If it needs a service that is down (or the same database, or the same broken network path), you cannot deploy the fix when you need it most.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Build once; deploy the same immutable artifact everywhere, by digest.
+- Distribute layers, not whole images: caches, regional mirrors, peer to peer.
+- Roll out in waves with a batch limit; judge each wave against a fresh baseline with a minimum sample; roll back automatically.
+- Feature flags separate deploying from releasing.
+- Expand and contract keeps every release reversible.
+- One active deployment per service, an audit trail, and a deploy system that survives incidents.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Google SRE book: release engineering](https://sre.google/sre-book/release-engineering/): hermetic builds, branching and the release process at Google.
+- [Spinnaker: canary analysis best practices](https://spinnaker.io/docs/guides/user/canary/best-practices/): why to compare the canary with a baseline deployed at the same time.
+- [Martin Fowler: parallel change](https://martinfowler.com/bliki/ParallelChange.html): the expand-and-contract pattern for backward-compatible changes.
+- [GitHub Docs: validating webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries): checking `X-Hub-Signature-256`.
+- [SLSA](https://slsa.dev/): levels of supply-chain integrity for build provenance.
+
+</Reading>

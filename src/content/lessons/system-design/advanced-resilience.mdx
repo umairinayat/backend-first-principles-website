@@ -1,0 +1,676 @@
+---
+title: "Advanced: Coordination, Load and Failure"
+kind: concepts
+number: 13
+module: building-blocks
+summary: "Split brain and quorums, phi accrual failure detection, power-of-two-choices load balancing, backpressure, failover, batch and stream processing, and peer-to-peer systems."
+concepts:
+  - { id: "split-brain", title: "Split Brain and Quorums", type: interactive }
+  - { id: "phi-accrual", title: "Phi Accrual Failure Detection", type: interactive }
+  - { id: "power-of-two", title: "Power of Two Choices", type: interactive }
+  - { id: "backpressure", title: "Backpressure", type: interactive }
+  - { id: "failover", title: "Failover: Active-Passive vs Active-Active", type: flow }
+  - { id: "batch-stream", title: "Batch vs Stream Processing", type: flow }
+  - { id: "p2p", title: "Peer-to-Peer Architecture", type: flow }
+---
+
+<Outcomes>
+
+- Place quorum members so that one side of any partition can keep going, and fence the side that cannot.
+- Calculate when a phi accrual detector suspects a node, and tune it for a noisy network.
+- Explain why the better of two random servers balances load almost as well as global knowledge.
+- Apply backpressure with bounded buffers in Node.js, Python and Go, and choose between blocking and dropping.
+- Run a failover that cannot create two primaries, and explain what went wrong at GitHub in 2018.
+- Choose batch or stream processing by freshness, and recompute results by replaying a log.
+- Describe how BitTorrent finds peers and verifies pieces without trusting them.
+
+</Outcomes>
+
+## Split Brain and Quorums
+
+<Lead>If a cluster is cut in two and both halves elect a leader, both accept writes and the data diverges: split brain. Majority quorums prevent it because only one side can have a majority. Partition the cluster and write on both sides.</Lead>
+
+<Viz kind="splitbrain" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- A node may act as leader only while it can reach a majority (quorum).
+- With 2 nodes, a partition leaves each side with 1 of 2: not a majority, so either both stop or both continue (split brain).
+- Use an odd number of nodes, or a lightweight witness/tie-breaker in a third location.
+- Fencing tokens stop an old leader that has not noticed it was replaced.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Quorums guarantee a single writer.</Pro>
+  <Con>The minority side becomes unavailable for writes.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A database pair cannot settle a partition by itself. Each side sees only that the other has gone quiet, and "the other node crashed" looks exactly like "the link between us broke". Something outside the pair has to break the tie: a third vote.
+
+Most high-availability setups put that vote in a small consensus store. Patroni, a common PostgreSQL failover manager, keeps a **leader key** with a time-to-live in etcd, Consul or ZooKeeper. The primary renews the key on every loop. If it cannot reach the store, it cannot renew the key, so it demotes itself. When the key expires, a replica that can reach a majority of the store takes the key and promotes itself. The consensus store, not the databases, decides who leads.
+
+Put the three store members in three failure domains. With only two data centres, the third member, called a witness, can be a small VM in a third zone or cloud region. It holds no data.
+
+```arch title="Data centre 1 is cut off: the side with 2 of 3 votes takes over"
+p: Old primary [db] (DC 1: demotes itself) {err}
+e1: etcd 1 [server] (DC 1: no quorum)
+e2: etcd 2 [server] (DC 2)
+e3: etcd 3 [server] (DC 3: witness)
+r: New primary [db] (DC 2: promoted) {ok}
+p --> e1: cannot renew key
+e1 -x e2
+e1 -x e3
+e2 <-> e3: 2 of 3 votes
+r --> e2: takes the key
+```
+
+### Worked example: Patroni's timing rule
+
+Patroni's defaults are `ttl` = 30 s for the leader key, `loop_wait` = 10 s between checks, and `retry_timeout` = 10 s for store and database operations. Its documentation requires `loop_wait + 2 × retry_timeout ≤ ttl`, and the defaults meet it exactly: 10 + 2 × 10 = 30. The rule makes sure a primary that can no longer renew its key gives up before the key expires and a replica can take over. Shrinking `ttl` to 15 s without shrinking the other two breaks that guarantee: a replica could be promoted while the old primary still accepts writes.
+
+### What goes wrong
+
+- **Two nodes with automatic failover.** Each side of a partition sees the other as dead. Either both stop (no availability) or both promote (split brain). Add a third vote or fail over by hand.
+- **A witness next to one side.** A witness in data centre 1 dies with data centre 1, and then data centre 2 has only 1 of 3 votes.
+- **No fencing.** A primary that is merely slow, not dead, can wake up and accept writes. Fence it: revoke its access, power it off, or have storage reject its fencing token.
+
+<UseWhen>Any primary/standby database pair, cluster managers, lock services.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Two data centres alone cannot decide who is right; you need a third site or a witness.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Phi Accrual Failure Detection
+
+<Lead>Fixed timeouts are either too slow or too jumpy. The phi accrual detector learns the normal heartbeat rhythm and outputs a suspicion level (phi); a node is suspected when phi crosses a threshold. Add network jitter and stop the heartbeats.</Lead>
+
+<Viz kind="phi" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Record the intervals between recent heartbeats; estimate their mean and spread.
+- phi = −log₁₀(probability that a heartbeat would be this late), so phi 3 ≈ 0.1% chance, phi 8 ≈ one in 100 million.
+- Noisy networks automatically get more patience; steady ones detect failures faster.
+- Used by Cassandra and Akka.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Adapts to real network conditions; one tunable threshold.</Pro>
+  <Con>Still probabilistic: a long pause looks like a failure.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+The detector, from Hayashibara and colleagues (2004), keeps a sliding window of recent intervals between heartbeats: 1,000 samples in both Akka and Cassandra. It fits a distribution to them. When the next heartbeat is late, it asks how likely a gap this long would be. If F is the distribution's CDF and t is the time since the last heartbeat, `phi = −log10(1 − F(t))`. A phi of 8 means a gap this long would happen about once in 10⁸ heartbeats.
+
+Implementations differ in the distribution they assume:
+
+- **Akka** uses a normal distribution. It adds `acceptable-heartbeat-pause` (3 s by default) to the mean, and never lets the standard deviation drop below `min-std-deviation` (100 ms). Heartbeats go out every 1 s, and the threshold is 8. The docs suggest raising the threshold to 12 on platforms such as Amazon EC2.
+- **Cassandra** uses an exponential model, so phi grows in a straight line: `phi = t / mean interval / ln 10`. A node is convicted when phi passes `phi_convict_threshold`, 8 by default.
+
+```chart line x="seconds since the last heartbeat" title="Phi over time, heartbeats every 1 s with a 200 ms standard deviation (no pause allowance)"
+x: 1.0 1.2 1.4 1.6 1.8 2.0 2.2 2.4
+Normal model (Akka): 0.30 0.80 1.64 2.91 4.74 7.30 10.78 15.37 {err}
+Exponential model (Cassandra): 0.43 0.52 0.61 0.69 0.78 0.87 0.96 1.04
+```
+
+The normal model is steep: with steady heartbeats, a gap of a little over 2 s is already wildly unlikely. That is why Akka adds a pause allowance to the mean. The exponential model is gentle and reaches phi 8 only after 8 × ln 10 ≈ 18.4 mean intervals.
+
+### Worked example: when does Akka suspect a node?
+
+With Akka's defaults the effective mean is 1 s + 3 s = 4 s. If observed heartbeats have a 200 ms standard deviation, Akka's formula gives phi = 8 at about 5.05 s after the last heartbeat, and 12 at about 5.26 s. Without the 3 s allowance, phi would reach 8 at about 2.05 s, so a single 2-second GC pause would mark the node unreachable. On a very steady network, where the standard deviation sits at the 100 ms floor, suspicion comes at about 4.52 s.
+
+### What goes wrong
+
+- **Pauses on the monitoring side.** If the monitor itself stalls in GC, every node looks late at once. Watch for many nodes being suspected together.
+- **Heartbeats queued behind data.** Heartbeats on the same busy connection as bulk traffic arrive late under load, exactly when you least want false alarms. Send them on their own channel.
+- **Tuning the threshold instead of the cause.** Frequent false suspicions often come from CPU quotas, long GC pauses or overload. Akka's docs advise finding that cause before raising the pause allowance.
+
+<UseWhen>Cluster membership in environments with variable latency (cloud, cross-region).</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Compare with a fixed 3-second timeout: too short under jitter, too long on a quiet LAN.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Power of Two Choices
+
+<Lead>Picking a random server is simple but leaves some servers much busier than others. Picking two at random and sending the request to the less busy one almost matches a perfect global choice, without needing global state. Throw requests at servers under each strategy.</Lead>
+
+<Viz kind="p2c" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Random: with n requests on n servers (an average of 1 each), the busiest server gets about log n / log log n.
+- Two choices: the gap drops to roughly log log n, an exponential improvement.
+- Only two load samples are needed per decision, so it scales to many load balancers without coordination.
+- Used by Nginx (random two), Envoy (least request), HAProxy and many schedulers.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Near-optimal balance with tiny overhead.</Pro>
+  <Con>Needs reasonably fresh load information.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Throw n requests at n servers at random, and the busiest server gets about `ln n / ln ln n`. Let each request look at two random servers and pick the one with fewer requests, and the busiest gets about `ln ln n / ln 2` plus a constant. That is an exponential improvement from one extra sample (Azar, Broder, Karlin and Upfal; Mitzenmacher's thesis). A third choice helps much less than the second.
+
+The gap also stays small when servers are heavily loaded. With random placement, the busiest server's excess over the average keeps growing as more requests arrive. With two choices, the excess stays a small constant.
+
+Load balancers use **local** load: the number of requests this balancer currently has in flight to each server. Envoy's least-request policy, with equal weights, picks 2 random hosts and sends to the one with fewer active requests. NGINX has `random two`, whose default comparison is `least_conn`. Because each balancer looks at only two servers, it needs no shared state. It also avoids herding: if every balancer always picked the single least-loaded server, they would all send to the same one, while random pairs differ.
+
+```chart bar title="Busiest server when 1,000 requests land on 1,000 servers (mean of 200 seeded runs)"
+Random: 5.54 {err}
+Best of 2 random: 3.02 {ok}
+Best of 3 random: 2.33 {ok}
+```
+
+### Worked example: a heavily loaded cluster
+
+Put 10,000 requests on 100 servers, an average of 100 each, and repeat 200 times with a seeded simulation:
+
+| Strategy | Busiest server | Above average |
+| --- | --- | --- |
+| Random | 125.8 | +25.8 |
+| Best of 2 | 101.94 | +1.94 |
+| Best of 3 | 101.11 | +1.11 |
+
+In NGINX, this is a single directive:
+
+```nginx title="nginx.conf: pick two at random, send to the one with fewer connections"
+upstream backend {
+    random two least_conn;
+    server 10.0.0.1:8080;
+    server 10.0.0.2:8080;
+    server 10.0.0.3:8080;
+}
+```
+
+### What goes wrong
+
+- **New servers with zero load.** A fresh instance wins every comparison, gets flooded while its caches are cold, and slows down. Use slow start, which ramps up its share.
+- **Counting the wrong thing.** Open connections are a poor proxy when connections are long-lived and idle. Count in-flight requests.
+- **Unequal servers.** A 4-core and a 32-core machine are not interchangeable. Use weights, or compare in-flight requests relative to capacity.
+
+<UseWhen>Distributed load balancers, job schedulers, sharded caches.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention it when several load balancers each see only partial information.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Backpressure
+
+<Lead>When a producer is faster than a consumer, the difference piles up somewhere. An unbounded buffer grows until memory runs out; a bounded buffer either slows the producer (backpressure) or drops work. Make the producer faster than the consumer and pick a strategy.</Lead>
+
+<Viz kind="backpressure" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Bounded queues make overload visible instead of hiding it in memory.
+- Block or slow the producer (TCP flow control, reactive streams, Kafka consumer pull).
+- Drop or sample when freshness matters more than completeness (metrics, video frames).
+- Return 429/503 so upstream callers back off.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Protects memory and latency; failures become explicit.</Pro>
+  <Con>Upstream must handle being slowed or rejected.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Every pipeline has a slowest stage, and the rate difference piles up somewhere. You choose where: in memory until the process dies, in a bounded buffer that pushes back on the producer, or nowhere, by dropping or rejecting the excess.
+
+Many protocols build backpressure in. TCP's receive window tells the sender how many more bytes it may send. HTTP/2 and gRPC have per-stream flow-control windows. Kafka consumers pull at their own pace. The Reactive Streams specification makes demand explicit: a subscriber calls `request(n)`, and the publisher must never send more than the total requested.
+
+```sequence title="Reactive Streams: the subscriber asks for what it can handle"
+S: Subscriber [worker]
+P: Publisher [stream]
+S -> P: subscribe
+P --> S: onSubscribe
+S -> P: request(2)
+P --> S: onNext(event 1)
+P --> S: onNext(event 2)
+note over P: demand is 0: wait, buffer or drop
+S -> P: request(2)
+P --> S: onNext(event 3)
+```
+
+### Worked example: how long until memory runs out?
+
+A producer emits 12,000 events per second and the consumer handles 10,000. The extra 2,000 events per second, at 1 KB each, add 2 MB per second to an unbounded queue: 7.2 GB per hour. A container with 4 GB of memory dies after about 34 minutes, and every event still queued dies with it. With a bounded queue of 10,000 events, the queue fills in 5 seconds. After that the producer is held to 10,000 per second, or the excess is dropped or rejected, and the system says so at once.
+
+Each language has a built-in bounded buffer:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="pump.js"
+import { once } from 'node:events';
+
+// write() returns false once the buffer passes highWaterMark: stop and wait for 'drain'.
+export async function pump(events, writable) {
+  for await (const event of events) {
+    if (!writable.write(JSON.stringify(event) + '\n')) await once(writable, 'drain');
+  }
+  writable.end();
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="buffer.py"
+import asyncio
+
+queue: asyncio.Queue = asyncio.Queue(maxsize=10_000)  # maxsize=0 would mean unbounded
+
+async def produce(source):
+    async for event in source:
+        await queue.put(event)  # waits while the queue is full: backpressure
+
+def produce_or_drop(event) -> bool:
+    try:
+        queue.put_nowait(event)  # never waits
+        return True
+    except asyncio.QueueFull:
+        return False  # caller drops it, counts it, or returns 503
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="buffer.go"
+events := make(chan Event, 10000) // bounded buffer
+
+// Backpressure: the send blocks while the buffer is full.
+events <- e
+
+// Load shedding: drop instead of waiting.
+select {
+case events <- e:
+default:
+	dropped.Add(1) // an atomic.Int64 you export as a metric
+}
+```
+
+</Tab>
+</Tabs>
+
+### What goes wrong
+
+- **Ignoring the signal.** Node.js streams buffer without limit if you ignore the `false` returned by `write()`, and `asyncio.Queue()` with no `maxsize` is unbounded.
+- **Dropping silently.** Count every dropped or rejected item and alert on the rate. A silent drop is a data-loss bug.
+- **Rejecting without guidance.** A `503` without `Retry-After` invites instant retries, which add load. Tell callers when to come back, and make them back off.
+
+<UseWhen>Streaming pipelines, worker queues, logging agents, any producer–consumer pair.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Ask "what happens when the consumer is slower?" for every queue in a design.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/) · [Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Failover: Active-Passive vs Active-Active
+
+<Lead>Redundancy only helps if traffic moves when something fails. Active-passive keeps a standby ready to take over; active-active serves traffic from every copy all the time.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["vip","Virtual IP / DNS",390,50,"lb"],["a","Node A",200,200,"svc"],["b","Node B",580,200,"svc"],["hb","Heartbeat",390,200,"svc"],["st","Shared / replicated state",390,330,"db"]],"scenarios":[{"name":"Active-passive","steps":[["vip","a","all traffic","A is active; B is a hot standby."],["a","hb","heartbeat","","async"],["hb","b","A alive","","async"],["a","st","replicate","State replicates to B.","async"],["!","a","down","A fails; heartbeats stop."],["!","b","ok","B takes over the virtual IP (after a quorum check to avoid split brain)."],["vip","b","all traffic","Downtime = detection + takeover time; B’s capacity was idle until now.","ok"]]},{"name":"Active-active","steps":[["vip","a","50%","Both nodes serve traffic."],["vip","b","50%",""],["!","a","down","A fails."],["vip","b","100%","Traffic shifts immediately; B must have capacity for everything (plan for N+1).","ok"],["b","st","writes","Writes on both sides need conflict handling or partitioning.","async"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Active-passive: simpler data consistency; standby cost; failover time.
+- Active-active: no idle capacity, faster recovery; harder consistency.
+- Test failover regularly: untested failover usually fails.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Removes single points of failure.</Pro>
+  <Con>More infrastructure; failover logic is itself a source of outages.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A failover has four steps, and skipping any one causes trouble:
+
+1. **Detect.** Health checks or a failure detector decide the primary is gone. Require several failures in a row, so a blip does not trigger a failover.
+2. **Decide with a quorum.** Only a manager that can reach a majority may act. Otherwise two managers on two sides of a partition could each promote a node.
+3. **Fence the old primary.** Revoke its network access or credentials, power it off ("STONITH": shoot the other node in the head), or rely on fencing tokens. A slow primary is not a dead one.
+4. **Promote and redirect.** Promote the replica with the least replication lag. Patroni, for example, refuses replicas that lag by more than `maximum_lag_on_failover` bytes. Then move traffic with a virtual IP, a proxy or DNS.
+
+Active-active avoids promotion entirely, because every site already serves traffic. In exchange, each site must handle the full load after the other fails, and writes need either a partitioning scheme (each user's data has one home region) or a conflict rule.
+
+```sequence title="Active-passive failover done safely: fence first, then promote"
+M: Manager [monitor] (has quorum)
+O: Old primary [db]
+R: Replica [db]
+X: Proxy [lb]
+M -x O: health check
+note over M: 3 checks in a row failed
+M -> O: fence: revoke access
+M -> R: promote
+R --> M: primary, accepting writes {ok}
+M -> X: send writes to the new primary
+```
+
+### Worked example: Patroni's failover clock
+
+With Patroni's defaults, a primary that dies stops renewing its leader key, which expires within the 30 s `ttl`. Replicas notice on their next loop, at most 10 s (`loop_wait`) later, and the healthiest one takes the key and promotes itself. A primary crash therefore leads to a new primary in roughly 30 to 40 seconds, plus however long clients take to reconnect. Shrinking these numbers buys faster failover at the price of more false failovers during network blips.
+
+### What goes wrong
+
+- **Automatic failback.** Moving back the moment the old site returns doubles your failovers and risk. Fail back deliberately, after checking the data.
+- **Cached DNS.** Clients and resolvers that ignore a low TTL keep sending traffic to the old address for minutes.
+- **Active-active without spare capacity.** Two sites each running at 70% cannot absorb each other's load: the survivor would need 140%.
+
+<Callout kind="production" title="GitHub, October 2018: 43 seconds, 24 hours">
+
+A 43-second loss of connectivity between GitHub's East Coast hub and its primary data centre led its failover tool, Orchestrator, to promote database primaries on the West Coast. When the network came back, both coasts held writes the other did not have, so GitHub could not simply fail back. Restoring consistency kept the site degraded for 24 hours and 11 minutes. Fast automatic failover across regions turned a 43-second network blip into a day-long incident.
+
+</Callout>
+
+<UseWhen>Active-passive for databases; active-active for stateless tiers and multi-region reads.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Identify every single point of failure in your diagram, including the load balancer.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/) · [Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Batch vs Stream Processing
+
+<Lead>Batch processing runs over a bounded dataset on a schedule (MapReduce, Spark jobs); stream processing handles unbounded events continuously (Flink, Kafka Streams). Many platforms combine both.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["src","Events",100,190,"client"],["lake","Data lake (S3)",340,80,"db"],["job","Nightly Spark job",590,80,"svc"],["k","Kafka",340,300,"queue"],["fl","Flink job",590,300,"svc"],["out","Dashboards",760,190,"svc"]],"scenarios":[{"name":"Batch","steps":[["src","lake","files every hour","Collect a bounded set of data."],["job","lake","read all of yesterday","At 02:00, process everything at once: map, shuffle, reduce."],["job","out","daily report","High throughput and simple to recompute, but results are hours old.","ok"]]},{"name":"Stream","steps":[["src","k","event","Each event is published as it happens."],["k","fl","event","The stream job updates windowed aggregates continuously.","async"],["fl","out","updated count","Results within seconds; harder to get exactly right (late data, state).","ok"]]},{"name":"Lambda / Kappa","steps":[["src","k","event","Kappa: one streaming pipeline handles everything; reprocess by replaying the log."],["k","fl","live","","async"],["k","lake","archive","Lambda: a batch layer recomputes accurate results while a speed layer gives fresh approximations.","async"],["fl","out","fresh","","ok"],["job","out","corrected","","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Batch: bounded input, high throughput, simple retries (rerun the job).
+- Stream: unbounded input, low latency, needs state, windows and watermarks.
+- Kappa architecture replays a durable log to recompute.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Choose freshness or simplicity per use case.</Pro>
+  <Con>Two pipelines (Lambda) means duplicated logic.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+**Batch** jobs read a bounded input, such as yesterday's files, and write a complete output. MapReduce (Dean and Ghemawat, 2004) set the pattern. Map tasks turn input records into key-value pairs, a shuffle groups the pairs by key, and reduce tasks combine each group. A failed task is simply run again on the same input, so failures are cheap. Spark keeps the same idea and holds intermediate data in memory where it can.
+
+**Stream** jobs read an unbounded input and update results continuously. They must keep state (counts, windows, joins) and survive crashes. Flink does this with periodic checkpoints: a consistent snapshot of every operator's state, plus the input offsets it corresponds to. After a crash, the job restores the last checkpoint and rewinds its sources to the matching offsets.
+
+The **Lambda architecture** runs both: a batch layer for correct results and a speed layer for fresh ones, with the same logic written twice. The **Kappa architecture** keeps only the streaming pipeline. To change the logic, it replays the retained log into a new output:
+
+```arch title="Kappa reprocessing: replay the log into a new table, then switch reads"
+direction down
+log: Kafka topic [stream] (30 days retained)
+v1: Job v1 [worker] (live)
+v2: Job v2 [worker] (replaying from offset 0) {accent}
+t1: Table v1 [db] (serving)
+t2: Table v2 [db] (catching up) {warn}
+api: Query API [api]
+log -> v1
+log -> v2
+v1 -> t1
+v2 -> t2
+api -> t1: reads now
+api --> t2: switch when caught up
+```
+
+### Worked example: how fresh is the answer?
+
+Events land in hourly files, and a nightly job starts at 02:00 and runs for an hour. An event at 02:05 waits for the 03:00 file, misses tonight's run, and appears in tomorrow's output at about 03:00 the next day: roughly 25 hours later. A stream job with 10-second windows and a 3-second watermark bound publishes the same count about 13 seconds after the window ends. If the business question is "yesterday's revenue", the batch job is simpler and good enough. If it is "block this card now", only the stream works.
+
+### What goes wrong
+
+- **Two codebases that drift.** In Lambda, the batch and speed layers slowly disagree. Share the logic, or move to Kappa.
+- **Retention shorter than your reprocessing needs.** You can replay only what the log still holds. Keep enough history, or archive it to object storage.
+- **Non-idempotent sinks.** Restoring a checkpoint replays events since that checkpoint. Use transactional or idempotent writes, or results double-count.
+
+<UseWhen>Batch for reports, ML training, backfills; stream for alerts, fraud, live metrics.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Ask how fresh the result must be before choosing.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Peer-to-Peer Architecture
+
+<Lead>In peer-to-peer systems, every node is both client and server. Peers find each other and exchange pieces of data directly, so capacity grows with every new user. BitTorrent, IPFS and blockchains work this way.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["t","Tracker / DHT",390,50,"db"],["p1","Peer A (new)",140,200,"client"],["p2","Peer B",390,200,"client"],["p3","Peer C",640,200,"client"],["p4","Peer D",390,330,"client"]],"scenarios":[{"name":"Swarm download","steps":[["p1","t","who has file X?","A tracker or distributed hash table (DHT) lists peers holding pieces of the file."],["t","p1","B, C, D",""],["p2","p1","piece 1","Download different pieces from different peers in parallel.","async"],["p3","p1","piece 2","","async"],["p4","p1","piece 3","","async"],["p1","p4","piece 1","A immediately uploads pieces it already has to others.","ok"],["!","p3","down","C leaves; others still have its pieces."],["p2","p1","piece 4","Every piece is verified by hash before use.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Discovery: trackers or DHTs (Kademlia) map content to peers.
+- Content split into hashed pieces; rarest-first downloading keeps pieces available.
+- NAT traversal: STUN tells a peer its public address so peers can try to connect directly; when that fails, a TURN server relays the traffic. WebRTC uses both.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Scales with demand; no central bandwidth bill; resilient.</Pro>
+  <Con>Hard to control, secure and moderate; peers churn constantly.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+BitTorrent shows the main parts. A `.torrent` file (BEP 3) describes the content: its piece length, and a SHA-1 hash for every piece. Peers download pieces from each other and check each one against its hash, so a dishonest peer can waste bandwidth but cannot corrupt the file.
+
+To find peers, a client asks a tracker, or the distributed hash table (BEP 5). BitTorrent's DHT is based on Kademlia: nodes and content have IDs in the same space, and the distance between two IDs is their XOR. A node keeps "buckets" of up to 8 contacts for each distance range, knowing many close nodes and a few distant ones. A lookup asks the closest nodes it knows; each answer returns nodes closer to the target, until one returns peers. Each step at least halves the distance, so a lookup takes about log₂ n steps.
+
+```sequence title="A DHT lookup: each answer is closer to the target (BEP 5 get_peers, simplified)"
+A: New peer [client]
+N1: Node 1 [server] (far)
+N2: Node 2 [server] (closer)
+N3: Node 3 [server] (closest)
+A -> N1: get_peers(infohash)
+N1 --> A: nodes: N2
+A -> N2: get_peers(infohash)
+N2 --> A: nodes: N3
+A -> N3: get_peers(infohash)
+N3 --> A: values: peers B, C {ok}
+```
+
+Real clients query several nodes in parallel at each step.
+
+### Worked example: pieces and distances
+
+- **Pieces:** a 4 GiB file with 4 MiB pieces has 1,024 pieces. Each SHA-1 hash is 20 bytes, so the `.torrent` carries 1,024 × 20 = 20,480 bytes of hashes, about 20 KB, enough to verify 4 GiB from untrusted peers.
+- **XOR distance:** with 4-bit IDs and target `1011`, node `1001` is at distance `0010` (2), node `1110` at `0101` (5), and node `0011` at `1000` (8). The lookup goes to `1001` first.
+
+### What goes wrong
+
+- **NATs and firewalls.** Many peers cannot accept incoming connections. Direct connections need hole punching (STUN, ICE), and some network types need a TURN relay, which costs bandwidth.
+- **Churn.** Peers leave constantly, so rare pieces vanish with them. Clients fetch rarest pieces first to keep every piece in circulation.
+- **Sybil attacks.** Creating thousands of fake node IDs is cheap, and they can surround a target in the DHT. Verify content by hash, and never trust peer identity alone.
+
+<UseWhen>Large file distribution, live video (WebRTC mesh), decentralised storage.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Video calls use P2P (WebRTC) for small groups and an SFU server for larger ones.
+
+</Callout>
+
+<Related>[Ch. 2: What Is a Backend, and Why Do We Need One?](/backend/what-is-a-backend/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A PostgreSQL primary and replica sit in two data centres, with an etcd member in each and a third etcd member in a third site. Data centre 1, holding the primary, is cut off from both others. What happens?" options={["Both data centres keep a primary until the network heals", "The replica's side has 2 of 3 votes and takes over; the isolated primary cannot renew its leader key and demotes itself", "Nothing changes, because the primary is still running", "The witness becomes the primary"]} answer={1}>
+
+Only the side that reaches a majority of the consensus store can hold the leader key. The isolated primary fails to renew it and steps down, while the replica takes the key after it expires. The witness only votes; it holds no data.
+
+</MCQ>
+
+<MCQ q="A Cassandra node gossips with a peer about once a second. With the default phi_convict_threshold of 8, roughly how long must a peer stay silent before it is convicted?" options={["About 1 second", "About 3 seconds", "About 18 seconds", "About 8 minutes"]} answer={2}>
+
+Cassandra's exponential model gives phi = t / mean / ln 10, so phi reaches 8 at about 8 × 2.3 ≈ 18.4 mean intervals.
+
+</MCQ>
+
+<MCQ q="A producer writes 12,000 events/s of 1 KB each into an unbounded in-memory queue; the consumer handles 10,000/s. What happens?" options={["The queue stabilises at about 2,000 events", "Memory grows by about 2 MB per second until the process runs out", "The producer slows down automatically", "Throughput rises to 12,000/s"]} answer={1}>
+
+Nothing pushes back, so the 2,000-event-per-second difference accumulates: 7.2 GB per hour. Bound the queue to block, drop or reject instead.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why can't two nodes on their own decide safely who is primary during a partition?">
+
+Each sees only silence from the other, which looks the same whether the other node crashed or the link broke. Without a third vote, both must stop (no availability) or both may continue (split brain).
+
+</Question>
+
+<Question q="Why does Akka add acceptable-heartbeat-pause to the mean heartbeat interval?">
+
+With steady heartbeats, a normal distribution makes even a short gap look extremely unlikely: phi reaches 8 at about 2 seconds. Adding a 3-second allowance lets GC pauses and network blips pass without the node being marked unreachable.
+
+</Question>
+
+<Question q="Why do load balancers prefer the best of two random servers over the globally least-loaded server?">
+
+Two random samples give an exponentially smaller maximum load than one, and need no shared state. Always picking the single least-loaded server makes many balancers herd onto the same server, especially with stale load data.
+
+</Question>
+
+<Question q="What are the four steps of a safe failover, and which one prevents split brain?">
+
+Detect, decide with a quorum, fence the old primary, then promote and redirect. The quorum decision and the fencing together prevent two primaries.
+
+</Question>
+
+<Question q="How does the Kappa architecture change the logic of a streaming job without a batch layer?">
+
+It runs the new version of the job from the start of the retained log into a new output table, and switches reads to it once it has caught up with the live job.
+
+</Question>
+
+<Question q="How does a BitTorrent client avoid accepting corrupted data from a dishonest peer?">
+
+The torrent file lists a SHA-1 hash for every piece. The client hashes each downloaded piece and discards any piece that does not match, then fetches it from another peer.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Split brain is prevented by a majority vote held outside the database pair, plus fencing of the old leader; two sites need a third-site witness.
+- Phi accrual turns lateness into a probability; Akka adds a pause allowance, and Cassandra's linear model convicts after about 18 mean intervals.
+- The better of two random choices cuts the worst-case load exponentially compared with random placement, with no shared state.
+- Every buffer needs a bound and a policy: block, drop with a metric, or reject with Retry-After.
+- Failover is detect, decide with a quorum, fence, then promote; automatic cross-region failover can turn a blip into a long outage.
+- Choose batch or stream by required freshness; Kappa recomputes by replaying the log.
+- P2P systems trust hashes, not peers, and find content in about log₂ n DHT steps.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [Patroni: dynamic configuration settings](https://patroni.readthedocs.io/en/latest/dynamic_configuration.html): ttl, loop_wait, retry_timeout and the rule that connects them.
+- [The φ Accrual Failure Detector](https://dspace.jaist.ac.jp/dspace/bitstream/10119/4784/1/IS-RR-2004-010.pdf) by Hayashibara, Défago, Yared and Katayama.
+- [Akka: Phi Accrual Failure Detector](https://doc.akka.io/docs/akka/current/typed/failure-detector.html): defaults and tuning advice.
+- [The Power of Two Choices in Randomized Load Balancing](https://www.eecs.harvard.edu/~michaelm/postscripts/mythesis.pdf), Michael Mitzenmacher's thesis.
+- [Envoy: supported load balancers](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers): least request with two choices.
+- [Reactive Streams](https://www.reactive-streams.org/): the demand-based backpressure specification.
+- [October 21 post-incident analysis](https://github.blog/news-insights/company-news/oct21-post-incident-analysis/), GitHub.
+- [MapReduce: Simplified Data Processing on Large Clusters](https://research.google/pubs/mapreduce-simplified-data-processing-on-large-clusters/) by Jeffrey Dean and Sanjay Ghemawat.
+- [BEP 3: The BitTorrent Protocol Specification](https://www.bittorrent.org/beps/bep_0003.html) and [BEP 5: DHT Protocol](https://www.bittorrent.org/beps/bep_0005.html).
+
+</Reading>

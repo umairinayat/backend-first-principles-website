@@ -1,0 +1,567 @@
+---
+title: "Digital Wallet / UPI Payments (JazzCash, Easypaisa, UPI)"
+kind: case
+number: 41
+level: hard
+module: cases-hard
+summary: "Hold balances and move money between users instantly and exactly once: a double-entry ledger, idempotency keys, row locks in a fixed order, hot merchant accounts, cross-shard sagas, bank rails with unknown outcomes, and daily reconciliation."
+---
+
+A mobile wallet looks like a balance and a "send" button. Underneath, it is a ledger that must never create or destroy a single paisa, fed by phones on flaky networks that retry everything, and connected to banks and national payment rails (Raast in Pakistan, run by the State Bank; UPI in India, run by NPCI) that sometimes answer late, twice, or not at all. The interesting design work is making each movement of money happen exactly once and proving afterwards that it did.
+
+<Outcomes>
+
+- Model money as a double-entry ledger: postings that always sum to zero, with balances derived from them.
+- Make transfers exactly-once with idempotency keys, including the races between retries.
+- Lock accounts safely inside one database transaction, and handle hot merchant accounts.
+- Move money across shards and across banks with a saga, and treat "unknown" as a real outcome.
+- Reconcile the ledger against itself and against bank settlement files every day.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Top up from a bank account or card; withdraw to a bank account.
+- Send money to another user by phone number or QR code; pay merchants.
+- See the balance and a full transaction history.
+- Interoperate with banks over national instant-payment rails.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Never lose or create money.** Every movement balances.
+- **Exactly once:** a retried request never pays twice.
+- **Strong consistency** for balances; a user can never spend money twice.
+- **Auditable:** an append-only history kept for years; fixes are new entries, never edits.
+- About 2,000 transfers a second at peak; a P2P transfer completes in a second or two.
+
+</div>
+</Columns>
+
+Out of scope: customer onboarding and identity checks (KYC), card issuing, lending, foreign exchange, and the fraud models themselves (see the [fraud detection case](/system-design/cases/fraud-detection/)); we only call a risk check.
+
+## 2. Estimates
+
+One assumption: **50 million transfers a day**, with an evening peak of about 3.5 times the average.
+
+```text title="Back of the envelope (assumptions, rounded)"
+Transfers   50 M / 86,400 s                       ≈ 580 /s     (peak ≈ 2,000 /s)
+Postings    2 per transfer (more with fees)       = 100 M rows/day
+Ledger      100 M × ~150 bytes with indexes       ≈ 15 GB/day ≈ 5.5 TB/year
+Retention   10 years for regulators               ≈ 55 TB, append-only
+Idem keys   50 M/day × ~200 B (with response)     = 10 GB/day; kept 7 days ≈ 70 GB
+Hot payee   a utility collecting 10% of peak      = 200 credits/s on one account
+            × ~5 ms holding its row lock          = the row is locked 100% of the time
+```
+
+What the numbers say:
+
+1. **Throughput is ordinary.** 2,000 transactions a second, a few rows each, fits on a handful of sharded Postgres primaries. The difficulty is correctness, not scale.
+2. **Storage only grows.** Nothing is ever updated in place or deleted, so plan for partitioning by month and cold storage for old years from day one.
+3. **One hot account can be the bottleneck.** A big merchant receiving hundreds of payments a second serialises on its balance row. Section 6 fixes that without weakening correctness.
+
+## 3. API
+
+The transfer endpoint is the one that must be safe to retry. The client generates a fresh `Idempotency-Key` for each user intent (one tap of "Send") and reuses it for every retry of that intent:
+
+```wire http label="POST https://api.wallet.example/v1/transfers" dir="app → server" title="Send Rs 500 to Bob"
+POST /v1/transfers HTTP/1.1  # Create a transfer
+Host: api.wallet.example  # The API host
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # The sender, bound to this device
+Idempotency-Key: 5f0c8e1a-7d2b-4c3e-9f6a-1b2c3d4e5f60  # One per tap of Send; reused on retry
+Content-Type: application/json  # How to read the body
+Content-Length: 74  # ^
+  # Empty line: headers end
+{"from":"w_17","to":"w_42","amount":50000,"currency":"PKR","note":"lunch"}  # 50,000 paisa = Rs 500. Exactly 74 bytes
+```
+
+```wire http label="Response" dir="server → app" title="Created, and the same answer on every retry"
+HTTP/1.1 201 Created  # Money has moved
+Location: /v1/transfers/tr_9001  # The transfer resource
+Content-Type: application/json  # How to read the body
+Content-Length: 69  # ^
+  # Empty line: headers end
+{"id":"tr_9001","status":"completed","amount":50000,"currency":"PKR"}  # Exactly 69 bytes
+```
+
+Amounts are **integers in minor units** (paisa). Floating-point numbers cannot represent most decimal fractions exactly, and a ledger that is off by a fraction of a paisa a million times is off by real money.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/transfers` | Wallet to wallet, or to a merchant | `201` | `400` missing key or bad amount, `409` same key still in progress, `422` insufficient funds or key reused with a different body, `403` blocked by risk |
+| `POST /v1/topups` | Pull money in from a bank | `202` | completes when the bank confirms |
+| `POST /v1/withdrawals` | Push money out to a bank | `202` | `422` insufficient funds |
+| `GET /v1/wallets/{id}/balance` | Current balance | `200` | `403` |
+| `GET /v1/wallets/{id}/transactions?cursor=` | History, newest first | `200` | `400` bad cursor |
+| `POST /v1/webhooks/bank` | Bank callbacks | `200` | deduplicated by the bank's reference |
+
+The `409` and `422` cases follow the IETF draft for the `Idempotency-Key` header: a retry that arrives while the first request is still running gets `409`, and a key reused with a different body gets `422`. Top-ups and withdrawals answer `202 Accepted` because they finish only when a bank says so.
+
+## 4. Data model
+
+Money is never stored as "the balance column". It is stored as **postings**: signed entries, grouped into transactions, where each transaction's postings sum to zero. A balance is the sum of an account's postings, kept as a projection for speed.
+
+```sql title="ledger.sql (PostgreSQL, one shard)"
+CREATE TABLE accounts (
+  id        bigint  PRIMARY KEY,
+  owner_id  bigint,                          -- NULL for system accounts
+  kind      text    NOT NULL CHECK (kind IN ('wallet', 'merchant', 'fees', 'bank_settlement', 'clearing', 'suspense')),
+  currency  char(3) NOT NULL,
+  balance   bigint  NOT NULL DEFAULT 0,      -- minor units; a projection of postings
+  CHECK (kind NOT IN ('wallet', 'merchant') OR balance >= 0)   -- users can never go negative
+);
+
+CREATE TABLE transactions (
+  id               bigint PRIMARY KEY,
+  idempotency_key  text   NOT NULL UNIQUE,   -- the first insert wins; retries find it
+  request_hash     bytea  NOT NULL,          -- detects a key reused with a different body
+  kind             text   NOT NULL,          -- p2p, merchant, topup, withdrawal, fee, reversal
+  status           text   NOT NULL,
+  response         jsonb,                    -- replayed verbatim to retries
+  created_at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE postings (
+  txn_id      bigint NOT NULL REFERENCES transactions (id),
+  account_id  bigint NOT NULL REFERENCES accounts (id),
+  amount      bigint NOT NULL CHECK (amount <> 0),   -- negative: money leaves the account
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (txn_id, account_id)
+);
+CREATE INDEX postings_account_time ON postings (account_id, created_at DESC);   -- history pages
+-- Invariant, enforced by the transfer code and verified by reconciliation:
+-- for every txn_id, sum(amount) = 0; for every account, balance = sum of its postings.
+```
+
+**Shard by account.** An account's balance row, postings and history all live on one shard, so a transfer between two accounts on the same shard is a single local transaction. Accounts are placed by hashing the account ID; system accounts (fees, settlement, clearing) exist once per shard so that every shard can balance its own postings. Transfers between shards are the subject of section 6.
+
+## 5. Architecture
+
+```arch title="A wallet: one ledger, many edges"
+direction down
+app: Wallet app [mobile]
+gw: API gateway [gateway] (auth, device binding)
+svc: Transfer service × N [server] (stateless)
+risk: Risk checks [service] (limits, velocity)
+ledger: Ledger [db] (Postgres, sharded by account)
+events: Events [stream] (outbox → Kafka)
+notify: Notifications [chat] (push, SMS)
+rails: Bank rails [external] (Raast, IBFT)
+recon: Reconciliation [cron] (daily)
+app => gw {main}
+gw -> svc {main}
+svc -> risk
+svc -> ledger {main}
+svc -> rails
+ledger ~> events
+events ~> notify
+recon -> ledger
+```
+
+The transfer service is stateless; the ledger is the only place money lives. Events leave through a **transactional outbox**: the ledger transaction also inserts a row into an outbox table, and a relay publishes it to Kafka. A notification therefore can never announce a transfer that rolled back, and a committed transfer can never go unannounced. Press Play to watch a transfer and the end-of-day reconciliation:
+
+<Viz kind="flow" spec={{"nodes":[["a","Sender app",70,190,"client"],["api","Transfer API",270,190,"svc"],["idem","Idempotency store",270,40,"cache"],["led","Ledger (shard by account)",500,190,"db"],["fraud","Risk check",500,40,"svc"],["ev","Event log",700,190,"queue"],["b","Receiver app",700,330,"client"],["rec","Reconciliation",500,330,"svc"]],"scenarios":[{"name":"Send money","steps":[["a","api","POST /transfers (key K)",""],["api","idem","seen K?","A retry with the same key returns the stored result instead of paying twice."],["api","fraud","risk score","Velocity limits, device checks."],["api","led","BEGIN; debit A, credit B; COMMIT","Both entries in one transaction. If A and B are on different shards, use a saga or a transfer-processor with reserved funds."],["led","ev","TransferCompleted","","async"],["ev","b","push: received Rs 500","","ok"],["api","a","success","","ok"]]},{"name":"End-of-day reconcile","steps":[["rec","led","sum of entries","Ledger must net to zero; balances must equal entry sums."],["rec","ev","compare with bank settlement files","Mismatches are flagged for investigation.","ok"]]}]}} />
+
+### A transfer, step by step
+
+```sequence title="Same shard: one transaction, and retries are answered from it"
+A: Sender [mobile]
+T: Transfers [server]
+L: Ledger shard [db]
+K: Kafka [stream]
+A -> T: POST /v1/transfers
+    Idempotency-Key: 5f0c…
+T -> L: BEGIN; INSERT key
+alt key is new
+T -> L: lock, post, COMMIT
+L --> T: committed {ok}
+L ~> K: event (outbox)
+T --> A: 201 Created {ok}
+else retry of a finished request
+L --> T: stored response
+T --> A: same 201 {ok}
+end
+```
+
+The idempotency key is stored **in the same database and the same transaction** as the postings. If they lived in separate systems (a Redis "seen" set and a Postgres ledger), a crash between the two writes would either lose the record of a completed transfer, so a retry pays twice, or record a transfer that never committed.
+
+## 6. Deep dives
+
+### Double entry, and why balances are derived
+
+Every movement is written twice: money leaves one account and enters another, and the two postings sum to zero. That one rule gives three properties for free. **Conservation**: the sum of all postings in the system is always zero, so money cannot appear or vanish without a visible imbalance. **Auditability**: the history *is* the data; a balance is just a sum over it. **Safe corrections**: a mistake is fixed by a new reversing transaction, never by editing a row, so the record of what happened survives.
+
+The `balance` column is a projection, updated in the same transaction as the postings so that "do you have enough?" is one row read. If the projection and the sum of postings ever disagree, the postings win, and reconciliation raises an alarm.
+
+### The transfer, in SQL
+
+The database does most of the work. Claiming the idempotency key first means a concurrent retry blocks on the unique index until the first attempt commits, then finds the key and replays the stored response:
+
+```sql title="One P2P transfer on one shard"
+BEGIN;
+-- 1. Claim the key. A concurrent retry waits here, then fails on the unique index
+--    and reads the stored response instead. (Different request_hash: answer 422.)
+INSERT INTO transactions (id, idempotency_key, request_hash, kind, status)
+VALUES (9001, '5f0c8e1a-7d2b-4c3e-9f6a-1b2c3d4e5f60', '\x9ad1…', 'p2p', 'pending');
+
+-- 2. Lock both accounts in id order, so two opposite transfers cannot deadlock.
+SELECT id, balance FROM accounts WHERE id IN (17, 42) ORDER BY id FOR UPDATE;
+
+-- 3. Postings that sum to zero, the balance projection, and the outbox event: all or nothing.
+INSERT INTO postings (txn_id, account_id, amount) VALUES (9001, 17, -50000), (9001, 42, 50000);
+UPDATE accounts SET balance = balance - 50000 WHERE id = 17;   -- the CHECK rejects a negative wallet
+UPDATE accounts SET balance = balance + 50000 WHERE id = 42;
+INSERT INTO outbox (topic, payload) VALUES ('transfers', '{"id":"tr_9001","status":"completed"}');
+UPDATE transactions SET status = 'completed', response = '{"id":"tr_9001","status":"completed"}' WHERE id = 9001;
+COMMIT;
+```
+
+Locking in a fixed order matters: if Alice pays Bob while Bob pays Alice, and each transaction locks the sender first, each can hold one lock and wait for the other forever. Sorting by account ID gives every transaction the same order, so one simply waits for the other.
+
+The same logic in miniature, without a database: an append-only list of postings, a balance projection, and idempotency keys that return the stored answer to a retry and refuse a key reused with a different request.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="ledger.js"
+// Amounts are integers in minor units (paisa). Every transaction's postings sum to zero.
+export class Ledger {
+  constructor() {
+    this.postings = [];            // append-only: { txn, account, amount }; negative = money leaves
+    this.balances = new Map();     // a projection of the postings, updated with them
+    this.results = new Map();      // idempotency key -> { request, result }
+  }
+
+  balance(account) { return this.balances.get(account) ?? 0; }
+
+  transfer(key, { from, to, amount }) {
+    if (!Number.isInteger(amount) || amount <= 0 || from === to) return { status: 400 };  // not stored
+    const request = `${from}>${to}:${amount}`;
+    const seen = this.results.get(key);
+    if (seen) return seen.request === request ? seen.result : { status: 422, error: 'key reused' };
+
+    let result;
+    if (!from.startsWith('ext:') && this.balance(from) < amount) {
+      result = { status: 422, error: 'insufficient funds' };   // stored: a retry gets the same answer
+    } else {
+      const txn = `t${this.results.size + 1}`;
+      this.#post(txn, from, -amount);
+      this.#post(txn, to, amount);
+      result = { status: 201, txn };
+    }
+    this.results.set(key, { request, result });
+    return result;
+  }
+
+  #post(txn, account, amount) {
+    this.postings.push({ txn, account, amount });
+    this.balances.set(account, this.balance(account) + amount);
+  }
+
+  // What the nightly reconciliation checks.
+  check() {
+    const sum = this.postings.reduce((s, p) => s + p.amount, 0);
+    const derived = new Map();
+    for (const p of this.postings) derived.set(p.account, (derived.get(p.account) ?? 0) + p.amount);
+    const matches = [...this.balances].every(([a, b]) => derived.get(a) === b);
+    return { sumIsZero: sum === 0, balancesMatchPostings: matches };
+  }
+}
+
+const ledger = new Ledger();
+ledger.transfer('k1', { from: 'ext:bank', to: 'alice', amount: 100_000 });  // { status: 201, txn: 't1' }  top-up Rs 1,000
+ledger.transfer('k2', { from: 'alice', to: 'bob', amount: 50_000 });       // { status: 201, txn: 't2' }
+ledger.transfer('k2', { from: 'alice', to: 'bob', amount: 50_000 });       // { status: 201, txn: 't2' }  retry: no new postings
+ledger.transfer('k2', { from: 'alice', to: 'bob', amount: 70_000 });       // { status: 422, error: 'key reused' }
+ledger.transfer('k3', { from: 'alice', to: 'bob', amount: 70_000 });       // { status: 422, error: 'insufficient funds' }
+// balances: ext:bank -100000, alice 50000, bob 50000
+ledger.check();                                                            // { sumIsZero: true, balancesMatchPostings: true }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="ledger.py"
+from collections import defaultdict
+
+class Ledger:
+    """Amounts are integers in minor units (paisa). Every transaction's postings sum to zero."""
+
+    def __init__(self):
+        self.postings = []                     # append-only: (txn, account, amount); negative = money leaves
+        self.balances = defaultdict(int)       # a projection of the postings, updated with them
+        self.results = {}                      # idempotency key -> (request, result)
+
+    def transfer(self, key: str, frm: str, to: str, amount: int) -> dict:
+        if not isinstance(amount, int) or amount <= 0 or frm == to:
+            return {"status": 400}             # not stored
+        request = f"{frm}>{to}:{amount}"
+        if key in self.results:
+            seen_request, seen_result = self.results[key]
+            return seen_result if seen_request == request else {"status": 422, "error": "key reused"}
+
+        if not frm.startswith("ext:") and self.balances.get(frm, 0) < amount:
+            result = {"status": 422, "error": "insufficient funds"}   # stored: a retry gets the same answer
+        else:
+            txn = f"t{len(self.results) + 1}"
+            self._post(txn, frm, -amount)
+            self._post(txn, to, amount)
+            result = {"status": 201, "txn": txn}
+        self.results[key] = (request, result)
+        return result
+
+    def _post(self, txn, account, amount):
+        self.postings.append((txn, account, amount))
+        self.balances[account] += amount
+
+    def check(self) -> dict:
+        """What the nightly reconciliation checks."""
+        derived = defaultdict(int)
+        for _, account, amount in self.postings:
+            derived[account] += amount
+        return {"sum_is_zero": sum(a for _, _, a in self.postings) == 0,
+                "balances_match_postings": derived == self.balances}
+
+ledger = Ledger()
+ledger.transfer("k1", "ext:bank", "alice", 100_000)   # {'status': 201, 'txn': 't1'}  top-up Rs 1,000
+ledger.transfer("k2", "alice", "bob", 50_000)         # {'status': 201, 'txn': 't2'}
+ledger.transfer("k2", "alice", "bob", 50_000)         # {'status': 201, 'txn': 't2'}  retry: no new postings
+ledger.transfer("k2", "alice", "bob", 70_000)         # {'status': 422, 'error': 'key reused'}
+ledger.transfer("k3", "alice", "bob", 70_000)         # {'status': 422, 'error': 'insufficient funds'}
+ledger.check()                                        # {'sum_is_zero': True, 'balances_match_postings': True}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="ledger.go"
+package wallet
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Amounts are int64 minor units (paisa). Every transaction's postings sum to zero.
+type Posting struct {
+	Txn, Account string
+	Amount       int64 // negative = money leaves the account
+}
+
+type Result struct {
+	Status     int
+	Txn, Error string
+}
+
+type stored struct {
+	request string
+	result  Result
+}
+
+type Ledger struct {
+	Postings []Posting         // append-only
+	Balances map[string]int64  // a projection of the postings, updated with them
+	results  map[string]stored // idempotency key -> request and result
+}
+
+func NewLedger() *Ledger {
+	return &Ledger{Balances: map[string]int64{}, results: map[string]stored{}}
+}
+
+func (l *Ledger) Transfer(key, from, to string, amount int64) Result {
+	if amount <= 0 || from == to {
+		return Result{Status: 400} // not stored
+	}
+	request := fmt.Sprintf("%s>%s:%d", from, to, amount)
+	if seen, ok := l.results[key]; ok {
+		if seen.request == request {
+			return seen.result
+		}
+		return Result{Status: 422, Error: "key reused"}
+	}
+	var r Result
+	if !strings.HasPrefix(from, "ext:") && l.Balances[from] < amount {
+		r = Result{Status: 422, Error: "insufficient funds"} // stored: a retry gets the same answer
+	} else {
+		txn := fmt.Sprintf("t%d", len(l.results)+1)
+		l.post(txn, from, -amount)
+		l.post(txn, to, amount)
+		r = Result{Status: 201, Txn: txn}
+	}
+	l.results[key] = stored{request, r}
+	return r
+}
+
+func (l *Ledger) post(txn, account string, amount int64) {
+	l.Postings = append(l.Postings, Posting{txn, account, amount})
+	l.Balances[account] += amount
+}
+
+// Check is what the nightly reconciliation verifies.
+func (l *Ledger) Check() (sumIsZero, balancesMatch bool) {
+	var sum int64
+	derived := map[string]int64{}
+	for _, p := range l.Postings {
+		sum += p.Amount
+		derived[p.Account] += p.Amount
+	}
+	balancesMatch = len(derived) == len(l.Balances)
+	for a, b := range l.Balances {
+		if derived[a] != b {
+			balancesMatch = false
+		}
+	}
+	return sum == 0, balancesMatch
+}
+
+// Same sequence as the other tabs: t1, t2, t2 (retry), 422 key reused, 422 insufficient funds;
+// Check() returns true, true.
+```
+
+</Tab>
+</Tabs>
+
+Two policy choices are visible here. Validation failures (`400`) are not stored, so the client can fix the request and retry with the same key. Business outcomes, including "insufficient funds", are stored, so a retry gets the same answer even if money has arrived in the meantime; the user must tap Send again, which creates a new key and a new decision.
+
+### Hot merchant accounts
+
+A utility collecting bill payments might receive 200 payments a second, and every one of them locks the same balance row. The trick is that **credits do not need the lock**: no amount of incoming money can make a balance negative, so a credit can be appended as a posting without reading or locking the balance. Two common designs build on that:
+
+- **Deferred balance updates.** Credits to a hot account append postings only; a background job folds them into the balance projection every second. Debits (refunds, payouts) still lock the row and read balance plus unfolded credits.
+- **Sub-accounts.** Split the merchant into, say, 16 ledger accounts and credit a random one. Payouts sweep them. Each sub-account sees one sixteenth of the contention.
+
+Both keep every posting and every invariant; they only change *when* the projection catches up.
+
+### Transfers across shards
+
+If Alice and Bob live on different shards, one local transaction cannot cover both. A distributed transaction (two-phase commit) would work but couples the two shards' availability and holds locks across a network round trip. Wallets usually run a **saga**: a sequence of local transactions, each idempotent and keyed by the transfer ID, with a compensating step if a later one cannot succeed. Money in flight sits in a **clearing account** on each shard, so every local transaction still balances:
+
+```state title="A cross-shard transfer as a saga"
+direction down
+s: start [start]
+created: Created
+debited: Debited on shard A {warn}
+completed: Completed {ok}
+reversing: Reversing {warn}
+rejected: Rejected {err}
+refunded: Refunded {err}
+s -> created
+created -> debited: A → clearing (shard A)
+created -> rejected: insufficient funds
+debited -> completed: clearing → B (shard B)
+debited -> reversing: B closed or frozen
+reversing -> refunded: clearing → A (shard A)
+```
+
+A transfer processor drives each transfer through these states, recording every step, and resumes after a crash from the last recorded state. Because each step is idempotent, running a step twice is harmless. At the end of the day the clearing accounts across all shards must net to zero: a non-zero total is a stuck or half-finished transfer, and reconciliation reports it.
+
+### Banks, rails and the unknown outcome
+
+Top-ups and withdrawals cross into systems you do not control. The hard case is the **timeout**: you asked the rail to push Rs 10,000 to a bank account, and no answer came. The money may or may not have moved. Treating a timeout as failure and refunding the user risks paying twice; treating it as success risks losing their money. The honest answer is a third state, `unknown`, resolved by asking the rail for the status of that reference until it answers, while the funds stay in a suspense account. Bank callbacks are deduplicated by the bank's own reference number, because they too arrive twice.
+
+### Reconciliation
+
+Every night, three checks run:
+
+1. **Internal:** all postings sum to zero; every balance equals the sum of its postings; clearing accounts net to zero.
+2. **External:** each settlement account's movements match the bank's or rail's settlement file, line by line, by reference.
+3. **Breaks:** anything that does not match goes to a queue for people to investigate, and every fix is a new, reviewed ledger transaction.
+
+Reconciliation is not an extra; it is how you *know* the system kept its promises, and regulators will ask to see it.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Client retries after a timeout | Possible double payment | Idempotency key stored in the same transaction as the postings |
+| Two retries race | Both try to execute | Unique index on the key: one commits, the other waits and replays its response |
+| Shard primary fails mid-transfer | Transaction rolls back | Synchronous replica, failover; the client retry with the same key succeeds once |
+| Saga processor crashes between steps | Money sits in clearing | Resume from the recorded state; steps are idempotent; nightly check on clearing balances |
+| Rail times out | Outcome unknown | `unknown` state, status inquiry by reference, funds in suspense, never guess |
+| Hot merchant | Lock contention, slow payments | Lock-free credits, deferred projection, or sub-accounts |
+| Bug posts a wrong amount | Customer balance wrong | Reversal transaction plus a correct one; history shows all three |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the ledger, not the API: "Money is postings that sum to zero; balances are derived." Then make a transfer exactly-once: an idempotency key in the same database transaction as the postings, a unique index to settle races, locks taken in account-ID order. Explain sharding by account, sagas with clearing accounts for cross-shard transfers, and the timeout that leaves an outcome unknown. Finish with reconciliation. Interviewers listen for integers instead of floats, for "never update, always append", and for what happens when a bank does not answer.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A client sends a transfer, times out, and retries with the same Idempotency-Key while the first attempt is still running. What should the second request get?" options={["A second transfer, because it is a new HTTP request", "409 Conflict (or a wait), then the first attempt's stored response once it finishes", "500 Internal Server Error", "422, because the key was already used"]} answer={1}>
+
+Same key, same body, still in progress: the server must not start a second transfer. The IETF draft suggests `409`; the SQL design above simply blocks on the unique index until the first commits, then replays its response. `422` is for a key reused with a different body.
+
+</MCQ>
+
+<MCQ q="Why lock the two accounts in ascending ID order inside a transfer?" options={["Postgres requires it", "So that opposite transfers between the same two accounts cannot deadlock", "To make the balance check faster", "To make the transfer idempotent"]} answer={1}>
+
+If A→B locks A then B while B→A locks B then A, each can hold one lock and wait for the other forever. A global order means both try the lower ID first; one waits briefly and then proceeds.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why store postings rather than just updating a balance column?">
+
+Postings are an append-only history that sums to zero, so money cannot appear or disappear unnoticed, every balance can be recomputed and audited, and mistakes are fixed by new reversing entries instead of edits that erase what happened.
+
+</Question>
+
+<Question q="Why must the idempotency key live in the same database transaction as the postings?">
+
+Otherwise a crash between the two writes leaves them inconsistent: the key is recorded but the money did not move, or the money moved but the key is missing, so a retry pays again. One transaction makes both happen or neither.
+
+</Question>
+
+<Question q="How can a merchant receive hundreds of payments a second without locking its balance row each time?">
+
+Credits cannot make a balance negative, so they can be appended as postings without a balance check or row lock, and the balance projection is updated in batches. Alternatively, spread credits across several sub-accounts.
+
+</Question>
+
+<Question q="A withdrawal request to the bank rail times out. What is the correct state?">
+
+Unknown. Do not refund and do not mark it complete. Keep the funds in a suspense account and query the rail by reference until it gives a definite answer; then post the final transaction.
+
+</Question>
+
+<Question q="What does the nightly reconciliation check?">
+
+That all postings sum to zero, that each balance equals the sum of its postings, that clearing accounts net to zero (no stuck cross-shard transfers), and that settlement accounts match the banks' settlement files line by line.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Money is postings that sum to zero; balances are a derived projection.
+- Integers in minor units, never floats.
+- Idempotency key + postings + outbox event in one transaction; a unique index settles races.
+- Lock accounts in a fixed order; credits to hot accounts need no lock.
+- Cross-shard and cross-bank movements are sagas through clearing and suspense accounts.
+- Timeouts produce "unknown", not "failed".
+- Reconcile every day, internally and against the banks.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Designing robust and predictable APIs with idempotency (Stripe)](https://stripe.com/blog/idempotency): idempotency keys in practice.
+- [The Idempotency-Key HTTP header field (IETF draft)](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/): the `409` and `422` semantics used above.
+- [Accounting for developers, part I (Modern Treasury)](https://www.moderntreasury.com/journal/accounting-for-developers-part-i): double-entry bookkeeping explained for engineers.
+- [PostgreSQL: explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html): row locks, `FOR UPDATE` and deadlocks.
+- [Pattern: Saga](https://microservices.io/patterns/data/saga.html) and [Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html): coordinating local transactions and publishing events reliably.
+
+</Reading>

@@ -1,0 +1,599 @@
+---
+title: "Proximity Service (Yelp / Nearby Places)"
+kind: case
+number: 13
+level: medium
+module: cases-medium
+summary: "Find the cafes within 500 m of a user among 200 million businesses in under 100 ms: estimates, API, schema, geohash cells and their neighbours, quadtrees, an in-memory index and ranking."
+---
+
+"Coffee near me" is a search where the most important filter is a circle on a map. A database can find rows by an exact key or a range of one column, but "within 500 metres of this point" is a range in two dimensions at once. The whole case is about turning that two-dimensional question into a few one-dimensional range scans, and about the cities, deserts and cell edges that make the obvious version wrong.
+
+<Outcomes>
+
+- Size the geo index from the number of businesses and show that it fits in memory.
+- Encode locations as geohashes, pick a precision from the search radius, and explain why the eight neighbouring cells are needed.
+- Compare geohash, quadtree, S2 and H3, and PostGIS, and say when each fits.
+- Separate the read path (an in-memory index, replicated) from the write path (a database, rebuilt into the index every few minutes).
+- Handle dense city centres, empty rural areas and the edges of cells.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Search businesses within a radius of a point, filtered by category, "open now" and rating.
+- View a business's details and reviews.
+- Owners add and edit their listings.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Searches return in **under 100 ms** at p99.
+- Read-heavy: searches outnumber edits thousands to one, and **an edit may take minutes** to appear.
+- Global coverage with very uneven density: a city block may hold more businesses than a whole rural district.
+
+</div>
+</Columns>
+
+Out of scope: maps and routing (see [Google Maps](/system-design/cases/google-maps/)), live moving objects such as drivers (see [ride sharing](/system-design/cases/ride-sharing/)), the review system itself, and full-text search over business names beyond a simple filter.
+
+## 2. Estimates
+
+Assumptions, rounded:
+
+```text title="Back of the envelope"
+Assume    200 M businesses; 100 M daily users who search 4 times a day
+
+Searches  100 M × 4 ÷ 86,400 s                        ≈ 5,000 /s   (peak ×5 ≈ 25,000 /s)
+Edits     1% of businesses change a day: 2 M ÷ 86,400  ≈ 25 /s
+Index     200 M × 24 bytes (ID 8, geohash 8, lat+lng 8) ≈ 5 GB, about 10 GB with overhead
+Details   200 M × 2 KB                                 ≈ 400 GB in the database
+Overscan  9 precision-6 cells near Karachi ≈ 6.1 km²
+          a 500 m circle ≈ 0.79 km²                     → about 13% of candidates survive
+```
+
+What the numbers say:
+
+1. **The index fits in one machine's memory.** Ten gigabytes is small. There is no need to shard the search index by geography; give every search server a full copy and scale by adding replicas.
+2. **Writes are negligible.** 25 edits a second can go to an ordinary database. The index does not need to be updated in place; rebuilding it every few minutes meets the requirement.
+3. **Cells overscan.** A 3 × 3 block of cells is about eight times the area of the circle, so most candidates are thrown away by the exact distance check. That is fine for a few hundred candidates and a problem for a hundred thousand, which is the dense-city problem in section 7.
+
+## 3. API
+
+Search is a `GET` with the point, the radius and filters in the query string, so it can be logged, retried and cached like any other read:
+
+```wire http label="GET https://api.example.com/v1/search?lat=24.8607&lng=67.0011&radius=500&category=cafe" dir="server → client" title="Nearby search: two results, nearest first"
+HTTP/1.1 200 OK  # Results for one point and radius
+Content-Type: application/json  # How to read the body
+Cache-Control: private, max-age=60  # A user's own location: no shared caches
+Content-Length: 207  # ^
+  # Empty line: headers end
+{"results":[  # Ranked by distance, rating and opening hours
+ {"id":"b_7Qm2","name":"Chai Khana","distanceM":298,"rating":4.6,"openNow":true},  # ^
+ {"id":"b_k81Z","name":"Bun Kabab Corner","distanceM":317,"rating":4.3,"openNow":false}],  # ^
+ "nextPageToken":null}  # 207 bytes in all
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/search?lat=&lng=&radius=&category=&openNow=` | Nearby search | `200` | `400` bad coordinates, radius above the maximum |
+| `GET /v1/businesses/{id}` | Details (cacheable) | `200` | `404` |
+| `GET /v1/businesses/{id}/reviews?cursor=` | Reviews, paginated | `200` | `404` |
+| `POST /v1/businesses` | Owner creates a listing | `201` | `400`, `409` duplicate address |
+| `PATCH /v1/businesses/{id}` | Owner edits a listing | `200` | `403` not the owner, `404` |
+
+Cap the radius (say 50 km). An unbounded radius turns one request into a scan of a continent.
+
+## 4. Data model
+
+The database is the source of truth; the search index is derived from it.
+
+```sql title="schema.sql"
+CREATE TABLE businesses (
+  id           bigint PRIMARY KEY,
+  owner_id     bigint NOT NULL,
+  name         text   NOT NULL,
+  category     text   NOT NULL,                -- 'cafe', 'pharmacy', …
+  lat          double precision NOT NULL CHECK (lat BETWEEN -90 AND 90),
+  lng          double precision NOT NULL CHECK (lng BETWEEN -180 AND 180),
+  geohash      text COLLATE "C" NOT NULL,      -- 9 characters (about 5 m cells), computed on write
+  rating       numeric(2,1),
+  review_count int    NOT NULL DEFAULT 0,
+  hours        jsonb,                          -- opening hours, for "open now"
+  updated_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- "Cafes in cell tkrtkt" becomes one B-tree range scan:
+--   WHERE category = 'cafe' AND geohash >= 'tkrtkt' AND geohash < 'tkrtku'
+CREATE INDEX businesses_geo ON businesses (category, geohash);
+```
+
+Why this works: a geohash is a string in which **every prefix is a bigger cell that contains the smaller ones**. All businesses inside cell `tkrtkt` have hashes starting with `tkrtkt`, so they sit next to each other in any sorted structure: a B-tree, a sorted array in memory, or a Redis sorted set (Redis's own `GEOADD` stores members in a sorted set, scored by a geohash). The `C` collation makes the sort order plain byte order, which is what the prefix range needs. Putting `category` first in the index means a search for cafes never reads the pharmacies in the same cells.
+
+The search servers do not query this table on every request. An index builder reads it (or its change stream) and writes a compact snapshot: `(geohash, id, lat, lng, category)` sorted by geohash, about 10 GB, which every search server loads into memory.
+
+## 5. Architecture
+
+```arch title="Proximity service: searches from memory, edits through the database"
+direction down
+user: User [mobile]
+owner: Owner [browser]
+search: Search service × N [server] (geo index in RAM)
+biz: Business service [service]
+cache: Details cache [cache] (Redis)
+db: Businesses DB [db] (primary + replicas)
+build: Index builder [worker] (every few minutes)
+user -> search: GET /search {main}
+owner -> biz: PATCH /businesses
+search -> biz: details, top 20 {main}
+biz -> cache: 1. MGET
+biz -> db: 2. on a miss
+db ~> build: changes
+build ~> search: new snapshot
+```
+
+Searches never touch the primary database: candidates come from the in-memory index, and details for the top results come from a cache backed by read replicas. Owner edits go to the primary, and the index builder publishes a fresh snapshot every few minutes; search servers swap it in atomically. That is the "edits can take minutes" requirement turned into an architecture.
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,190,"client"],["lb","Load balancer",240,190,"lb"],["ls","Location service",430,120],["geo","Geo index (geohash)",650,60,"cache"],["bs","Business service",430,300],["db","Business DB + replicas",650,300,"db"]],"scenarios":[{"name":"Nearby search","steps":[["u","lb","cafes within 500 m",""],["lb","ls","search",""],["ls","geo","cell + 8 neighbours (precision 6)","Pick a geohash precision matching the radius; include neighbouring cells to avoid edge misses."],["geo","ls","120 candidate IDs",""],["ls","bs","details for top 20","Filter by exact distance, then rank by distance, rating and relevance."],["bs","db","cached lookup",""],["ls","u","results","","ok"]]}]}} />
+
+### One search, step by step
+
+```sequence title="Cafes within 500 m: nine cells, an exact filter, then details"
+U: App [mobile]
+S: Search [server] (index in RAM)
+B: Businesses [service]
+C: Details cache [cache]
+U -> S: GET /v1/search?…
+note over S: 500 m → precision 6, 9 cells
+note over S: 9 range scans: 140 candidates
+note over S: Haversine: 38 within 500 m
+S -> B: top 20 details
+B -> C: MGET 20 keys
+C --> B: 19 hits, 1 miss
+B --> S: names, ratings, hours
+note over S: Rank, apply "open now"
+S --> U: 200 OK, 20 results {ok}
+```
+
+Everything before the first network call happens in the search server's memory, in well under a millisecond. The request's latency is dominated by the details lookup, which is why it is a single batched `MGET` rather than twenty calls.
+
+## 6. Finding what is near
+
+This is the heart of the case: how to make "near this point" an indexed lookup.
+
+### Geohash
+
+A geohash halves the world again and again, alternating between longitude and latitude, and writes down which half the point is in: one bit per halving, five bits per base32 character. Each extra character divides the cell into 32 smaller ones. Cell sizes at the equator (cells narrow towards the poles):
+
+| Length | Cell width × height | Good for a radius of |
+| --- | --- | --- |
+| 4 | 39 km × 19.5 km | 10–20 km |
+| 5 | 4.9 km × 4.9 km | 2–5 km |
+| 6 | 1.2 km × 0.6 km | up to 600 m |
+| 7 | 153 m × 153 m | up to 150 m |
+
+To search, pick the **smallest cell that is at least as large as the radius**, then scan that cell **and its eight neighbours**. The neighbours are not optional: a user standing at the edge of a cell has businesses 50 metres away that live in the next cell, under a completely different prefix. With cells at least as large as the radius, the 3 × 3 block always contains the whole circle. Finally, compute the exact distance for every candidate and drop those outside the circle.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="geo.js"
+const BASE32 = '0123456789bcdefghjkmnpqrstuvwxyz';
+const M_PER_DEG = 111_320;   // metres per degree of latitude, near enough
+
+export function encode(lat, lng, precision) {
+  let latLo = -90, latHi = 90, lngLo = -180, lngHi = 180;
+  let hash = '', bits = 0, ch = 0, even = true;     // even bits split longitude
+  while (hash.length < precision) {
+    if (even) {
+      const mid = (lngLo + lngHi) / 2;
+      if (lng >= mid) { ch = ch * 2 + 1; lngLo = mid; } else { ch *= 2; lngHi = mid; }
+    } else {
+      const mid = (latLo + latHi) / 2;
+      if (lat >= mid) { ch = ch * 2 + 1; latLo = mid; } else { ch *= 2; latHi = mid; }
+    }
+    even = !even;
+    if (++bits === 5) { hash += BASE32[ch]; bits = 0; ch = 0; }
+  }
+  return hash;
+}
+
+// Cell size in degrees: 5 bits per character, longitude gets the odd bit.
+function cellDeg(p) {
+  return { dLat: 180 / 2 ** Math.floor(5 * p / 2), dLng: 360 / 2 ** Math.ceil(5 * p / 2) };
+}
+
+// The smallest cells for which the 3 × 3 block around the point covers the circle.
+export function precisionFor(radiusM, lat) {
+  for (let p = 9; p > 1; p--) {
+    const { dLat, dLng } = cellDeg(p);
+    const wM = dLng * M_PER_DEG * Math.cos(lat * Math.PI / 180);
+    if (dLat * M_PER_DEG >= radiusM && wM >= radiusM) return p;
+  }
+  return 1;
+}
+
+export function nineCells(lat, lng, p) {
+  const { dLat, dLng } = cellDeg(p), cells = new Set();
+  for (const i of [-1, 0, 1]) for (const j of [-1, 0, 1]) {
+    const la = Math.max(-89.9999, Math.min(89.9999, lat + i * dLat));
+    const ln = ((lng + j * dLng + 540) % 360) - 180; // wrap at ±180°
+    cells.add(encode(la, ln, p));
+  }
+  return [...cells];
+}
+
+export function distanceM(a, b) {                     // haversine
+  const R = 6_371_000, rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad, dLng = (b.lng - a.lng) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+const lowerBound = (arr, key) => {                    // first index with arr[i][0] >= key
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid][0] < key) lo = mid + 1; else hi = mid; }
+  return lo;
+};
+
+// index: [geohash, business] pairs sorted by geohash, like a B-tree index on that column
+export function search(index, lat, lng, radiusM, limit = 20) {
+  const hits = [];
+  let scanned = 0;
+  for (const cell of nineCells(lat, lng, precisionFor(radiusM, lat))) {
+    for (let i = lowerBound(index, cell); i < index.length && index[i][0].startsWith(cell); i++) {
+      const b = index[i][1], d = distanceM({ lat, lng }, b);
+      scanned++;
+      if (d <= radiusM) hits.push({ name: b.name, metres: Math.round(d) });
+    }
+  }
+  return { scanned, hits: hits.sort((x, y) => x.metres - y.metres).slice(0, limit) };
+}
+
+// encode(24.8607, 67.0011, 6) === 'tkrtkt'; precisionFor(500, 24.8607) === 6
+// With four cafes indexed, search(index, 24.8607, 67.0011, 500) returns
+// { scanned: 3, hits: [ { name: 'Chai Khana', metres: 298 }, { name: 'Bun Kabab Corner', metres: 317 } ] }
+// The third candidate, 657 m away, was in a neighbouring cell but outside the circle.
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="geo.py"
+import math
+from bisect import bisect_left
+
+BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz"
+M_PER_DEG = 111_320   # metres per degree of latitude, near enough
+
+def encode(lat: float, lng: float, precision: int) -> str:
+    lat_lo, lat_hi, lng_lo, lng_hi = -90.0, 90.0, -180.0, 180.0
+    out, bits, ch, even = [], 0, 0, True          # even bits split longitude
+    while len(out) < precision:
+        if even:
+            mid = (lng_lo + lng_hi) / 2
+            if lng >= mid: ch, lng_lo = ch * 2 + 1, mid
+            else:          ch, lng_hi = ch * 2, mid
+        else:
+            mid = (lat_lo + lat_hi) / 2
+            if lat >= mid: ch, lat_lo = ch * 2 + 1, mid
+            else:          ch, lat_hi = ch * 2, mid
+        even = not even
+        bits += 1
+        if bits == 5:
+            out.append(BASE32[ch]); bits, ch = 0, 0
+    return "".join(out)
+
+def cell_deg(p: int) -> tuple[float, float]:
+    """Cell size in degrees: 5 bits per character, longitude gets the odd bit."""
+    return 180 / 2 ** (5 * p // 2), 360 / 2 ** math.ceil(5 * p / 2)
+
+def precision_for(radius_m: float, lat: float) -> int:
+    """The smallest cells for which the 3 x 3 block around the point covers the circle."""
+    for p in range(9, 1, -1):
+        d_lat, d_lng = cell_deg(p)
+        w_m = d_lng * M_PER_DEG * math.cos(math.radians(lat))
+        if d_lat * M_PER_DEG >= radius_m and w_m >= radius_m:
+            return p
+    return 1
+
+def nine_cells(lat: float, lng: float, p: int) -> list[str]:
+    d_lat, d_lng = cell_deg(p)
+    cells = []
+    for i in (-1, 0, 1):
+        for j in (-1, 0, 1):
+            la = max(-89.9999, min(89.9999, lat + i * d_lat))
+            ln = (lng + j * d_lng + 540) % 360 - 180          # wrap at ±180°
+            h = encode(la, ln, p)
+            if h not in cells:
+                cells.append(h)
+    return cells
+
+def distance_m(lat1, lng1, lat2, lng2) -> float:              # haversine
+    r = 6_371_000
+    d_lat, d_lng = math.radians(lat2 - lat1), math.radians(lng2 - lng1)
+    h = (math.sin(d_lat / 2) ** 2
+         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(d_lng / 2) ** 2)
+    return 2 * r * math.asin(math.sqrt(h))
+
+def search(index, lat, lng, radius_m, limit=20):
+    """index: (geohash, business) pairs sorted by geohash, like a B-tree index on that column."""
+    keys = [h for h, _ in index]
+    hits, scanned = [], 0
+    for cell in nine_cells(lat, lng, precision_for(radius_m, lat)):
+        i = bisect_left(keys, cell)                            # WHERE geohash >= cell
+        while i < len(index) and keys[i].startswith(cell):     # AND it starts with cell
+            b = index[i][1]
+            d = distance_m(lat, lng, b["lat"], b["lng"])
+            scanned += 1
+            if d <= radius_m:
+                hits.append({"name": b["name"], "metres": round(d)})
+            i += 1
+    return {"scanned": scanned, "hits": sorted(hits, key=lambda h: h["metres"])[:limit]}
+
+# index = sorted(((encode(b["lat"], b["lng"], 9), b) for b in places), key=lambda t: t[0])
+# search(index, 24.8607, 67.0011, 500)
+# -> {'scanned': 3, 'hits': [{'name': 'Chai Khana', 'metres': 298},
+#                            {'name': 'Bun Kabab Corner', 'metres': 317}]}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="geo.go"
+package geo
+
+import (
+	"math"
+	"slices"
+	"sort"
+	"strings"
+)
+
+const base32 = "0123456789bcdefghjkmnpqrstuvwxyz"
+const mPerDeg = 111_320.0 // metres per degree of latitude, near enough
+
+func Encode(lat, lng float64, precision int) string {
+	latLo, latHi, lngLo, lngHi := -90.0, 90.0, -180.0, 180.0
+	var b strings.Builder
+	bits, ch, even := 0, 0, true // even bits split longitude
+	for b.Len() < precision {
+		if even {
+			mid := (lngLo + lngHi) / 2
+			if lng >= mid {
+				ch, lngLo = ch*2+1, mid
+			} else {
+				ch, lngHi = ch*2, mid
+			}
+		} else {
+			mid := (latLo + latHi) / 2
+			if lat >= mid {
+				ch, latLo = ch*2+1, mid
+			} else {
+				ch, latHi = ch*2, mid
+			}
+		}
+		even = !even
+		if bits++; bits == 5 {
+			b.WriteByte(base32[ch])
+			bits, ch = 0, 0
+		}
+	}
+	return b.String()
+}
+
+// cellDeg: 5 bits per character, longitude gets the odd bit.
+func cellDeg(p int) (dLat, dLng float64) {
+	return 180 / math.Exp2(float64(5*p/2)), 360 / math.Exp2(float64((5*p+1)/2))
+}
+
+// PrecisionFor picks the smallest cells whose 3 × 3 block covers the circle.
+func PrecisionFor(radiusM, lat float64) int {
+	for p := 9; p > 1; p-- {
+		dLat, dLng := cellDeg(p)
+		wM := dLng * mPerDeg * math.Cos(lat*math.Pi/180)
+		if dLat*mPerDeg >= radiusM && wM >= radiusM {
+			return p
+		}
+	}
+	return 1
+}
+
+func NineCells(lat, lng float64, p int) []string {
+	dLat, dLng := cellDeg(p)
+	var cells []string
+	for _, i := range []float64{-1, 0, 1} {
+		for _, j := range []float64{-1, 0, 1} {
+			la := math.Max(-89.9999, math.Min(89.9999, lat+i*dLat))
+			ln := math.Mod(lng+j*dLng+540, 360) - 180 // wrap at ±180°
+			if h := Encode(la, ln, p); !slices.Contains(cells, h) {
+				cells = append(cells, h)
+			}
+		}
+	}
+	return cells
+}
+
+func DistanceM(lat1, lng1, lat2, lng2 float64) float64 { // haversine
+	const r = 6_371_000.0
+	rad := math.Pi / 180
+	dLat, dLng := (lat2-lat1)*rad, (lng2-lng1)*rad
+	h := math.Pow(math.Sin(dLat/2), 2) +
+		math.Cos(lat1*rad)*math.Cos(lat2*rad)*math.Pow(math.Sin(dLng/2), 2)
+	return 2 * r * math.Asin(math.Sqrt(h))
+}
+
+type Business struct {
+	Name     string
+	Lat, Lng float64
+	Hash     string // geohash, precision 9
+}
+
+type Hit struct {
+	Name   string
+	Metres int
+}
+
+// Search scans index, which is sorted by Hash, like a B-tree index on that column.
+func Search(index []Business, lat, lng, radiusM float64, limit int) (hits []Hit, scanned int) {
+	for _, cell := range NineCells(lat, lng, PrecisionFor(radiusM, lat)) {
+		i := sort.Search(len(index), func(k int) bool { return index[k].Hash >= cell })
+		for ; i < len(index) && strings.HasPrefix(index[i].Hash, cell); i++ {
+			b := index[i]
+			scanned++
+			if d := DistanceM(lat, lng, b.Lat, b.Lng); d <= radiusM {
+				hits = append(hits, Hit{b.Name, int(math.Round(d))})
+			}
+		}
+	}
+	sort.Slice(hits, func(a, b int) bool { return hits[a].Metres < hits[b].Metres })
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits, scanned
+}
+```
+
+</Tab>
+</Tabs>
+
+### The alternatives
+
+<Compare left="Geohash cells" right="Quadtree">
+<div>
+
+Fixed grid, encoded as strings whose prefixes nest.
+
+- Works in **any sorted store**: a B-tree column, Redis, a sorted file. No custom server needed.
+- Easy to shard by prefix and to cache per cell.
+- Cells have the same size everywhere, so a cell in a city centre may hold thousands of businesses and one in the desert none.
+- Rectangles get very narrow near the poles.
+
+</div>
+<div>
+
+A tree built in memory: split any cell holding more than, say, 100 businesses into four, recursively.
+
+- **Adapts to density**: small leaves downtown, huge ones over the ocean. Every leaf holds a similar number of places.
+- Natural for "the 20 nearest", whatever the distance: walk outwards through neighbouring leaves until you have enough.
+- A custom in-memory structure on each server, rebuilt from a snapshot at start-up (200 M ÷ 100 = 2 M leaves, quick to build).
+- Harder to keep in a general-purpose database.
+
+</div>
+</Compare>
+
+Two more options deserve a sentence each in an interview. **Google's S2** projects the sphere onto a cube and numbers cells along a Hilbert curve, so cells are close to square everywhere and a region is covered by a handful of cell ranges. **Uber's H3** uses hexagons, whose neighbours are all the same distance away, which suits aggregation (demand per area) more than exact search. And if the data fits in one Postgres, **PostGIS** with a GiST index answers `ST_DWithin` directly: the right answer for a smaller system. At 25,000 searches a second, a read-only in-memory index on stateless servers is simpler to scale.
+
+## 7. Deep dives
+
+### Dense cities and empty deserts
+
+In a dense centre, nine precision-6 cells can hold tens of thousands of businesses. Three things keep the scan bounded: put **category in the index key** so a cafe search skips everything else, use a **finer precision** for dense areas (or a quadtree, which does this automatically), and **cap the candidate count**, returning the nearest results found so far. In a sparse area the opposite happens: zero results within 500 m. Widen the search one precision level at a time until enough results come back, and tell the client the radius actually used.
+
+### Keeping the index fresh
+
+The index builder consumes the database's change stream (or rereads it periodically), writes a new sorted snapshot to object storage, and search servers load it in the background and swap it in with one pointer change. Validate a snapshot before publishing it: if it has 30% fewer businesses than the last one, something is wrong, and serving the old one for a while longer is better. A new business appearing three minutes late is fine; one that vanishes from search is not.
+
+### Ranking
+
+Distance is only the first filter. Rank the survivors by a score that combines distance, rating (weighted by review count, so one five-star review does not beat four hundred 4.6-star ones), "open now", and relevance to the query. Personalisation, if any, comes last and should not override the user's explicit filters.
+
+### Caching
+
+Business details are read far more than they change: cache them by ID with a TTL of a few minutes and invalidate on edit. Search results themselves cache badly, because every user's point is different. Cache the *candidate list* per cell and category instead (it is shared by everyone in that cell) and compute exact distances and ranking per request.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A bad index snapshot is published | Businesses missing from search | Validate counts against the previous snapshot; keep the old one; roll out to a few servers first |
+| Search in a dense centre | Tens of thousands of candidates, slow request | Category in the key, finer precision or a quadtree, cap on candidates |
+| Search in a sparse area | No results | Widen precision step by step; report the radius used |
+| Database primary down | Owner edits fail | Searches unaffected: they run from memory and replicas; edits retry later |
+| Index builder stalls | Edits stop appearing | Alert on snapshot age; searches keep serving the last good snapshot |
+| A point near the antimeridian or a pole | Neighbour cells computed wrongly | Wrap longitude, clamp latitude, and test those cases explicitly |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the numbers that free you: "200 million businesses at 24 bytes is about 5 GB, so the index fits in memory and every search server can hold all of it; edits are 25 a second and can take minutes, so the index is rebuilt, not updated." Then explain geohash prefixes, why the eight neighbours are needed, and the exact-distance filter. Compare with a quadtree for uneven density, and name S2, H3 and PostGIS as alternatives you would choose under different constraints. Interviewers listen for the edge-of-cell bug and the dense-city problem.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A user stands 20 m from the edge of their geohash cell and searches within 500 m. Why scan the eight neighbouring cells too?" options={["To make the results more random", "A business a few metres away can be in the next cell, under a different prefix", "Neighbouring cells hold copies of the same businesses", "Geohash requires exactly nine cells per query"]} answer={1}>
+
+Two points on either side of a cell border can be metres apart yet share almost no prefix. Scanning only the user's own cell misses them. With cells at least as large as the radius, the cell plus its eight neighbours always contains the whole search circle; the exact distance check then removes what lies outside it.
+
+</MCQ>
+
+<MCQ q="Nine precision-6 cells cover about 6 km² near Karachi; the 500 m search circle covers about 0.8 km². Roughly what share of the candidates does the exact distance filter discard?" options={["About 13%", "About 50%", "About 87%", "None: the cells match the circle"]} answer={2}>
+
+0.79 ÷ 6.1 ≈ 13% of the area is inside the circle, so about 87% of candidates (assuming businesses are spread evenly) are scanned and thrown away. That is acceptable for a few hundred candidates and is the reason dense areas need finer cells, category-specific indexes or a quadtree.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does a sorted index on the geohash string answer &quot;everything in this cell&quot;?">
+
+Every business inside a cell has a geohash that starts with the cell's hash, and strings with a common prefix are contiguous in sorted order. So "in cell `tkrtkt`" is the range `>= 'tkrtkt' AND < 'tkrtku'`: one range scan on a B-tree, a sorted array or a sorted set.
+
+</Question>
+
+<Question q="Estimate the memory for an in-memory index of 200 million businesses.">
+
+Per entry: an 8-byte ID, an 8-byte geohash (as an integer) and two 4-byte floats for latitude and longitude, about 24 bytes. 200 M × 24 B ≈ 4.8 GB, about 10 GB with data-structure overhead. It fits on one server, so replicate rather than shard.
+
+</Question>
+
+<Question q="When would you choose a quadtree over geohash cells?">
+
+When density varies wildly and you want each lookup to touch a similar number of businesses, or when the query is "the 20 nearest" rather than "within a fixed radius". The quadtree splits busy areas into small leaves and leaves empty areas as large ones. Geohash is the better fit when you want to use an ordinary database or cache and keep the index simple.
+
+</Question>
+
+<Question q="An owner changes their opening hours. How does the change reach search, and why is that acceptable?">
+
+The edit is written to the database. The index builder picks it up from the change stream and publishes a new snapshot within a few minutes; search servers swap it in. The requirements allow minutes of delay, which lets the read path stay a simple read-only in-memory structure.
+
+</Question>
+
+<Question q="A search in a village returns no results within 500 m. What should the service do?">
+
+Widen the search: drop one geohash character (a 32 times larger cell area) and repeat until enough results come back or a maximum radius is reached, then return the results with the radius actually used so the client can say "nearest cafes are 4 km away".
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Turn "near a point" into one-dimensional range scans: geohash prefixes are nested cells.
+- Choose the precision from the radius, scan the cell and its eight neighbours, then filter by exact distance.
+- 200 M businesses fit in about 10 GB: keep the index in memory on every search server and replicate.
+- Writes go to a database; the index is rebuilt from it every few minutes.
+- Quadtrees adapt to density; S2, H3 and PostGIS are the other tools to name.
+- Dense centres need category keys and candidate caps; sparse areas need a widening search.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Geohash](https://en.wikipedia.org/wiki/Geohash): the encoding, its cell sizes and its edge cases.
+- [S2 Geometry](https://s2geometry.io/): Google's spherical cells and the Hilbert curve that numbers them.
+- [H3](https://h3geo.org/): Uber's hexagonal hierarchical grid.
+- [PostGIS: ST_DWithin](https://postgis.net/docs/ST_DWithin.html): radius queries backed by a spatial index.
+- [Redis: GEOSEARCH](https://redis.io/docs/latest/commands/geosearch/): radius and box queries over a sorted set.
+- [Geospatial indexing](/system-design/data/#geospatial-indexing), in this course.
+
+</Reading>

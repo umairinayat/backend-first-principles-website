@@ -1,0 +1,664 @@
+---
+title: "Vector Database (Pinecone / Milvus)"
+kind: case
+number: 57
+level: hard
+module: cases-hard
+summary: "Store a billion embeddings and return the nearest neighbours of a query vector in milliseconds, with metadata filters: why exact search is impossible at scale, HNSW graphs and IVF-PQ compression traded against recall, filtered search, LSM-style segments for fresh writes and deletes, and sharding with storage apart from compute."
+---
+
+An embedding model turns a sentence, an image or a product into a list of a few hundred numbers, placed so that similar things end up close together. A vector database stores those lists and answers one question very fast: **which stored vectors are nearest to this one?** It is the retrieval engine behind semantic search, recommendations and [retrieval-augmented generation](/system-design/cases/rag-assistant/). The difficulty is that "nearest" in 768 dimensions has no shortcut like a B-tree: the exact answer means comparing against every vector. So the whole design rests on **approximate** nearest-neighbour (ANN) indexes that trade a little accuracy, measured as **recall**, for orders of magnitude less work, wrapped in the same machinery as any database: a write-ahead log, immutable segments, compaction, shards and replicas.
+
+<Outcomes>
+
+- Size a billion-vector collection and show why brute-force search and a single machine are both out.
+- Explain how HNSW finds neighbours by walking a layered graph, and tune `M`, `efConstruction` and `efSearch`.
+- Compare HNSW with IVF-PQ, and explain how product quantisation shrinks vectors 32 times.
+- Combine nearest-neighbour search with metadata filters without losing recall or speed.
+- Make writes searchable within seconds and deletes effective immediately, using LSM-style segments.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- **Upsert** and **delete** vectors with an ID and metadata (tenant, year, tags).
+- **Query**: the top k most similar vectors to a query vector, with a metadata **filter**.
+- Collections (or namespaces) with a fixed dimension and distance metric.
+- Fetch a vector and its metadata by ID.
+
+</div>
+<div>
+
+#### Non-functional
+
+- p99 query latency under **50 ms** at **recall of 95% or more**.
+- Billions of vectors; scale by adding machines.
+- A write is **searchable within seconds**; a delete is effective immediately.
+- Durable: an acknowledged write survives a crash.
+
+</div>
+</Columns>
+
+Out of scope: generating embeddings (the client does that, or a separate service), keyword search (see the [search engine](/system-design/cases/search-engine/) case; hybrid search combines both), and multi-region replication.
+
+## 2. Estimates
+
+Assume **1 billion vectors of 768 dimensions** stored as 32-bit floats, and **10,000 queries per second**, each asking for the top 10 with a filter.
+
+```text title="Back of the envelope"
+Raw vectors   1 B × 768 × 4 B                             = 3.1 TB
+Graph links   1 B × 32 links × 4 B (HNSW layer 0, M = 16) ≈ 128 GB
+PQ codes      96 sub-vectors × 1 byte = 96 B per vector   = 96 GB, 32× smaller than raw
+Brute force   1 B × 768 multiply-adds                     ≈ 7.7 × 10¹¹ per query
+              at an assumed 10¹¹ per second per core      ≈ 8 core-seconds per query
+Shards        10 M vectors per shard                      = 100 shards of ≈ 31 GB raw
+Fan-out       10,000 queries/s × 100 shards               = 1 M shard searches/s
+```
+
+The conclusions:
+
+1. **Exact search is out.** Eight core-seconds per query, times 10,000 queries per second, is 80,000 cores busy doing nothing but multiplications. We need an index that looks at a tiny fraction of the vectors and accepts that it will occasionally miss a true neighbour.
+2. **The raw data does not fit on one machine**, and keeping all of it in RAM is expensive. Either shard it across many machines, or compress it (product quantisation) and keep the full vectors on SSD for a final re-ranking.
+3. **Scatter-gather to 100 shards multiplies every query by 100.** If most queries filter on one key, such as a tenant, route by that key so a query touches one shard instead of a hundred.
+
+## 3. API
+
+A query sends a vector, a k and a filter. Real embeddings have hundreds of dimensions; the example uses 4 so the message fits on screen:
+
+```wire http label="POST https://vec.example/v1/collections/docs/query" dir="client → server" title="Top 2 neighbours, filtered by tenant and year"
+POST /v1/collections/docs/query HTTP/1.1  # Query one collection
+Host: vec.example  # The coordinator
+Authorization: Bearer vk_…  # API key, scoped to collections
+Content-Type: application/json  # How to read the body
+Content-Length: 88  # ^
+  # Empty line: headers end
+{"vector":[0.12,-0.48,0.33,0.8],"topK":2,"filter":{"tenant":"acme","year":{"gte":2024}}}  # Exactly 88 bytes
+```
+
+```wire http label="Response" dir="server → client" title="200 OK: matches, most similar first"
+HTTP/1.1 200 OK  # Approximate by design: recall, not certainty
+Content-Type: application/json  # How to read the body
+Content-Length: 157  # ^
+  # Empty line: headers end
+{"matches":[{"id":"doc-17#3","score":0.94,"metadata":{"tenant":"acme","year":2025}},{"id":"doc-02#1","score":0.91,"metadata":{"tenant":"acme","year":2024}}]}  # Exactly 157 bytes
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `PUT /v1/collections/{c}` | Create a collection: dimension, metric, index parameters | `201` | `400` bad parameters, `409` exists |
+| `POST /v1/collections/{c}/upsert` | Insert or replace a batch of vectors | `200` with the log sequence number | `400` wrong dimension, `413` batch too large |
+| `POST /v1/collections/{c}/query` | Top k, with a filter | `200` | `400` wrong dimension, `404` unknown collection |
+| `DELETE /v1/collections/{c}/vectors/{id}` | Delete a vector | `202` (tombstoned; space reclaimed later) | `404` |
+| `GET /v1/collections/{c}` | Size, index state, freshness | `200` | `404` |
+
+The upsert returns the **sequence number** its batch received in the write-ahead log. A client that must read its own writes passes it back in the query (`minSeq`), and shards wait until they have applied at least that much of the log.
+
+## 4. Data model
+
+Vectors live in **segments**: immutable files of a few hundred thousand to a few million vectors each, with the vectors themselves (row-major float32, plus PQ codes if enabled), the IDs, the metadata as columns, the ANN graph, and a deleted bitmap. A small catalog describes them:
+
+```sql title="catalog.sql: metadata about collections and segments, not the vectors"
+CREATE TABLE collections (
+  name          text  PRIMARY KEY,
+  dimension     int   NOT NULL CHECK (dimension BETWEEN 1 AND 4096),
+  metric        text  NOT NULL CHECK (metric IN ('cosine', 'dot', 'l2')),
+  shard_count   int   NOT NULL,
+  partition_key text,                -- e.g. 'tenant': a query that filters on it goes to one shard
+  index_params  jsonb NOT NULL       -- {"type": "hnsw", "M": 16, "efConstruction": 200}
+);
+
+CREATE TABLE segments (
+  collection  text    NOT NULL REFERENCES collections (name),
+  shard       int     NOT NULL,
+  segment_id  bigint  NOT NULL,
+  state       text    NOT NULL,      -- growing, sealed, indexed, merged
+  min_seq     bigint  NOT NULL,      -- the slice of the write-ahead log it contains
+  max_seq     bigint  NOT NULL,
+  row_count   int     NOT NULL,
+  object_key  text,                  -- where its files live in object storage
+  PRIMARY KEY (collection, shard, segment_id)
+);
+```
+
+The shard key fits the access pattern in two ways. Hashing **vector IDs** spreads data evenly but makes every query visit every shard. Hashing the **partition key** (the tenant) sends all of a tenant's vectors to one shard, so the overwhelmingly common query, "search within my tenant", touches one shard, and the filter is free. Choose the second whenever queries almost always carry the key; watch for one huge tenant, which needs splitting across several shards of its own.
+
+## 5. Architecture
+
+```arch title="Vector database: a log for writes, segments for reads, storage apart from compute"
+direction down
+client: Clients [browser]
+coord: Coordinator [gateway] (route, merge)
+wal: Write-ahead log [stream] (ordered upserts)
+qn: Query nodes × N [memory] (shards, segments in RAM)
+build: Index builders [worker] (seal, HNSW, compact)
+obj: Object storage [storage] (segment files)
+client -> coord {main}
+coord -> qn: scatter {main}
+coord ~> wal: upserts
+wal ~> qn: tail
+wal ~> build
+build -> obj: indexed segments
+qn -> obj: load
+```
+
+Writes are made durable by appending to the **write-ahead log** and acknowledged from there. **Query nodes** tail the log into a small in-memory **growing segment** for each shard, so a new vector is searchable within a second or so (by brute force: the growing segment is small). **Index builders** turn full segments into indexed ones and write them to **object storage**; query nodes load them from there. This separation of **storage from compute** means a query node holds no data that cannot be rebuilt: replacing it, or adding replicas for a traffic spike, is a matter of loading files. The **coordinator** routes queries using the catalog, scatters, and merges.
+
+Press Play to watch a query and a write:
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",70,190,"client"],["co","Query coordinator",270,190,"lb"],["s1","Shard 1 (HNSW)",520,70,"db"],["s2","Shard 2",520,190,"db"],["s3","Shard N",520,310,"db"],["wal","Write log",270,50,"queue"],["obj","Object storage (segments)",740,190,"db"]],"scenarios":[{"name":"Query","steps":[["c","co","topK 10, filter tenant = acme",""],["co","s1","search","Scatter to all shards (or only the tenant’s shard if partitioned by tenant)."],["co","s2","search","Filtered HNSW: skip nodes failing the filter during traversal; for very selective filters, scan the filtered set directly."],["co","s3","search",""],["co","c","merged top 10","Merge partial results by distance.","ok"]]},{"name":"Write","steps":[["c","wal","upsert","Durable first."],["wal","s2","apply to in-memory segment","Searchable within a second (brute force over the small fresh segment)."],["s2","obj","flush + build index segment","Background compaction merges segments, like an LSM tree.","async"]]}]}} />
+
+### One query, step by step
+
+```sequence title="One query: every shard searches its segments, the coordinator merges"
+C: Client [browser]
+Q: Coordinator [gateway]
+S: Shard replicas [memory] (one per shard)
+C -> Q: vector, top 10, year ≥ 2024
+par to every shard
+Q -> S: top 10, ef 80, filter
+note over S: HNSW on each sealed segment
+    + brute force on the growing one
+    − deleted IDs
+S --> Q: 10 candidates each
+end
+note over Q: Merge by distance, keep 10
+Q --> C: 10 matches {ok}
+```
+
+Merging per-shard top-10 lists gives the global top 10, for the same reason as in text search: shards hold disjoint vectors, and distance needs no global statistics. A segment moves through a short lifecycle, much like an LSM tree's files:
+
+```state title="A segment's life"
+grow: Growing {warn}
+sealed: Sealed
+idx: Indexed {ok}
+gone: Merged
+grow -> sealed: full
+sealed -> idx: built
+idx -> gone: compacted
+```
+
+## 6. HNSW: searching a graph instead of a list
+
+HNSW (Hierarchical Navigable Small World) connects every vector to a few dozen of its near neighbours, forming a graph in which you can **walk towards** any query: start somewhere, look at your neighbours, move to whichever is closest to the query, and repeat. Two refinements make it fast and accurate:
+
+- **Layers, like a skip list.** Every vector is on layer 0; a random few are also on layer 1, fewer still on layer 2, and so on. Search starts at the top, where a handful of nodes are far apart, takes long greedy jumps, and drops a layer each time it cannot get closer. By layer 0 it is already in the right neighbourhood.
+- **A beam, not a single path.** On layer 0, the search keeps the `ef` best candidates found so far and expands them in order of distance, stopping when the next candidate is farther than all of them. A larger `ef` explores more and misses less.
+
+Three parameters matter. `M` is the number of links per node (16 is typical; layer 0 allows `2M`): more links mean better recall and more memory. `efConstruction` is the beam width while building: higher means a better graph and a slower build. `efSearch` (the `ef` argument to `search`) is the beam width at query time, and the knob you turn to trade recall against latency, per query, with no rebuild.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="hnsw.js"
+// A compact HNSW (hierarchical navigable small world) index, after Malkov & Yashunin.
+const dist = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; } return s; };
+
+// Insert [d, id] into an array kept sorted by distance.
+const insertSorted = (arr, item) => {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m][0] < item[0]) lo = m + 1; else hi = m; }
+  arr.splice(lo, 0, item);
+};
+
+export class HNSW {
+  nodes = [];          // { vec, links: [layer0 neighbours, layer1 neighbours, …] }
+  entry = -1;          // entry point: a node on the top layer
+  top = -1;            // highest layer in the graph
+
+  constructor({ M = 16, efConstruction = 100, random = Math.random } = {}) {
+    Object.assign(this, { M, efConstruction, random, mL: 1 / Math.log(M) });
+  }
+
+  // Best-first search on one layer, keeping the ef closest nodes found so far.
+  searchLayer(q, entryIds, ef, layer) {
+    const seen = new Set(entryIds);
+    const todo = [], best = [];
+    for (const id of entryIds) { const d = dist(q, this.nodes[id].vec); insertSorted(todo, [d, id]); insertSorted(best, [d, id]); }
+    while (todo.length) {
+      const [d, id] = todo.shift();                       // closest unexpanded node
+      if (best.length >= ef && d > best.at(-1)[0]) break; // it cannot improve the results: stop
+      for (const n of this.nodes[id].links[layer]) {
+        if (seen.has(n)) continue;
+        seen.add(n);
+        const dn = dist(q, this.nodes[n].vec);
+        if (best.length < ef || dn < best.at(-1)[0]) {
+          insertSorted(todo, [dn, n]);
+          insertSorted(best, [dn, n]);
+          if (best.length > ef) best.pop();
+        }
+      }
+    }
+    return best;                                          // [[distance, id], …], closest first
+  }
+
+  insert(vec) {
+    const id = this.nodes.length;
+    const level = Math.floor(-Math.log(1 - this.random()) * this.mL);  // most nodes: level 0 only
+    this.nodes.push({ vec, links: Array.from({ length: level + 1 }, () => []) });
+    if (this.entry < 0) { this.entry = id; this.top = level; return id; }
+    let ep = [this.entry];
+    for (let l = this.top; l > level; l--) ep = [this.searchLayer(vec, ep, 1, l)[0][1]];  // greedy descent
+    for (let l = Math.min(this.top, level); l >= 0; l--) {
+      const found = this.searchLayer(vec, ep, this.efConstruction, l);
+      const maxLinks = l === 0 ? 2 * this.M : this.M;
+      for (const [, n] of found.slice(0, this.M)) {        // connect to the M nearest, both ways
+        this.nodes[id].links[l].push(n);
+        const links = this.nodes[n].links[l];
+        links.push(id);
+        if (links.length > maxLinks) {                     // too many: keep the closest
+          const v = this.nodes[n].vec;
+          links.sort((a, b) => dist(v, this.nodes[a].vec) - dist(v, this.nodes[b].vec)).length = maxLinks;
+        }
+      }
+      ep = found.map(([, n]) => n);
+    }
+    if (level > this.top) { this.entry = id; this.top = level; }
+    return id;
+  }
+
+  search(q, k = 10, ef = 50) {
+    let ep = [this.entry];
+    for (let l = this.top; l > 0; l--) ep = [this.searchLayer(q, ep, 1, l)[0][1]];   // coarse to fine
+    return this.searchLayer(q, ep, Math.max(ef, k), 0).slice(0, k).map(([, id]) => id);
+  }
+}
+
+const index = new HNSW({ M: 16, efConstruction: 100 });
+for (const v of vectors) index.insert(v);   // vectors: arrays of numbers, all the same length
+index.search(query, 10, 80);                // IDs of (approximately) the 10 nearest vectors
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="hnsw.py"
+import heapq, math, random
+
+def dist(a, b):
+    return sum((x - y) ** 2 for x, y in zip(a, b))
+
+# A compact HNSW (hierarchical navigable small world) index, after Malkov & Yashunin.
+class HNSW:
+    def __init__(self, M=16, ef_construction=100, rng=random.random):
+        self.M, self.ef_construction, self.rng = M, ef_construction, rng
+        self.mL = 1 / math.log(M)
+        self.vecs = []            # id -> vector
+        self.links = []           # id -> [layer 0 neighbours, layer 1 neighbours, …]
+        self.entry, self.top = -1, -1
+
+    # Best-first search on one layer, keeping the ef closest nodes found so far.
+    def search_layer(self, q, entry_ids, ef, layer):
+        seen = set(entry_ids)
+        todo = [(dist(q, self.vecs[i]), i) for i in entry_ids]   # min-heap: closest first
+        heapq.heapify(todo)
+        best = [(-d, i) for d, i in todo]                         # max-heap: farthest first
+        heapq.heapify(best)
+        while todo:
+            d, i = heapq.heappop(todo)
+            if len(best) >= ef and d > -best[0][0]:
+                break                                             # cannot improve the results: stop
+            for n in self.links[i][layer]:
+                if n in seen:
+                    continue
+                seen.add(n)
+                dn = dist(q, self.vecs[n])
+                if len(best) < ef or dn < -best[0][0]:
+                    heapq.heappush(todo, (dn, n))
+                    heapq.heappush(best, (-dn, n))
+                    if len(best) > ef:
+                        heapq.heappop(best)
+        return sorted((-d, i) for d, i in best)                   # [(distance, id), …], closest first
+
+    def insert(self, vec):
+        node = len(self.vecs)
+        level = int(-math.log(1 - self.rng()) * self.mL)          # most nodes: level 0 only
+        self.vecs.append(vec)
+        self.links.append([[] for _ in range(level + 1)])
+        if self.entry < 0:
+            self.entry, self.top = node, level
+            return node
+        ep = [self.entry]
+        for layer in range(self.top, level, -1):                  # greedy descent
+            ep = [self.search_layer(vec, ep, 1, layer)[0][1]]
+        for layer in range(min(self.top, level), -1, -1):
+            found = self.search_layer(vec, ep, self.ef_construction, layer)
+            max_links = 2 * self.M if layer == 0 else self.M
+            for _, n in found[: self.M]:                          # connect to the M nearest, both ways
+                self.links[node][layer].append(n)
+                nbrs = self.links[n][layer]
+                nbrs.append(node)
+                if len(nbrs) > max_links:                         # too many: keep the closest
+                    nbrs.sort(key=lambda x: dist(self.vecs[n], self.vecs[x]))
+                    del nbrs[max_links:]
+            ep = [n for _, n in found]
+        if level > self.top:
+            self.entry, self.top = node, level
+        return node
+
+    def search(self, q, k=10, ef=50):
+        ep = [self.entry]
+        for layer in range(self.top, 0, -1):                      # coarse to fine
+            ep = [self.search_layer(q, ep, 1, layer)[0][1]]
+        return [i for _, i in self.search_layer(q, ep, max(ef, k), 0)[:k]]
+
+
+index = HNSW(M=16, ef_construction=100)
+for v in vectors:            # vectors: lists of floats, all the same length
+    index.insert(v)
+index.search(query, 10, 80)  # IDs of (approximately) the 10 nearest vectors
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="hnsw.go"
+package hnsw
+
+import (
+	"cmp"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"sort"
+)
+
+type item struct {
+	d  float32
+	id int
+}
+
+func dist(a, b []float32) float32 {
+	var s float32
+	for i := range a {
+		d := a[i] - b[i]
+		s += d * d
+	}
+	return s
+}
+
+// insertSorted keeps s ordered by distance, closest first.
+func insertSorted(s []item, it item) []item {
+	i := sort.Search(len(s), func(i int) bool { return s[i].d >= it.d })
+	return slices.Insert(s, i, it)
+}
+
+type node struct {
+	vec   []float32
+	links [][]int // links[layer] = neighbour IDs
+}
+
+// A compact HNSW (hierarchical navigable small world) index, after Malkov & Yashunin.
+type HNSW struct {
+	M, EfConstruction int
+	mL                float64
+	rng               *rand.Rand
+	nodes             []node
+	entry, top        int
+}
+
+func New(m, efConstruction int, seed uint64) *HNSW {
+	return &HNSW{M: m, EfConstruction: efConstruction, mL: 1 / math.Log(float64(m)),
+		rng: rand.New(rand.NewPCG(seed, seed)), entry: -1, top: -1}
+}
+
+// Best-first search on one layer, keeping the ef closest nodes found so far.
+func (h *HNSW) searchLayer(q []float32, entries []int, ef, layer int) []item {
+	seen := map[int]bool{}
+	var todo, best []item
+	for _, id := range entries {
+		seen[id] = true
+		it := item{dist(q, h.nodes[id].vec), id}
+		todo = insertSorted(todo, it)
+		best = insertSorted(best, it)
+	}
+	for len(todo) > 0 {
+		c := todo[0] // closest unexpanded node
+		todo = todo[1:]
+		if len(best) >= ef && c.d > best[len(best)-1].d {
+			break // it cannot improve the results: stop
+		}
+		for _, n := range h.nodes[c.id].links[layer] {
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
+			dn := dist(q, h.nodes[n].vec)
+			if len(best) < ef || dn < best[len(best)-1].d {
+				todo = insertSorted(todo, item{dn, n})
+				best = insertSorted(best, item{dn, n})
+				if len(best) > ef {
+					best = best[:ef]
+				}
+			}
+		}
+	}
+	return best
+}
+
+func (h *HNSW) Insert(vec []float32) int {
+	id := len(h.nodes)
+	level := int(math.Floor(-math.Log(1-h.rng.Float64()) * h.mL)) // most nodes: level 0 only
+	h.nodes = append(h.nodes, node{vec: vec, links: make([][]int, level+1)})
+	if h.entry < 0 {
+		h.entry, h.top = id, level
+		return id
+	}
+	ep := []int{h.entry}
+	for l := h.top; l > level; l-- { // greedy descent
+		ep = []int{h.searchLayer(vec, ep, 1, l)[0].id}
+	}
+	for l := min(h.top, level); l >= 0; l-- {
+		found := h.searchLayer(vec, ep, h.EfConstruction, l)
+		maxLinks := h.M
+		if l == 0 {
+			maxLinks = 2 * h.M
+		}
+		for _, f := range found[:min(h.M, len(found))] { // connect to the M nearest, both ways
+			h.nodes[id].links[l] = append(h.nodes[id].links[l], f.id)
+			nb := &h.nodes[f.id]
+			nb.links[l] = append(nb.links[l], id)
+			if len(nb.links[l]) > maxLinks { // too many: keep the closest
+				v := nb.vec
+				slices.SortFunc(nb.links[l], func(a, b int) int {
+					return cmp.Compare(dist(v, h.nodes[a].vec), dist(v, h.nodes[b].vec))
+				})
+				nb.links[l] = nb.links[l][:maxLinks]
+			}
+		}
+		ep = make([]int, len(found))
+		for i, f := range found {
+			ep[i] = f.id
+		}
+	}
+	if level > h.top {
+		h.entry, h.top = id, level
+	}
+	return id
+}
+
+func (h *HNSW) Search(q []float32, k, ef int) []int {
+	if h.entry < 0 {
+		return nil
+	}
+	ep := []int{h.entry}
+	for l := h.top; l > 0; l-- { // coarse to fine
+		ep = []int{h.searchLayer(q, ep, 1, l)[0].id}
+	}
+	found := h.searchLayer(q, ep, max(ef, k), 0)
+	out := make([]int, 0, k)
+	for _, f := range found[:min(k, len(found))] {
+		out = append(out, f.id)
+	}
+	return out
+}
+```
+
+</Tab>
+</Tabs>
+
+How good is it? Running the Node.js version above on 10,000 random 32-dimensional vectors (`M = 16`, `efConstruction = 100`, 200 random queries, a fixed seed) and comparing with brute force gives this curve. Uniformly random vectors are a hard case; real embeddings have more structure, but the shape is the same everywhere:
+
+```chart line unit="%" x="efSearch" title="HNSW on 10,000 random 32-d vectors: recall@10 and work, measured"
+x: 10 20 40 80 160 320
+recall@10: 60.2 76.8 90.5 96.8 99.2 99.9 {accent}
+distances computed, as % of brute force: 3.7 5.6 9.1 15.2 24.9 38.8 {warn}
+```
+
+Recall climbs steeply and then flattens; work grows steadily. At `efSearch = 80` the index found 96.8% of the true top 10 while computing 15% of the distances brute force needs, and that fraction shrinks as the collection grows, because graph search cost grows roughly with the logarithm of the size, not linearly. Measure the curve on your own data and pick the cheapest `ef` that meets the recall target.
+
+## 7. Deep dives
+
+### HNSW or IVF-PQ?
+
+<Compare left="HNSW" right="IVF-PQ">
+<div>
+
+A navigable graph over full (or lightly compressed) vectors.
+
+- Excellent recall at low latency; the default choice when the data fits in RAM.
+- Memory: the vectors plus about `2M` links per vector.
+- Inserts are incremental; deletes leave holes that need tombstones and periodic rebuilds.
+
+</div>
+<div>
+
+**IVF** clusters the vectors with k-means into, say, 65,536 lists and searches only the `nprobe` lists nearest the query. **PQ** compresses each vector to a few dozen bytes.
+
+- A fraction of the memory: a billion vectors in about 100 GB.
+- Recall is lower; recover it by re-ranking the top few hundred candidates with full vectors read from SSD.
+- Cluster centroids must be trained on a sample, and drift if the data changes a lot.
+
+</div>
+</Compare>
+
+**Product quantisation** is what makes billion-scale affordable. Split each 768-dimensional vector into 96 sub-vectors of 8 dimensions. For each of the 96 positions, learn 256 centroids with k-means. Each sub-vector is then replaced by the one-byte ID of its nearest centroid: 3,072 bytes become 96. At query time, compute a table of distances from each query sub-vector to all 256 centroids of its position (96 × 256 numbers), and the approximate distance to any stored vector is just 96 table look-ups and additions. Graph indexes that live on SSD, such as DiskANN, use the same compressed codes to navigate and read the full vectors only for the final ranking.
+
+### Filters: the hard part
+
+"The 10 nearest vectors **where tenant = acme and year ≥ 2024**" sounds like a `WHERE` clause, but it fights the index:
+
+<Compare left="Post-filter" right="Pre-filter">
+<div>
+
+Search the ANN index for the top k, then drop the ones that fail the filter.
+
+- Cheap, and uses the index as is.
+- If only 1% of vectors pass the filter, the top 10 will almost all be dropped, and you return 0 results. Asking for 1,000 and filtering is slow and still not guaranteed.
+
+</div>
+<div>
+
+Find the vectors that pass the filter (a metadata index or bitmap), then search only those.
+
+- Always returns k results that pass.
+- If the filter is broad (90% pass), you have thrown away the index and are doing brute force over almost everything.
+
+</div>
+</Compare>
+
+Practical systems combine three things. **Filtered traversal**: walk the HNSW graph as usual, but only count nodes that pass the filter (a bitmap check per node) towards the results, while still stepping through the others to keep the graph connected. **A planner**: estimate the filter's selectivity from metadata statistics; if very few vectors pass (say under a few thousand), skip the index and brute-force them, which is fast and exact. And **partitioning by the filter that matters most**, the tenant, so the most common filter is satisfied by routing before search even starts.
+
+### Freshness, deletes and compaction
+
+Graph indexes are expensive to build and awkward to update, so writes follow the LSM-tree pattern from [key-value stores](/system-design/cases/distributed-kv-store/):
+
+- An upsert is appended to the **write-ahead log** (durable) and applied to the shard's **growing segment** in memory, searched by brute force. A few hundred thousand vectors brute-forced is a few milliseconds.
+- When the growing segment is full, it is **sealed**, and a builder constructs its HNSW graph and writes it to object storage.
+- A **delete** sets a bit in the owning segment's deleted bitmap, and searches skip that ID immediately. An upsert of an existing ID is a delete plus an insert.
+- **Compaction** merges small segments and those with many deleted vectors into a new, clean one with a fresh graph, then the old ones are dropped.
+
+### Distance metrics
+
+Use whatever the embedding model was trained with, which is usually **cosine similarity**. A useful trick: normalise every vector to unit length when it is written. Then cosine similarity equals the dot product, and squared Euclidean distance equals `2 − 2 × dot`, so a single fast kernel serves all three metrics and the index can use whichever is cheapest.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A query node dies | Its shards' replicas take the traffic | Stateless nodes: a replacement loads segments from object storage and tails the log |
+| A selective filter returns too few results | Users see 2 results instead of 10 | Selectivity estimate; brute force over the filtered set below a threshold |
+| Recall silently degrades after many deletes | Neighbours are missed | Track the deleted fraction per segment; compact above a threshold; monitor recall with a sampled brute-force check |
+| One tenant grows huge | Its single shard is overloaded | Split big tenants over several shards; keep small tenants packed together |
+| Embedding model changes | Old and new vectors are not comparable | New collection, re-embed everything, switch over; never mix models in one index |
+| Index build falls behind writes | Growing segments get large and slow | More builders; cap the growing segment size; back-pressure upserts |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the arithmetic that rules out brute force, then present the ANN index as a dial: "HNSW gives about 95% recall while computing a small fraction of the distances, and efSearch trades recall for latency per query." Then show you know the database around it: a write-ahead log, a brute-forced growing segment for freshness, sealed and indexed segments in object storage, tombstones and compaction, and sharding by tenant to avoid fan-out. Interviewers listen for how you handle filters, how PQ cuts memory, and that you would measure recall on real data rather than trust a default.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Only 0.5% of vectors match a query's filter. You search the HNSW index for the top 10 and then apply the filter. What is the likely result?" options={["The exact top 10 that match the filter", "Very few or no results, because almost all of the top 10 fail the filter", "A slower query but correct results", "An error from the index"]} answer={1}>
+
+Post-filtering throws away whatever fails the filter. With 0.5% of vectors passing, almost none of the unfiltered top 10 will survive. Highly selective filters need pre-filtering (brute force over the small matching set), filtered traversal, or partitioning by that key.
+
+</MCQ>
+
+<MCQ q="Which HNSW parameter can you change per query to trade recall for latency, without rebuilding the index?" options={["M", "efConstruction", "efSearch", "The number of layers"]} answer={2}>
+
+`M` and `efConstruction` shape the graph and are fixed when it is built. `efSearch` is the beam width of the layer-0 search at query time: larger explores more candidates, raising recall and latency together.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why is exact nearest-neighbour search impractical for a billion 768-dimensional vectors at 10,000 queries per second?">
+
+One exact query compares against every vector: a billion times 768 multiply-adds, about 7.7 × 10¹¹ operations. At an assumed 10¹¹ per second per core that is roughly 8 core-seconds per query, so 10,000 queries per second would need about 80,000 cores.
+
+</Question>
+
+<Question q="How does product quantisation shrink a 768-dimensional float32 vector to 96 bytes?">
+
+The vector is split into 96 sub-vectors of 8 dimensions. For each position, k-means learns 256 centroids, and each sub-vector is stored as the one-byte ID of its nearest centroid. 3,072 bytes become 96, a 32-fold reduction. Distances are then computed with per-query lookup tables, and the best candidates are re-ranked with the full vectors.
+
+</Question>
+
+<Question q="How can a vector written a second ago be searchable if building an HNSW graph is slow?">
+
+New vectors go into a small in-memory growing segment that is searched by brute force, which is fast because it is small. Only when it is full is it sealed and indexed in the background. Queries search the indexed segments and the growing segment, and merge.
+
+</Question>
+
+<Question q="Why route by tenant instead of hashing vector IDs across shards?">
+
+Almost every query filters by tenant. With hash sharding every query must visit every shard and filter each one. With tenant routing, the query goes to the one shard that holds that tenant, the filter is satisfied for free, and the fan-out cost disappears. Very large tenants are split across several shards.
+
+</Question>
+
+<Question q="Why normalise vectors to unit length when they are written?">
+
+For unit vectors, cosine similarity equals the dot product, and squared Euclidean distance equals 2 minus twice the dot product. One fast dot-product kernel then serves all three metrics, and rankings are identical whichever you use.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Exact search is a full scan; at scale you need an approximate index and a recall target.
+- HNSW: layered graph, greedy descent, a beam of width `efSearch` on layer 0; `M` and `efConstruction` shape the graph.
+- IVF-PQ trades recall for memory; re-rank the best candidates with full vectors.
+- Filters are hard: combine filtered traversal, brute force for selective filters, and partitioning by tenant.
+- LSM-style storage: log, brute-forced growing segment, sealed and indexed segments, tombstones, compaction.
+- Keep storage apart from compute so query nodes can be replaced and scaled freely.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Malkov and Yashunin: Efficient and robust approximate nearest neighbor search using HNSW graphs](https://arxiv.org/abs/1603.09320): the paper behind most vector indexes.
+- [Faiss wiki](https://github.com/facebookresearch/faiss/wiki): IVF, product quantisation and how to choose an index, from the library's authors.
+- [ANN-Benchmarks](https://ann-benchmarks.com/): recall versus queries per second for many libraries on standard datasets.
+- [pgvector](https://github.com/pgvector/pgvector): HNSW and IVFFlat indexes inside Postgres, with notes on filtering.
+
+</Reading>

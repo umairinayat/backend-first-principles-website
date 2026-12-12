@@ -1,0 +1,172 @@
+---
+title: "Files and Testing"
+kind: module
+module: storage-and-testing
+summary: "Object storage, large uploads and tests you can trust"
+---
+
+## Overview
+
+Two topics that every real product needs and few tutorials teach properly. First, files: why they never belong on your server’s disk, how object storage works inside, and how to upload and serve anything from a profile picture to a 50 GB video. Second, testing: what a test really is, how to test against real dependencies cheaply, and how to measure whether your tests are any good.
+
+## How the chapters fit together
+
+The two object-storage chapters describe how bytes move around your server rather than through it; the testing chapter draws boundaries around that same system and decides what each kind of test is allowed to touch.
+
+```arch title="Files move around the server; each size of test drives a different part"
+direction down
+large: Large test [terminal] (Ch 26: a real browser, end to end)
+user: Browser [browser] (sends bytes straight to storage)
+med: Medium tests [container] (Ch 26: real Postgres and storage)
+cdn: CDN [cdn] (Ch 25: downloads, Range)
+api: API server [server] (Ch 24: signs URLs, keeps metadata)
+db: Postgres [db] (Ch 24: the index of files)
+s3: Object storage [storage] (Ch 24–25: keys, multipart)
+large --> user
+med --> api
+user -> api {main}
+user -> cdn
+user -> s3
+cdn -> s3
+api -> db {main}
+api -> s3
+```
+
+[Object Storage, Part One: Where Files Really Belong](/backend/object-storage-part-1/) explains why files leave your server’s disk for object storage, how buckets, keys and metadata work, and the production way to upload: the API records an intent and signs a short-lived URL, the browser sends the bytes straight to storage, and the API verifies the result. [Object Storage, Part Two: Large Files, Downloads and Video](/backend/object-storage-part-2/) stretches the same design to files of many gigabytes with multipart, resumable uploads, and serves them back through pre-signed downloads, CDNs and range requests. [Testing: Mocks, TDD and Coverage](/backend/testing/) then asks how to prove all of this works: small tests for pure logic such as key generation, medium tests that run the API against real Postgres and storage in containers, and a few large tests that drive a real browser through the whole flow.
+
+## What you will be able to do
+
+<Outcomes>
+
+- Explain block, file and object storage and their trade-offs.
+- Design object keys; use pre-signed POST policies and a two-phase upload flow.
+- Implement multipart, resumable uploads and lifecycle rules.
+- Serve downloads through CDNs and range requests; understand HLS/DASH.
+- Write small, medium and large tests; choose the right test double.
+- Test against real databases with Testcontainers; measure with coverage and mutation testing.
+
+</Outcomes>
+
+## Key concepts
+
+<Definitions>
+  <Term name="Object">Key, bytes and metadata, immutable, in a flat bucket.</Term>
+  <Term name="Pre-signed URL">A time-limited, signed capability for one operation on one key.</Term>
+  <Term name="Multipart upload">Parallel, retryable parts assembled by a metadata operation.</Term>
+  <Term name="Range request">Fetching specific bytes; answered with 206 Partial Content.</Term>
+  <Term name="Test double">Dummy, stub, spy, mock or fake standing in for a dependency.</Term>
+  <Term name="Hermetic test">One that brings and tears down its own environment.</Term>
+  <Term name="Mutation testing">Breaking code deliberately to see whether tests notice.</Term>
+</Definitions>
+
+## Cheat sheet
+
+| Do | Don’t |
+| --- | --- |
+| Generate random, ownership-prefixed keys | Use the user’s file name as the key |
+| Pre-signed POST with content-length-range | Hand out an unlimited pre-signed PUT |
+| Database as the index of files | Call LIST in the request path |
+| Multipart upload for large files (a single PUT tops out at 5 GB on S3) | Stream multi-gigabyte uploads through your API servers |
+| Abort-incomplete-multipart lifecycle rule | Leave abandoned parts billing forever |
+| Assert on state | Assert on every internal call (change detectors) |
+| Wait on conditions, inject clocks | Sleep in tests |
+
+## Hands-on project: Uploads and a trustworthy test suite
+
+Add file handling to your project and cover it with tests.
+
+### Project architecture
+
+```arch title="The upload service you will build"
+direction down
+fe: Your frontend [browser] (avatars and videos)
+api: API [server] (intents, signed URLs, completion)
+tests: Test suite [code] (small, medium, one large)
+pg: Postgres [db] (uploads: pending → ready)
+bucket: Private bucket [storage] (S3-compatible, in Docker)
+tests --> api
+fe -> api {main}
+fe -> bucket
+api -> pg {main}
+api -> bucket
+```
+
+### Steps
+
+<ProjectSteps id="backend-m6">
+  <Step>Run an S3-compatible store such as MinIO in Docker; create a private bucket, allow your frontend origin in its CORS settings (exposing the `ETag` header), and add a lifecycle rule.</Step>
+  <Step>Implement avatar upload with a two-phase flow: intent row, pre-signed POST with size and type limits, completion with HEAD verification.</Step>
+  <Step>Implement multipart upload for videos with batched part URLs, parallel uploads and resume via ListParts.</Step>
+  <Step>Serve private files with short-lived pre-signed GETs aligned to the hour.</Step>
+  <Step>Write small tests for pure functions, medium tests using Testcontainers Postgres with a transaction per test, and one large end-to-end test.</Step>
+  <Step>Measure branch coverage, then run a mutation tester (Stryker, mutmut, go-mutesting) and kill surviving mutants.</Step>
+</ProjectSteps>
+
+### Definition of done
+
+- An avatar upload larger than the policy’s `content-length-range` is rejected by the storage server (S3 answers 400 with `EntityTooLarge`), and a file whose `Content-Type` breaks the policy is rejected too.
+- Calling “complete” for an upload whose object does not exist leaves the row `pending` and returns an error; after a real upload, the row is `ready` and records the size reported by HEAD.
+- Closing the tab halfway through a 1 GB video upload and reopening it resumes from ListParts and sends only the missing parts.
+- Requesting an object without a signature returns 403; a pre-signed GET works until it expires, then returns 403.
+- `curl -i -r 0-99` on a pre-signed GET returns 206 Partial Content with `Content-Range: bytes 0-99/` followed by the object’s size.
+- The bucket’s lifecycle configuration contains an `AbortIncompleteMultipartUpload` rule.
+- Small tests run in under a second with the network disabled; medium tests start real Postgres and storage containers, and no test sees another test’s rows.
+- The whole suite passes 20 runs in a row, and every surviving mutant is either killed by a new assertion or written down with a reason.
+
+## Practice exercises
+
+1. Explain why files written to a container’s own filesystem disappear when the container is replaced (a redeploy, a reschedule, scaling in), and the two-word fix.
+2. Compute the minimum part size for a 120 GB upload given the 10,000-part limit.
+3. Convert a test that sleeps for 200 ms into one that waits for a condition.
+4. Write a fake (in-memory) and a stub for the same repository interface, and explain when to use each.
+
+## Interview questions
+
+<QA q="How would you let users upload 10 GB videos?">
+
+A single PUT is limited to 5 GB on S3, so use a multipart upload directly from the browser to object storage: the API creates the upload and a `pending` row, hands out pre-signed URLs for batches of parts, the browser uploads parts in parallel and resumes with ListParts after a failure, and the API completes the upload and marks the row `ready`. An abort-incomplete-multipart lifecycle rule cleans up uploads that are never finished.
+
+</QA>
+
+<QA q="Mock or fake?">
+
+Prefer fakes and real dependencies for state-based tests; use mocks only when the interaction itself is the behaviour, such as sending exactly one email.
+
+</QA>
+
+<QA q="Is 100% coverage a good goal?">
+
+No. Coverage shows what ran, not what was checked. Look at uncovered branches and use mutation testing to judge assertion quality.
+
+</QA>
+
+<QA q="Why upload directly to object storage instead of through your API?">
+
+Large bodies would tie up your API servers’ memory, bandwidth and connections for minutes, run into load-balancer timeouts and request-size limits, and every byte would still have to be copied on to storage afterwards. Object storage is built for exactly this traffic. The API keeps control by signing each URL for one key, one operation, a short expiry and conditions such as size and type, and by owning the metadata row that says whether an upload is complete.
+
+</QA>
+
+<QA q="What does a pre-signed URL prove, and what can’t it do?">
+
+It proves that someone holding valid credentials authorised this exact operation (method, bucket, key and any signed headers or conditions) until the expiry time. It is a bearer capability: anyone who obtains the URL can use it until it expires, and a single URL cannot be revoked on its own: you would have to revoke the credentials that signed it, or change the bucket policy. Keep expiries short, and sign with credentials that can do no more than the URL needs.
+
+</QA>
+
+<QA q="What makes a test flaky, and how do you fix it?">
+
+Hidden non-determinism: real time (inject a clock), sleeps instead of waiting for a condition, shared state between tests (isolate data, roll back a transaction per test), test order, unseeded randomness, and real network calls to services you do not control. Reproduce it by running the test many times, fix the cause, and quarantine it meanwhile; adding automatic retries hides the bug instead of fixing it.
+
+</QA>
+
+## Further reading
+
+<Reading>
+
+- [Amazon S3 user guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html) — docs.aws.amazon.com
+- [Amazon S3: Uploading and copying objects using multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) — docs.aws.amazon.com
+- [Amazon S3: Sharing objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ShareObjectPreSignedURL.html) — docs.aws.amazon.com
+- [MDN: HTTP range requests](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Range_requests) — developer.mozilla.org
+- [Testcontainers](https://testcontainers.com/) — testcontainers.com
+- [Martin Fowler: Mocks Aren’t Stubs](https://martinfowler.com/articles/mocksArentStubs.html) — martinfowler.com
+
+</Reading>

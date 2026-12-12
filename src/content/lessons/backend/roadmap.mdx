@@ -1,0 +1,729 @@
+---
+title: "The Roadmap:"
+subtitle: "Backend from First Principles"
+kind: chapter
+number: 4
+module: foundations
+summary: "In which I unfold the whole map of the territory: every principle we will study, what each one covers, how they fit together into one request’s lifecycle, and where each stop lives in this book, with a tiny server that touches them all."
+epigraph:
+  quote: "Backend engineering is much more than building a set of CRUD APIs."
+  cite: "from this chapter"
+legacyId: 4
+---
+
+<Outcomes>
+
+- See the whole territory of backend engineering on one page, in six parts.
+- Say what each stop covers, and which chapter of this book takes it on.
+- Trace one request through routing, middleware, validation, the service layer, the database and back.
+- Recognise the threads (validation, caching, security) that run through many topics at once.
+- Read a small server in Node.js, Python or Go and point at every stop of the map inside it.
+
+</Outcomes>
+
+## Why a Roadmap?
+
+Backend engineering has a very wide scope. When I say backend engineering, I mean **much more than building a set of CRUD APIs**. The way I think about it, backend engineering is about building **reliable**, **scalable**, **fault-tolerant** and **maintainable** codebases, and **efficient systems**.
+
+If you set out to learn backend development today, you will find resources everywhere, at least a thousand of them. But how do you decide **what to learn**? How do you **prioritise**? How do you see the **big picture**: when, and how, all these different concepts come together?
+
+This is exactly why it takes people **years** to get their heads around many of these concepts and principles. Most people start with a **limited scope of training**, whether from a college, a bootcamp or a single course, and then build on top of it slowly, through **trial and error** and with the **help of other developers** over time.
+
+I know this because I lived it. I am a backend engineer, and when I started out I faced exactly this struggle. I had to constantly search for resources and learn from other developers. I read a lot of books on backend development. I studied **hundreds of open-source codebases** to see how people in the industry actually build things. It was a very **time-consuming** process.
+
+There is a second problem, too. People usually start backend development from the point of view of **one particular language or framework**: Express, Spring Boot, Ruby on Rails. The trouble is that you then look at every problem **through the lens of that language and its ecosystem**, and that lens has **blind spots**.
+
+Imagine you have worked with Ruby on Rails for years, and one day your company decides to **migrate to Go** for performance reasons. How much of your knowledge can you transfer, if you never understood the **underlying systems**?
+
+So I decided to put together a comprehensive list of lessons, built on the **foundational concepts of a backend system**. They come from the many books I have read over the years and the open-source codebases I have studied. This chapter is that list: the roadmap for the rest of the book.
+
+## Going deeper: What CRUD Means
+
+**CRUD** stands for **Create, Read, Update, Delete**, the four basic things you can do to stored data. A great deal of backend work does come down to CRUD: create a user, read a list of orders, update a profile, delete a comment. That is why many people think backend engineering *is* CRUD. My point is that CRUD is the surface. Underneath it sit the questions that make a system trustworthy: what happens when the database is slow, when a million users arrive, when an attacker sends malformed input, when the server must restart mid-request. Those are the questions this roadmap is built around.
+
+## The Shape of the Journey
+
+Here is the whole map on one page. I have grouped the topics into six parts, roughly in the order we will meet them. Most stops get a chapter of their own; a few share one with their neighbours, and the table at the end of this chapter tells you exactly where each one lives.
+
+```stack title="The roadmap, in six parts"
+I | How a backend works | the request’s journey · HTTP · routing · serialization {accent}
+II | Who, what, how safely | auth · validation · middleware · request context
+III | Structure, APIs, data | handlers · REST · databases · business logic
+IV | Supporting systems | caching · emails · task queues · search
+V | Running reliably | errors · config · observability · shutdown · security
+VI | Growing | scaling · concurrency · files · real-time · testing
+VI | Shipping | twelve-factor · OpenAPI · webhooks · DevOps
+```
+
+Read it top to bottom and you can see the logic. Part I is how a single request reaches your code and leaves it again. Part II decides who may send it and whether it is well-formed. Part III is what your code does with it. Part IV is the machinery around it, Part V keeps it running when things break, and Part VI is how it grows and gets shipped.
+
+Now let me walk you through every stop, and tell you what we will cover at each one.
+
+## Part I: How a Backend Works
+
+### The big picture
+
+The first stop, which you have already walked in [What Is a Backend](/backend/what-is-a-backend/), is a very **high-level understanding** of how backend systems work behind the scenes. We followed a request from the **browser** as it travels through different **hops**: **DNS**, the **network**, the **firewalls**, across the **internet**, and how it is **routed to our backend server** sitting on a remote **AWS** machine. Then we saw how the server **responds**, and what that response looks like. That gives you a vivid picture of how systems communicate: how a **client** talks to a **server**, and how the server answers.
+
+### HTTP
+
+From there we move to the **HTTP protocol**: the role it plays, how communication is established through it, and what **raw HTTP messages** look like. We study **HTTP headers** and their roles, including the different types: **request headers**, **representation headers**, **general headers** and **security headers**.
+
+We look at the **HTTP methods** (GET, POST, PUT, DELETE and the rest), when to use each, and the **semantics and principles** behind them. We study the **CORS flow** and how it works: how a **simple request** differs from a **preflight request**, and what a preflight looks like as it travels from the browser to the server and back.
+
+We examine **HTTP responses**: their structure, the different **status codes** a server returns, when to return which, and the most commonly used ones. Then **HTTP caching** and its techniques, such as **ETags** and **max-age** headers. We compare **HTTP/1.1**, **HTTP/2** and **HTTP/3**. We see how **content negotiation** works between client and server using headers, how **persistent connections** work, and **HTTP compression** with **gzip**, **deflate**, **Brotli (br)** and the newer **Zstandard (zstd)**, including which is most common. Finally, the security side: **SSL**, **TLS** and **HTTPS**.
+
+### Routing
+
+Next, **routing**: how routing **maps URLs to server-side logic**, and how routes connect to **HTTP methods**. We cover the parts of a route, such as **path parameters** and **query parameters**, and the different kinds of routes: **static**, **dynamic**, **nested**, **hierarchical**, **catch-all (wildcard)** and **regular-expression-based** routes.
+
+We look at **API versioning** through HTTP and its different techniques, the best way to **deprecate** an old version, and the industry’s best practices. We see the benefits of **route grouping** for versioning, permissions and shared middleware. And we discuss how to **secure routes** and how to **optimise route matching** performance.
+
+### Serialization and deserialization
+
+Then we move to **serialization** and **deserialization**. Serialization is how, before sending data over the network, our server **translates it into a particular format**. Deserialization is the reverse: how the server translates data received from a client over the internet into **its own native format**. We look at why this is needed and how it enables **interoperability**.
+
+We compare formats: **text-based** formats such as **JSON** and **XML**, and **binary** formats such as **Protocol Buffers (protobuf)**, along with their **performance differences** and when to use which. We see how different programming languages implement serialization.
+
+We go deep into **JSON**: its structure; its data types (**strings, numbers, booleans, null, arrays and objects**); how **nested objects and collections** are handled; and how deserializing into native data structures works, such as a **Python dictionary**, a **Go struct** or a **JavaScript object**. We study the **common errors**: **missing or extra fields**, **null values**, **date serialization** and **time-zone** issues; and how to write **custom serialization**.
+
+We cover **error handling** during serialization (**invalid data**, **conversion errors**, **unknown fields**) and the **security concerns**, such as **insecure deserialization** and **injection attacks**, which is why we **parse into plain data and validate it before using it**, for example against a **JSON Schema**. Finally, performance: shrinking serialized data through **compression** and by **removing unnecessary fields**, and the trade-off between **readability and performance**. With a text format you can simply read the payload; with a binary format you can’t, but binary formats are smaller and usually faster to parse. Choosing between them is a real, valid trade-off.
+
+## Part II: Who, What and How Safely
+
+### Authentication and authorization
+
+Then we come to **authentication** and **authorization**: why we use them, and the different kinds. Authentication can be **stateful** or **stateless**; we will look at **basic authentication**, **bearer token** authentication, **sessions**, **JWTs** and **cookies**. We go deep into the **OAuth** protocol and **OpenID Connect**, and see how **API keys** and **multi-factor authentication** work. We study **salting**, **hashing** and other **cryptographic techniques**. For authorization we explore **ABAC**, **RBAC** and **ReBAC** (attribute-, role- and relationship-based access control).
+
+Then the **security best practices**: **securing cookies**; avoiding **CSRF**, **XSS** and **man-in-the-middle** attacks; and **audit logging**, which means recording authentication and authorization events so you can monitor **failed login attempts**, **privilege escalation** and **access to sensitive resources**.
+
+We look at **obscuring authentication-related error messages**, so that detailed errors do not **leak information to attackers**, and at handling edge cases: keeping responses **consistent across different failure modes**, with **rate limiting** and **account lockout**.
+
+And we will see how to avoid **timing attacks**. Attackers can exploit **differences in response time** to infer valid credentials. For example, the error for a wrong password may take slightly longer than the error for an unknown username, because checking a password involves **hashing**, a cryptographic operation that is deliberately slow. From that tiny difference, someone could guess which usernames are valid. It is very difficult to exploit, but we do not want to leave any security holes.
+
+### Validation and transformation
+
+The next topic is **validation** and **transformation**. There are several kinds of validation:
+
+- **Syntactic validation**: is this string a valid **email**? A valid **phone number**? A valid **date format**?
+- **Semantic validation**: does the value make sense? A **date of birth cannot be in the future**; a person’s **age should be between 1 and 120**.
+- **Type validation**: does the input match the expected type: **string**, **integer**, **array**, **object**?
+
+We will look at best practices, and at the difference between **client-side** and **server-side** validation. Client-side validation improves the **user experience** with instant feedback, but **server-side validation is the true security** layer, because it is the **gateway to your business logic**. It matters even when the client already validates: anyone can skip your frontend and call the API with `curl`. We will discuss **failing fast**, returning early to avoid unnecessary processing, and keeping frontend and backend validation **consistent**.
+
+Then **transformations**:
+
+- **Type casting**: converting a string to a number or back. Anything we receive in **query or path parameters is a string**. If we expect a numeric **ID**, we must convert it before it reaches our handlers. That step is a transformation, handled in the validation pipeline.
+- **Date formats**: the frontend may send one format while we expect a **timestamp**.
+- **Normalisation**: **lower-casing an email**, **trimming whitespace**, **adding a country code** to a phone number.
+- **Sanitisation**: cleaning user-submitted strings, such as stripping HTML tags from a comment before it is ever shown to other users.
+
+One correction to a very common belief: sanitising input is **not** how you stop **SQL injection**. You stop it with **parameterized queries**, where the database receives the SQL and the values separately, so a value can never be read as SQL, whatever characters it contains. We will see exactly why in the security chapter.
+
+And **complex validation logic**:
+
+- **Relationship validation**: a form with **password** and **confirm password** must have identical values.
+- **Conditional validation**: a **partner name** field is only required if **married** is true.
+- **Chain validation**: lower-case a string, **remove special characters**, then **check its length**.
+
+We will cover **error handling in validation**: sending **meaningful messages** the user can act on, **aggregating all validation errors** into one response, and **obscuring** sensitive messages (say "invalid credentials," not "invalid password"). We will see how to handle **failed transformations** gracefully, such as **invalid JSON** or a failed **date conversion**, and the **performance trade-offs** of validation: returning early and avoiding **redundant** checks.
+
+```flow title="A validation pipeline: collect every error, then fail fast"
+in: Raw input [gateway] (path, query and body)
+coerce: Coerce types ("42" → 42)
+norm: Normalise (trim, lower-case the email)
+check: Syntactic and semantic checks (valid email? birth date in the past?)
+any: Any errors? [decision]
+bad: 400 or 422 (every error in one response) {err}
+ok: Handler and business logic {ok}
+in -> coerce {main}
+coerce -> norm {main}
+norm -> check {main}
+check -> any {main}
+any -> ok: no {main}
+any -> bad: yes
+```
+
+Notice the two ideas living together here. Inside the pipeline we **collect** every problem, so the user can fix the whole form at once. At the pipeline’s edge we **fail fast**: if anything is wrong, the request stops there, and invalid input never reaches the business logic. Whether that rejection is a **400** or a **422** is a convention your API picks once and keeps; FastAPI, for example, uses 422 for validation errors.
+
+### Middleware
+
+Then **middleware**: what it is, when to use it, and its common use cases. We look at its role in the request cycle (**pre-request** middleware and **post-response** middleware) and at the **flow**: middlewares are **chained**, each executed in sequence and **passing control to the next** until the request reaches its final **handler**. Then the response travels back out through the same layers in reverse, which is how a logging middleware can measure how long the whole request took.
+
+**Order matters.** A typical order is: **log the request**, check whether the user is **authenticated**, do **validation**, do **route handling**, then **error handling**. We will see how the **next function** works, and how a middleware can **exit early** and **short-circuit** the pipeline, for example by answering **401** when there is no token, so the handler never runs.
+
+```stack variant=nested title="Middleware wraps the handler: the outermost layer runs first"
+Logging + request ID | times and logs every response
+Error handler | any exception becomes a JSON error
+CORS + security headers | answers preflights
+Authentication | 401 without valid credentials
+Router + validation | 404, or 400/422 on bad input
+Handler | business logic, then services and the database
+```
+
+Draw it as layers of an onion rather than a line of boxes, and two details of the order make sense:
+
+- **Logging sits outermost**, so it sees the final status code of every request, including the ones an inner layer rejected or that crashed.
+- **The error handler wraps everything inside it.** In Express you register it *last*, which is why the order above says "then error handling", but it catches errors from every layer registered before it, so it behaves like the outer layer it is drawn as here.
+
+<Callout kind="production" title="Two ordering bugs I see in real codebases">
+
+- **Authentication before CORS.** A browser’s preflight `OPTIONS` request never carries your `Authorization` header. If auth runs first, every preflight gets a 401, and every write from your frontend fails with a "CORS error" that has nothing to do with CORS.
+- **Validation as global middleware.** Each route expects a different body, so validation usually runs **after** the router has picked a route, with that route’s own schema. Only generic checks, such as a maximum body size, belong in front of the router.
+
+</Callout>
+
+We will meet the common middlewares:
+
+- **Security middleware**, adding security headers such as **X-Content-Type-Options**, **Strict-Transport-Security** and **Content-Security-Policy**; adding the right **CORS headers**; preventing **CSRF**; and **rate limiting**.
+- **Authentication middleware**, so that **route-protection logic is reused** across the app.
+- **Logging and monitoring middleware**, for **request logging** and **structured logging**, for observability and easier debugging in production.
+- **Error-handling middleware**, which catches and formats application-level errors for **consistent API responses**.
+- **Compression and performance middleware**, which compresses response bodies to send less data over the network.
+- **Body-parsing middleware**, which parses **JSON**, **URL-encoded forms** and **file uploads**, including **multipart data**.
+
+And performance and scalability: keeping middleware **lightweight and efficient**, applying it in the **correct order**, and seeing how order affects both **performance** and **security**.
+
+### Request context
+
+Next, **request context**: the **metadata passed through** middlewares, controllers and services. It is **request-scoped state**, valid only for the duration of one request. We will explore the **request lifecycle**, maintaining state for its duration, and **sharing data across layers without coupling** them.
+
+Its components include the **request metadata** (the **HTTP method**, **URL**, **headers**, **query parameters** and **body**); **session and user information** (the authentication middleware fetches the user and **injects it into the context**, so it is available for that request); **tracking and logging information** such as **request IDs** and **trace IDs**; and **request-specific data** injected along the way, such as cached data or permission checks.
+
+We will cover its use cases (**authentication**, **rate limiting**, **tracing**, **logging**), its connection to middleware, and **timeouts**: **request timeouts**, **custom timeouts** and **cancellation signals**. Best practices: keep it **lightweight** to avoid memory overhead, **clean it up** after the request to prevent **memory leaks**, and avoid **tightly coupling** components through it or **over-relying** on it to pass data around.
+
+## Going deeper: The Request Lifecycle
+
+Put the last few topics together and you can see the lifecycle of a single request inside a backend. It is worth holding this sequence in your head, because nearly every later chapter adds detail to one step of it:
+
+1. The request arrives, and **global middleware** runs in order: logging, CORS, authentication, rate limiting, body parsing.
+2. A **request context** is filled in along the way: a request ID, the current user, deadlines.
+3. The router **matches** the method and path to one handler.
+4. The input is **validated and transformed** against that route’s schema.
+5. The **handler** calls a **service**, which applies the business rules.
+6. The service calls a **repository**, which talks to the **database** (and perhaps a cache).
+7. The result is **serialized** and sent back with the right **status code** and **headers**.
+8. If anything fails, **error-handling** middleware turns it into a consistent error response, and the failure is **logged**.
+
+```sequence title="One request through the layers of the map"
+C: Client [browser]
+A: API layer [server] (middleware, handler)
+S: Service [service] (business rules)
+D: Postgres [db]
+C -> A: POST /api/v1/books
+    Authorization: Bearer …
+    {"title":"  Dune "}
+note over A: auth, route, validate, trim
+A -> S: createBook("Dune")
+S -> D: INSERT INTO books
+D --> S: one row {ok}
+S --> A: Book
+A --> C: 201 Created {ok}
+    Location: /api/v1/books/7
+    {"id":7,"title":"Dune"}
+```
+
+### The whole map in one small server
+
+Here is that lifecycle as a tiny but complete server. It is deliberately small: the list of books stands in for the service and database layers. But every stop of Parts I, II and V is in it, and each one is marked with a comment.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js (Express 5)"
+import express from 'express';
+
+const app = express();
+const books = [];                                   // stands in for the service and database layers
+
+app.use((req, res, next) => {                       // middleware: log every request
+  const start = performance.now();
+  res.on('finish', () => {
+    console.log(req.method, req.originalUrl, res.statusCode, `${(performance.now() - start).toFixed(1)} ms`);
+  });
+  next();                                           // pass control to the next layer
+});
+app.use(express.json());                            // deserialization: JSON text → object
+
+app.post('/api/v1/books', (req, res) => {           // routing: method + path → handler
+  const title = req.body?.title;
+  if (typeof title !== 'string' || title.trim() === '') {           // validation
+    return res.status(400).json({ error: 'title is required' });
+  }
+  const book = { id: books.length + 1, title: title.trim() };      // transformation: trim
+  books.push(book);
+  res.status(201).location(`/api/v1/books/${book.id}`).json(book);  // serialization: object → JSON
+});
+
+app.use((err, req, res, next) => {                  // error handling: registered last
+  if (err.type === 'entity.parse.failed') {         // body-parser could not read the JSON
+    return res.status(400).json({ error: 'invalid JSON' });
+  }
+  console.error(err);
+  res.status(500).json({ error: 'internal error' }); // never leak the stack trace
+});
+
+const server = app.listen(3000);
+process.on('SIGTERM', () => server.close(() => process.exit(0)));  // graceful shutdown
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI)"
+import time
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+from fastapi import FastAPI, Request, Response
+from pydantic import BaseModel, StringConstraints
+
+books: list[dict] = []                               # stands in for the service and database layers
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield                                            # the server is running
+    print("closing resources")                       # graceful shutdown: after in-flight requests finish
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")                              # middleware: log every request
+async def log_requests(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)              # pass control to the next layer
+    ms = (time.perf_counter() - start) * 1000
+    print(request.method, request.url.path, response.status_code, f"{ms:.1f} ms")
+    return response
+
+
+class NewBook(BaseModel):                            # deserialization, validation and transformation
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+@app.post("/api/v1/books", status_code=201)          # routing: method + path → handler
+async def create_book(body: NewBook, response: Response):
+    book = {"id": len(books) + 1, "title": body.title}
+    books.append(book)
+    response.headers["Location"] = f"/api/v1/books/{book['id']}"
+    return book                                      # serialization: dict → JSON
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (net/http, Go 1.22+)"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type book struct {
+	ID    int    `json:"id"`
+	Title string `json:"title"`
+}
+
+var (
+	mu    sync.Mutex
+	books []book // stands in for the service and database layers
+)
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v) // serialization: struct → JSON
+}
+
+func createBook(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil { // deserialization
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	in.Title = strings.TrimSpace(in.Title) // transformation
+	if in.Title == "" {                    // validation
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "title is required"})
+		return
+	}
+	mu.Lock()
+	b := book{ID: len(books) + 1, Title: in.Title}
+	books = append(books, b)
+	mu.Unlock()
+	w.Header().Set("Location", "/api/v1/books/"+strconv.Itoa(b.ID))
+	writeJSON(w, http.StatusCreated, b)
+}
+
+func logRequests(next http.Handler) http.Handler { // middleware: log every request
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r) // pass control to the next layer
+		log.Println(r.Method, r.URL.Path, time.Since(start))
+	})
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/books", createBook) // routing: method + path → handler
+
+	srv := &http.Server{Addr: ":3000", Handler: logRequests(mux)}
+	go func() {
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	<-ctx.Done() // graceful shutdown: wait for SIGTERM or Ctrl+C
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil { // stop accepting, finish in-flight requests
+		log.Println("shutdown:", err)
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+Three requests against the Node.js version show the happy path, a validation failure and a deserialization failure:
+
+```text frame="terminal" title="Trying the Node.js version with curl"
+$ curl -s -w '  → %{http_code}\n' localhost:3000/api/v1/books -H 'Content-Type: application/json' -d '{"title":"  Dune "}'
+{"id":1,"title":"Dune"}  → 201
+$ curl -s -w '  → %{http_code}\n' localhost:3000/api/v1/books -H 'Content-Type: application/json' -d '{"title":""}'
+{"error":"title is required"}  → 400
+$ curl -s -w '  → %{http_code}\n' localhost:3000/api/v1/books -H 'Content-Type: application/json' -d '{"title":'
+{"error":"invalid JSON"}  → 400
+```
+
+The Go version answers the same way. FastAPI answers the last two with **422** and its own detailed error format, because Pydantic does the validation for you. Notice how little of this is "the business logic": one line that builds a book. Everything else is the roadmap.
+
+## Part III: Structure, APIs and Data
+
+### Handlers, controllers and CRUD
+
+Then **handlers** and **controllers**: the **MVC pattern**; the responsibilities of **handlers**, **controllers** and **services**; and **reducing code with middleware**. We cover **centralised error handling** in handlers, and **consistent success and error formats**, and how to implement them in controllers.
+
+We look at **CRUD operations** and how they map to **HTTP methods**. **POST** is usually used for creation and submissions, returning **201 Created**, or **400** for a bad request. **GET** fetches either a **list** of resources or a **single** resource. **PUT** and **PATCH** update resources, and **DELETE** deletes them. We will see how to implement **pagination**, a **search API**, **sorting** and **filtering**, and the best practices: **strict validation**, **consistent response formatting**, **limiting payloads**, **redacting sensitive fields**, **error handling**, **authentication** and **authorization**.
+
+### REST
+
+Next, **RESTful architecture** and the best practices for REST APIs: **designing APIs around resources**, sticking to **HTTP semantics**, and best practices for **filtering** and **pagination**. We look at versioning techniques (**URI versioning**, **header versioning**, **query-string** and **media-type** versioning), designing APIs with the **OpenAPI** specification in mind, **content negotiation**, **capturing exceptions with meaningful messages**, supporting **client-side caching** with **ETags**, and **optimising large requests and responses**.
+
+### Databases
+
+After that, a very important topic: **databases**. We compare **relational** and **non-relational** databases, and when to use which. We look at theory such as **ACID** and the **CAP theorem**; basic **querying** and **joins**; and design best practices: **schema design** and **indexing**. We cover optimisation (**query optimisation**, **caching**, **connection pooling**), **data integrity** (**constraints**, **validations**, **transactions** and **concurrency**), how **ORMs** work and whether to use one, and **database migrations**.
+
+### The business logic layer
+
+Then the **business logic layer** (**BLL**) and its role. Think of the request cycle as three layers. **Validation**, **routing**, **middlewares**, and **handlers and controllers** all belong to the **presentation layer**, because they deal with the user’s data, accepting it or sending it back. In the middle sits the **business logic layer**, with the **core business logic**. At the bottom is the **data access layer**, which deals with the database, performing **queries**, **inserts** and **deletes**. The business logic layer uses the data access layer behind the scenes.
+
+```stack title="The three layers of a backend" flow="Request|Response"
+1 | Presentation | routing · middleware · validation · handlers
+2 | Business logic | services · domain models · business rules {accent}
+3 | Data access | repositories: the only code that runs SQL
+DB | Database | Postgres, plus caches and other stores
+```
+
+Requests travel down and results travel back up, and that direction is the rule that makes this work: each layer only calls the one directly **below** it. A handler never writes SQL, and a repository never knows it was reached through HTTP. That is what lets you test the business rules without a web server, and swap Postgres for something else without touching your handlers.
+
+We will look at design principles: **separation of concerns**, **single responsibility**, **open/closed** and **dependency inversion**. We will see what a business logic layer contains: **services**; **domain models** that represent core entities such as a **user** or an **order**; **business rules**; and **business validation** logic. And we will cover service-layer best practices, and how to **handle errors properly and propagate them** from the service layer to the presentation layer.
+
+## Part IV: Supporting Systems
+
+### Caching
+
+Then **caching**: why we need it, and how it differs from **database persistence**. The kinds of caching: **in-memory**, **browser** and **database** caching; and the need for **client-side** and **server-side** caching.
+
+We cover the caching **strategies**: **cache-aside**, **write-through**, **write-behind (write-back)** and **read-through**. The **eviction** strategies: **LRU**, **LFU**, **TTL** and **FIFO**. The need for **cache invalidation**: **manual**, **time-to-live** and **event-based** invalidation. And the **levels** of caching: **L1**, in memory; **L2**, network-distributed; and **hierarchical caching**, which combines them, keeping **frequently used data** in a small, fast L1 cache and **less frequently used data** in a larger, slower L2 cache.
+
+We will look at caching for web apps (**static assets**, and **API responses** via headers), caching with databases, such as **query caching** (storing the results of **heavy joins in Redis**), and the **cache hit and miss ratio** and how to optimise it.
+
+### Transactional emails
+
+Next, **transactional emails**: what they are for, their common use cases, and their anatomy: the **subject**, the **preheader**, and the **body** with its **header**, **main content**, **call to action (CTA)** and **footer**. And how to **personalise** them with **dynamic parameters**.
+
+### Task queues and scheduling
+
+Then **task queuing** and **scheduling**. Common uses for queues: **sending emails**, **processing image files**, **third-party integrations** such as **payment processing** or **webhooks**, and **offloading heavy computation** such as **batch processing**.
+
+Here is an example. A user clicks a button to **clear all their data**. To do that we have to run different queries against many tables, which takes time. So instead of **blocking the request**, we **respond instantly** (often with **202 Accepted**) and **trigger a background job** by pushing it onto the task queue.
+
+For **scheduling**, the uses include **database backups**, **recurring notifications and reminders**, **data synchronisation**, and **maintenance** such as **clearing logs or caches**. We study the components of a task queue (the **producer** that creates a task, the **broker** that holds the queue, the **consumer** or worker that runs it, and the **result backend** where results are stored) and **task dependencies**, which may be **chains** or **parent–child** relationships. We will look at **task groups**, which run several tasks concurrently and wait for them all; **error handling and retries**; and **prioritisation and rate limiting**, for example processing **payments before notifications**.
+
+### Search with Elasticsearch
+
+Then **Elasticsearch**: why we use it and how it works behind the scenes, with techniques such as the **inverted index**, relevance scoring (the classic **TF-IDF**, term frequency times inverse document frequency, and **BM25**, its refinement, which Elasticsearch uses by default), **segments** and **shards**. Use cases include **type-ahead** experiences, **log analytics**, and **social-media search**, meaning **full-text search** over user profiles, posts and comments.
+
+We will see how to **create and manage indexes**; how to search, from **basic search** to **full-text search** and **relevance scoring**; and how to optimise by choosing **text versus keyword** fields, understanding **analyzers**, using **boosting**, and **paginating**. Then advanced patterns: **filtering**, **aggregation** and **fuzzy search**. We will see how **Kibana** makes Elasticsearch user-friendly, and best practices: **define field mappings explicitly**, **optimise the number of shards**, **index data in batches** and **avoid leading wildcards**, which force a scan of every term in the index.
+
+## Part V: Running Reliably
+
+### Error handling
+
+Then **error handling**. The types of errors: **syntax errors**, **runtime errors** and **logical errors**. The strategies: **fail-safe** versus **fail-fast**, **graceful degradation**, and **preventing errors** in the first place. The practices: **catch early**, **don’t swallow errors**, use **custom error types**, **fail gracefully**, **log errors** and use **stack traces**.
+
+We will see how **global error handlers** work, how to handle **user-facing errors** with **friendly messages** and **actionable feedback**, and why **monitoring and logging** matter for error handling, with tools such as **Sentry** or the **ELK stack**, and **alerts** by **email** or **Slack**.
+
+### Configuration management
+
+Next, **config management**: what it is, how it brings **flexibility**, and how it **decouples environment-specific settings from application logic**. Use cases include running in **different environments**; safely managing **sensitive data** such as **API keys**, **database passwords** and **private certificates**; and **enabling or disabling features dynamically** without changing the codebase.
+
+The types of config: **static** (DB credentials, API endpoints), **dynamic** (**feature flags**, **rate limits**) and **sensitive** (credentials, tokens, secrets). The sources: a **.env file**, **JSON** or **YAML**. And the differences between **environment variables**, **command-line flags** and **static files**.
+
+### Logging, monitoring and observability
+
+Then a very important topic: **logging, monitoring and observability**, and how they differ, along with **tracing**. The types of logs: **system**, **application**, **access** and **security** logs. The **levels**: **debug**, **info**, **warn**, **error** and **fatal**. **Structured** versus **unstructured** logging. Best practices: **centralised logging**, **log rotation and retention**, **contextual, meaningful** logs, and **never logging sensitive data** such as passwords or API keys.
+
+For **monitoring**: **infrastructure monitoring**, **application performance monitoring (APM)** and **uptime monitoring**, with tools such as **Prometheus** and **Grafana**; and **alerts**, defined by **thresholds**, while avoiding **alert fatigue** by only creating **actionable**, meaningful alerts. For **observability**: its **three pillars**, which are **logs, metrics and traces**, along with the best practices, and the **security and compliance** of log management.
+
+### Graceful shutdown
+
+After that, **graceful shutdown**: why we need it and how it works. You need it when **servers restart**, when **scaling** in cloud environments, with **microservices**, and with **long-running jobs**. It works through **signal handling**. **SIGTERM** (sent by Kubernetes, systemd or your deploy tool) and **SIGINT** (Ctrl+C in a terminal) are polite requests your code can catch. **SIGKILL** is different: it **cannot be caught**, and it is exactly what arrives if you ignore the polite signals for too long. The steps are as follows.
+
+```timeline title="A graceful shutdown, step by step (example timings)" unit="s"
+1. Capture SIGTERM | 0-0.3 ok
+2. Stop accepting requests | 0.3-1 cpu "close listener"
+3. Finish in-flight requests | 1-12 wait "draining"
+4. Close resources | 12-14 io "DB pool, queues"
+5. Exit with code 0 | 14-14.3 ok
+If still running at 30 s | 30-36 err "SIGKILL"
+mark 30 "deadline" {err}
+```
+
+The deadline is real. On Kubernetes, for example, a pod gets **30 seconds** by default between SIGTERM and SIGKILL. Finish your five steps inside that window and no request is cut off halfway and no connection is left dangling; overrun it and the process dies wherever it happens to be.
+
+<MCQ q="Kubernetes has sent your server SIGTERM. Thirty seconds later it is still draining requests. What arrives next, and can your code react to it?" options={["SIGINT, which you should handle exactly like SIGTERM", "SIGKILL, which cannot be caught: the process stops immediately", "SIGHUP, which asks the server to reload its configuration", "A second SIGTERM, which forces the shutdown handler to run again"]} answer={1}>
+
+After the grace period, Kubernetes sends SIGKILL. No handler can run for it, so whatever is in flight is lost. That is why your own drain timeout must be shorter than the grace period.
+
+</MCQ>
+
+### Security
+
+Then **security** across the whole codebase. Avoiding attacks: **SQL injection**, **NoSQL injection**, **XSS**, **CSRF**, **broken authentication** and **insecure deserialization**. The principles of secure software design: **least privilege**, **defence in depth**, **fail-secure defaults**, **separation of duties** and **security by design**. And the importance of **input validation and sanitisation**, **parameterized queries**, **rate limits**, **Content Security Policy**, **CORS**, **SameSite cookies**, and **monitoring security events**.
+
+## Part VI: Growing and Shipping
+
+### Scaling and performance
+
+Next, **scaling and performance**. The metrics: **response time** and **resource utilisation**; **identifying bottlenecks**. **Caching and database optimisation**: avoiding the **N+1 query problem**, using **joins** properly, using **lazy loading** where appropriate, and adding **indexes** to speed up reads on frequently queried fields such as **foreign keys** or **search fields**.
+
+**Batch processing** to reduce database load on large data sets. **Avoiding memory leaks** by closing **file handles** and **database connections**, and cleaning up after long processes. **Reducing network overhead** with smaller payloads and **compression**. **Performance testing and profiling**.
+
+And the best practices for performant code: write **clear, maintainable code first** and avoid **premature optimisation**; write **modular** code so components can be optimised individually; make sure the system **degrades gracefully** rather than crashing when a resource is under load or unavailable; and **offload non-critical work** such as emails or logging to **background processes** and task queues, freeing resources for critical operations.
+
+### Concurrency and parallelism
+
+Then **concurrency** and **parallelism**: how they differ, how **concurrency helps with I/O-bound** tasks, and how **parallelism helps with CPU-bound** tasks.
+
+### Object storage and large files
+
+**Object storage** and large files: the common use cases for services such as **AWS S3**, managing large files with **chunking** and **streaming**, and **multipart file uploads**.
+
+### Real-time systems
+
+**Real-time backend systems**: **WebSockets**, **server-sent events** and **pub/sub architecture**.
+
+### Testing and code quality
+
+**Testing and code quality**: the types of testing (**unit**, **integration**, **end-to-end**, **functional**, **regression**, **performance**, **load and stress**, **user acceptance** and **security** testing); **test-driven development**; **automating tests in CI/CD**; managing quality with **linting and formatting** tools; and quality metrics such as **cyclomatic complexity**, which counts the number of independent paths through a function, and the **maintainability index**, which quantifies how easy code is to maintain from its complexity, lines of code and other factors.
+
+### The Twelve-Factor App
+
+Then a very interesting set of principles called the **Twelve-Factor App**.
+
+### OpenAPI
+
+Then **OpenAPI** standards: why we need them and why we should stick to them; the benefits; the use cases, such as **documentation** and **automation**; and the surrounding ecosystem, such as **Swagger** and **Postman**. We will cover the history, from **Swagger to OpenAPI**, the versions currently in use, and the key concepts of an OpenAPI document: **API paths**, **request and response definitions**, **parameters** and **schemas**. Its structure: **metadata**, **paths**, **components**, **security definitions** and **responses**. What changed in **OpenAPI 3.1** (full alignment with **JSON Schema**) and in the newer **3.2**, the tooling (**Swagger UI**, **Postman** and more), best practices such as **avoiding duplication** and **sticking to standards**, and a very interesting development method: **API-first development**, where you write your OpenAPI spec **first** and only then build the APIs.
+
+### Webhooks
+
+Then **webhooks**: use cases such as **notifications** and **third-party integrations**; the difference between an API and a webhook for the same use case (with an API you might have to **poll**, which is client-initiated, whereas a webhook is a **server-initiated push**); the key components (the **webhook URL**, **event triggers**, the **payload**, the **HTTP method** and **response handling**); best practices such as **signature verification**, **HTTPS**, **quick responses**, **retry logic** and **logging**; **testing webhooks with ngrok**; and real-world cases: **Stripe** payment processing, **GitHub**, **Slack**, **Discord**, **Twilio** and more.
+
+### DevOps
+
+And finally, the **DevOps** concepts a backend engineer should be familiar with: **continuous integration**, **continuous delivery** and **continuous deployment**; practices such as **infrastructure as code**, **config management** and **version control**; tools such as **Docker** for containers, **Kubernetes** for orchestration, and **CI/CD pipelines**; **horizontal versus vertical scaling**; and deployment strategies such as **blue-green** and **rolling** deployments.
+
+That is everything. That is all the ground we will cover in the chapters ahead.
+
+<Ornament />
+
+## How to Use This Map
+
+A map is not meant to be memorised in one sitting. Here is how I suggest you use it:
+
+- **Come back to the map at the top of this chapter often.** Before each chapter, find where it sits on the map and which neighbours it connects to.
+- **Notice the threads.** Some ideas appear again and again: validation shows up in middleware, security and serialization; caching shows up in HTTP, databases and performance. Those repeated threads are the deepest principles.
+- **Do not skip the "boring" parts.** Configuration, logging and graceful shutdown never appear in tutorials, yet they are what separate a demo from a production system.
+- **Hold the request lifecycle in your head.** Almost every topic is one step of the eight-step journey described earlier in this chapter.
+
+And here is where each stop lives in this book:
+
+| Part | Where to find it |
+| --- | --- |
+| I. How a backend works | [What Is a Backend](/backend/what-is-a-backend/) (the request’s journey), [HTTP](/backend/http/), [Routing](/backend/routing/), [Serialization](/backend/serialization/) |
+| II. Who, what, how safely | [Authentication and Authorization](/backend/authentication-and-authorization/), [Validations and Transformations](/backend/validation-and-transformation/); middleware and request context share a chapter with [Controllers, Services and Repositories](/backend/controllers-services-repositories/) |
+| III. Structure, APIs, data | The same controllers chapter (handlers and business logic), [REST API Design](/backend/rest-api-design/), [Databases with Postgres](/backend/databases-postgres/) |
+| IV. Supporting systems | [Caching](/backend/caching/), [Task Queues](/backend/task-queues/) (a transactional email is its opening example), [Full-Text Search](/backend/full-text-search/) |
+| V. Running reliably | [Error Handling](/backend/error-handling/), [Configuration](/backend/configuration/), [Observability](/backend/observability/), [Graceful Shutdown](/backend/graceful-shutdown/), [Security](/backend/security/) |
+| VI. Growing and shipping | [Scaling, part one](/backend/scaling-part-1/) and [part two](/backend/scaling-part-2/), [Concurrency](/backend/concurrency/), [Object Storage, part one](/backend/object-storage-part-1/) and [part two](/backend/object-storage-part-2/), [Testing](/backend/testing/), [The Twelve-Factor App](/backend/twelve-factor-app/), [OpenAPI](/backend/openapi/), [Webhooks](/backend/webhooks/), [DevOps](/backend/devops/) |
+
+Real-time systems are the one stop without a chapter of their own in this edition; you will meet server-sent events in the HTTP chapter.
+
+## Looking Back
+
+That is the whole territory. It looks enormous laid out like this, but remember that it is one request’s lifecycle, plus the machinery that keeps that lifecycle fast, safe and running. Every chapter from here on zooms into one piece of it.
+
+<KeyPoints title="Remember">
+
+- Backend engineering is about **reliable, scalable, fault-tolerant, maintainable** systems, not just CRUD APIs.
+- People take years to learn it because they start from a **narrow course** and one **language’s lens**, then fill gaps by **trial and error**.
+- This roadmap is drawn from **books** and **hundreds of open-source codebases**, organised around **foundational concepts** that transfer across languages.
+- It runs from **how a request travels**, through **HTTP, routing, serialization, auth, validation, middleware and context**, to **REST, databases and business logic**, **caching, queues and search**, **errors, config, observability, shutdown and security**, and finally **scaling, concurrency, files, real-time, testing, twelve-factor, OpenAPI, webhooks and DevOps**.
+- Middleware is an **onion**: logging outermost, the error handler around everything, CORS before authentication, validation per route.
+- Each layer calls only the one **below** it: presentation, business logic, data access.
+- **Parameterized queries** stop SQL injection; **SIGKILL** cannot be caught, so finish shutting down before it arrives.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| CRUD | Create, Read, Update, Delete: the four basic data operations. |
+| Fault-tolerant | Able to keep working, perhaps in a reduced way, when parts of the system fail. |
+| Serialization | Turning in-memory data into a format that can be sent or stored (e.g. JSON). |
+| Deserialization | Turning received data back into the language’s native structures. |
+| Middleware | Functions that run in sequence around a request, each passing control to the next. |
+| Request context | Request-scoped state passed through the layers for one request’s lifetime. |
+| Presentation layer | Routing, middleware, validation and handlers: the layer dealing with incoming and outgoing data. |
+| Business logic layer | Services, domain models and business rules. |
+| Data access layer | Repositories that query and modify the database. |
+| Parameterized query | A query whose values are sent separately from the SQL text, so they can never be run as SQL. |
+| Cache eviction | Rules for which cached items to remove when space runs out (LRU, LFU, TTL, FIFO). |
+| Task queue | A system that hands slow work to background workers. |
+| BM25 | The relevance-scoring formula Elasticsearch uses by default; a refinement of TF-IDF. |
+| SIGTERM / SIGKILL | The polite "please stop" signal a process can catch, and the forced stop it cannot. |
+| Graceful shutdown | Stopping a server without cutting off requests or leaving resources open. |
+| Observability | Understanding a system’s internal state from its logs, metrics and traces. |
+
+## Check Your Understanding
+
+<MCQ q="User input ends up in a SQL query. What actually prevents SQL injection?" options={["Stripping quotes and semicolons from the input", "Validating the input in the browser before it is sent", "Parameterized queries, so the database never reads a value as SQL", "Lower-casing and trimming the input"]} answer={2}>
+
+Stripping characters is fragile and breaks legitimate data (a surname like O’Brien), and client-side checks can be skipped. With a parameterized query, the SQL and the values travel separately, so no value can change the query’s structure.
+
+</MCQ>
+
+<MCQ q="In the three-layer model, which layer should be the only one that runs SQL?" options={["The presentation layer", "The business logic layer", "The data access layer", "The middleware"]} answer={2}>
+
+Repositories in the data access layer own every query. Services call repositories; handlers call services. Keeping SQL in one layer is what lets you test business rules without a database and change the database without touching handlers.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What four qualities do I say backend engineering is really about?">
+
+Reliable, scalable, fault-tolerant and maintainable codebases and efficient systems.
+
+</Question>
+
+<Question q="Give the two reasons people take years to learn backend engineering.">
+
+People start from a limited course and then learn by trial and error over years; and they learn through one language or framework’s lens, leaving blind spots when they switch.
+
+</Question>
+
+<Question q="What is the difference between syntactic, semantic and type validation? Give an example of each.">
+
+Syntactic: is this a valid email or date format? Semantic: does it make sense, e.g. a birth date not in the future, an age between 1 and 120? Type: is it a string, integer, array or object?
+
+</Question>
+
+<Question q="Why is server-side validation necessary even when the client validates?">
+
+Client-side validation is for user experience. Server-side validation is the real security, because it guards the business logic, and clients can be bypassed with a tool as simple as curl.
+
+</Question>
+
+<Question q="In what order did I suggest middlewares run, and why should CORS come before authentication?">
+
+Log the request, authenticate, validate, route handling, then error handling (which, although registered last in Express, catches errors from everything before it). CORS must run before authentication because a browser’s preflight OPTIONS request carries no credentials; if authentication runs first, every preflight fails with 401.
+
+</Question>
+
+<Question q="Why does validation usually run after the router, not as global middleware?">
+
+Because each route expects a different input, so it needs that route’s own schema. Only generic checks, such as a maximum body size, belong before the router.
+
+</Question>
+
+<Question q="Name the three layers of a backend and which components belong to each.">
+
+Presentation (routing, middleware, validation, handlers); business logic (services, domain models, business rules and validation); data access (repositories and queries).
+
+</Question>
+
+<Question q="Why would you push &quot;clear all my data&quot; into a task queue?">
+
+Because it means many slow queries across many tables. Queueing it lets you respond instantly instead of blocking the request.
+
+</Question>
+
+<Question q="List the five steps of a graceful shutdown.">
+
+Capture the signal, stop accepting new requests, finish in-flight requests, close external resources, terminate the app.
+
+</Question>
+
+<Question q="Which shutdown signals can your code handle, and which can it not?">
+
+SIGTERM and SIGINT can be caught and handled (treat them the same). SIGKILL cannot be caught or ignored; it stops the process immediately, which is why the shutdown must finish before the platform’s deadline.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [The Twelve-Factor App](https://12factor.net/): the short manifesto behind Part VI, worth reading in one sitting.
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110): the specification behind Part I.
+- [OWASP Top Ten](https://owasp.org/www-project-top-ten/): the most common web application security risks, which Parts II and V defend against.
+- [Kubernetes: Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/): how termination, the grace period and SIGKILL work on the most common platform.
+- [The OpenAPI Specification](https://spec.openapis.org/oas/latest.html): the latest version of the API contract format.
+
+</Reading>
+
+## Chapter Summary
+
+| Part | What it covers |
+| --- | --- |
+| I. How a backend works | The request’s journey; HTTP (headers, methods, CORS, status codes, caching, versions, negotiation, compression, TLS); routing; serialization. |
+| II. Who, what, how safely | Authentication and authorization; validation and transformation; middleware; request context. |
+| III. Structure, APIs, data | Handlers and controllers; CRUD; REST; databases; the business logic layer. |
+| IV. Supporting systems | Caching; transactional emails; task queues and scheduling; Elasticsearch. |
+| V. Running reliably | Error handling; configuration; logging, monitoring and observability; graceful shutdown; security. |
+| VI. Growing and shipping | Scaling and performance; concurrency; object storage; real-time; testing; twelve-factor; OpenAPI; webhooks; DevOps. |
+| The lifecycle | Middleware, routing, validation, handler, service, repository, database, serialization, error handling. |

@@ -1,0 +1,885 @@
+---
+title: "Advanced: Distributed Algorithms and Performance"
+kind: concepts
+number: 11
+module: building-blocks
+summary: "Raft log replication, vector clocks, CRDTs, gossip, cache stampedes, tail latency, queueing, adaptive concurrency limits and stream windows, with the numbers behind each."
+concepts:
+  - { id: "raft-log", title: "Raft Log Replication and Commit", type: interactive }
+  - { id: "vector-clocks", title: "Vector Clocks and Conflict Detection", type: interactive }
+  - { id: "crdts", title: "CRDTs: Conflict-Free Replicated Data Types", type: interactive }
+  - { id: "gossip-spread", title: "Gossip Protocols: Epidemic Spread", type: interactive }
+  - { id: "cache-stampede", title: "Cache Stampede (Thundering Herd)", type: interactive }
+  - { id: "tail-latency", title: "Tail Latency, Fan-Out and Hedged Requests", type: interactive }
+  - { id: "queueing", title: "Queueing Theory: Utilization and Latency", type: interactive }
+  - { id: "adaptive-concurrency", title: "Adaptive Concurrency Limits (AIMD)", type: interactive }
+  - { id: "stream-windows", title: "Stream Processing: Windows and Watermarks", type: interactive }
+---
+
+<Outcomes>
+
+- Say exactly when a Raft entry is committed, and why a leader never commits an old-term entry by counting copies.
+- Compare two vector clocks and decide whether one version replaces the other or both must be kept.
+- Explain why a state-based CRDT converges, and which invariants it cannot protect.
+- Estimate how many gossip rounds a rumor needs, and what message loss costs.
+- Stop a cache stampede with single-flight, leases or probabilistic early refresh.
+- Calculate how fan-out and utilisation inflate latency, and size a pool with Little's law.
+- Explain how adaptive concurrency limits and watermarks trade latency against overload and completeness.
+
+</Outcomes>
+
+## Raft Log Replication and Commit
+
+<Lead>Electing a leader is half of Raft. The other half is replicating a log: the leader appends entries and sends them to followers, and an entry from the leader's current term is committed once a majority stores it. Append commands, crash followers, and watch the commit index stall and recover.</Lead>
+
+<Viz kind="raftlog" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Clients send commands to the leader, which appends them to its log.
+- AppendEntries messages copy entries to followers; followers acknowledge.
+- An entry from the leader's current term is committed when a majority (3 of 5) has it, and every entry before it commits with it; then every node applies them to its state machine in order.
+- A follower that falls behind or restarts is caught up by the leader from where its log diverges.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Linearizable replicated state with automatic failover.</Pro>
+  <Con>Every write needs a majority round trip; a minority cannot accept writes.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Each log entry holds an index, the term in which a leader created it, and a command. The leader keeps two numbers per follower: `nextIndex`, the next entry to send, and `matchIndex`, the highest entry known to be stored there.
+
+Every `AppendEntries` call carries `prevLogIndex` and `prevLogTerm`, the position and term of the entry just before the new ones. A follower accepts only if its own log has an entry at that index with that term. If not, it refuses, and the leader lowers `nextIndex` and retries further back until the logs agree. The follower then deletes any conflicting entries after that point and appends the leader's. Two logs that agree on one (index, term) pair therefore agree on everything before it.
+
+The leader moves `commitIndex` to the highest index N stored on a majority, **but only if entry N is from its current term**. Entries from earlier terms are never committed by counting copies. They commit when a current-term entry after them does. Figure 8 of the Raft paper shows why: an old entry on a majority can still be overwritten by a later leader that never had it. Followers learn the commit index from the `leaderCommit` field of the next message.
+
+```sequence title="One write in a three-node cluster: committed at 2 of 3"
+C: Client [browser]
+L: Leader [server] (term 3)
+F1: Follower 1 [server]
+F2: Follower 2 [server] (slow)
+C -> L: SET x = 5
+note over L: append entry 7, term 3
+L -> F1: AppendEntries
+    prev: 6, term 3
+    entries: [7]
+L -> F2: AppendEntries
+F1 --> L: success, match 7 {ok}
+note over L: 2 of 3 have 7: commit, apply {ok}
+L --> C: OK
+L -> F1: heartbeat, leaderCommit 7
+```
+
+### Worked example: where is the commit index?
+
+A five-node cluster is in term 6. The leader's `matchIndex` values, its own included:
+
+| Server | Leader | S2 | S3 | S4 | S5 |
+| --- | --- | --- | --- | --- | --- |
+| matchIndex | 9 | 9 | 8 | 7 | 5 |
+
+Sorted from high to low: 9, 9, 8, 7, 5. The third value, 8, is stored on three servers, a majority. If entry 8 was written in term 6, the commit index moves to 8. If entry 8 is from term 5, the leader waits until entry 9 (term 6) reaches a majority, and then 8 and 9 commit together.
+
+### What goes wrong
+
+- **Acknowledging before fsync.** A follower that acks from memory and then loses power has "stored" an entry that is gone. The majority rule assumes durable storage.
+- **A follower far behind.** Replaying millions of entries is slow, so the leader sends a snapshot instead (`InstallSnapshot` in the paper). Without snapshots and log compaction, disks fill up.
+- **Big entries.** Every write passes through one leader and one log. Keep large blobs out of the log and store references.
+
+<Callout kind="production" title="Commit latency is mostly disk and network">
+
+A write commits after a majority has written it to stable storage. Its latency is about one network round trip plus one fsync on the slowest member of the fastest majority. Put consensus logs on fast local SSDs, and keep members within a few milliseconds of each other.
+
+</Callout>
+
+<UseWhen>etcd, Consul, CockroachDB, TiKV, Kafka KRaft, and any strongly consistent replicated store.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Explain that a 5-node cluster tolerates 2 failures and why even-sized clusters add cost but no extra tolerance.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Vector Clocks and Conflict Detection
+
+<Lead>When replicas accept writes independently, you need to know whether one version replaced another or whether they happened concurrently. Vector clocks answer this exactly. Update replicas, sync them, and compare with last-write-wins.</Lead>
+
+<Viz kind="vclock" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Each replica keeps a counter per replica; a local update increments its own entry.
+- Version A happened before B if every entry of A ≤ the matching entry of B and at least one is smaller; if neither dominates, they are concurrent.
+- Concurrent versions are kept as siblings for the application (or a CRDT) to merge.
+- Last-write-wins picks one by timestamp and silently discards the other.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Never loses concurrent updates silently.</Pro>
+  <Con>Siblings push merge logic to the application; vectors grow with replicas.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A vector clock holds one counter per replica. Three rules:
+
+1. When replica i updates a value, it increments its own entry.
+2. When replicas sync, every entry becomes the larger of the two values.
+3. To compare A and B, check each entry. If every entry of A is ≤ B's and at least one is smaller, B descends from A and can replace it. If each has an entry larger than the other's, the writes were **concurrent** and both must be kept.
+
+Dynamo-style databases attach the clock to each stored value. The client reads a value with its clock (the "context") and sends that context back with its next write, so the server knows which versions the write has already seen. Here is the example from Amazon's Dynamo paper, with three servers Sx, Sy and Sz:
+
+```flow title="Version history from the Dynamo paper"
+direction down
+d1: D1 (Sx=1)
+d2: D2 (Sx=2)
+d3: D3 (Sx=2, Sy=1) {warn}
+d4: D4 (Sx=2, Sz=1) {warn}
+d5: D5 (Sx=3, Sy=1, Sz=1) {ok}
+d1 -> d2: write via Sx
+d2 -> d3: write via Sy
+d2 -> d4: write via Sz
+d3, d4 -> d5: client merges, Sx writes
+```
+
+D3 and D4 are concurrent: D3 has an Sy entry that D4 lacks, and D4 has an Sz entry that D3 lacks. A read returns both. The client merges them, and the new version D5 descends from both.
+
+### Worked example: compare three pairs
+
+| A | B | Entry by entry | Result |
+| --- | --- | --- | --- |
+| [2, 1, 0] | [2, 0, 1] | A is larger in slot 2, B in slot 3 | Concurrent: keep both |
+| [2, 1, 1] | [3, 1, 1] | B ≥ A everywhere, larger in slot 1 | B replaces A |
+| [1, 0, 0] | [1, 0, 0] | All equal | Same version |
+
+### What goes wrong
+
+- **One entry per client.** The clock grows with every client that ever wrote. Keep one entry per replica or coordinating server.
+- **Truncation.** Dynamo drops the oldest (node, counter) pair once a clock reaches a threshold, about 10 pairs. Lost history can make a descendant look concurrent: a false conflict, not lost data.
+- **Blind writes.** A client that writes without sending the context it read creates a new sibling every time, and the sibling list grows without limit.
+
+<UseWhen>Leaderless and multi-region databases (Dynamo-style), offline-first sync.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Say why last-write-wins is dangerous: clock skew can make an older write win.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## CRDTs: Conflict-Free Replicated Data Types
+
+<Lead>CRDTs are data structures whose replicas can be updated independently and always merge to the same result, with no coordination. Increment counters on partitioned replicas, merge them, and compare with a naive counter.</Lead>
+
+<Viz kind="crdt" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- G-Counter: each replica counts its own increments; the value is the sum; merge takes the max per replica.
+- PN-Counter: two G-Counters, one for increments and one for decrements.
+- OR-Set: adds carry unique tags so concurrent add and remove resolve predictably.
+- Merge is commutative, associative and idempotent, so order and duplicates do not matter.
+- Text CRDTs (Yjs, Automerge) power collaborative editors.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Always available writes; automatic convergence; works offline.</Pro>
+  <Con>Limited operations; metadata overhead; some invariants (like "balance ≥ 0") cannot be guaranteed.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+There are two families. **State-based** CRDTs send their whole state and combine states with a merge function that is commutative, associative and idempotent. Replicas that have received the same updates end in the same state, whatever the order and however many times a state was delivered. **Operation-based** CRDTs send operations instead, and need a delivery layer that delivers each operation once, in causal order.
+
+- **G-Counter:** a map from replica to count. Increment your own slot; the value is the sum; merge takes the max of each slot. Because max is idempotent, receiving the same state twice changes nothing. A merge that added the slots would double-count.
+- **PN-Counter:** two G-Counters, one for increments and one for decrements.
+- **LWW-Register:** keeps the value with the highest (timestamp, replica ID). It converges, but it drops one of two concurrent writes by design.
+- **OR-Set:** each add carries a unique tag, and a remove deletes only the tags it has seen. A concurrent add has a tag the remove never saw, so the add wins.
+
+```sequence title="A G-Counter after a partition: merge takes the max of each slot"
+A: Replica A [db]
+B: Replica B [db]
+note over A: 3 likes: A=3, B=0
+note over B: 2 likes: A=0, B=2
+== partition heals ==
+A -> B: state A=3, B=0
+B -> A: state A=0, B=2
+note over A,B: both A=3, B=2: value 5 {ok}
+A -> B: same state, delivered again
+note over B: max changes nothing: still 5 {ok}
+```
+
+### Worked example: an OR-Set cart
+
+Two replicas share a cart. B removes milk while A, which has not heard of the removal, adds milk again:
+
+| Step | Replica A | Replica B |
+| --- | --- | --- |
+| 1 | add milk with tag a1: `milk: {a1}` | |
+| 2 | sync | `milk: {a1}` |
+| 3 | add milk with tag a2: `milk: {a1, a2}` | remove milk: drops tag a1 |
+| 4 | merge: `milk: {a2}` | merge: `milk: {a2}` |
+
+Both replicas end with milk in the cart. The remove deleted only the tag it had observed.
+
+### What goes wrong
+
+- **Invariants across replicas.** "Stock ≥ 0" cannot be enforced: two replicas can each sell the last item. Use coordination (consensus, or escrow that splits the stock between replicas) for those.
+- **Metadata growth.** Tags, tombstones and per-character IDs in text CRDTs add up. Libraries compact them, but budget for the overhead.
+- **Hidden last-write-wins.** Many "CRDT" fields are LWW-Registers. They converge, but one of two concurrent edits disappears.
+
+<UseWhen>Collaborative editing, distributed counters and likes, multi-region carts, offline apps.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Contrast with consensus: CRDTs give availability and convergence, not agreement on a single order.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Gossip Protocols: Epidemic Spread
+
+<Lead>In gossip, every node periodically shares information with a few random peers. Like an epidemic, a rumor reaches all n nodes in about log(n) rounds, even with message loss. Start a rumor and change the fan-out and loss rate.</Lead>
+
+<Viz kind="gossip" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Each round, every informed node contacts f random peers.
+- Coverage grows roughly exponentially, then saturates.
+- Push, pull and push-pull variants trade speed and bandwidth.
+- Used for membership (SWIM), failure detection, and replica metadata in Cassandra, Consul and Redis Cluster.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Scalable, robust to failures and loss, no coordinator.</Pro>
+  <Con>Probabilistic and eventually consistent; redundant messages.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Each round, every node that knows a rumor sends it to `f` random peers. At first the number of informed nodes grows roughly (f + 1)-fold per round. Near the end most messages reach nodes that already know, and the last few are found by chance. For push gossip with fan-out 1, Pittel proved that reaching all n nodes takes about `log2(n) + ln(n)` rounds: 16.9 for 1,000 nodes.
+
+There are three styles. In **push**, informed nodes send. In **pull**, every node asks a random peer for news, which is fast at the end. **Push-pull** does both in one exchange; Cassandra's once-a-second gossip with a random peer works this way. SWIM-style systems piggyback rumors on failure-detector pings and stop resending after a fixed count. HashiCorp memberlist gossips to 3 nodes every 200 ms and retransmits each update `4 × ceil(log10(n + 1))` times, which is 12 times in a 100-node cluster.
+
+```chart bar title="Rounds until all 1,000 nodes know: mean of 500 seeded runs of push gossip"
+Fan-out 1, no loss: 18.1
+Fan-out 1, 20% loss: 21.7 {warn}
+Fan-out 2, no loss: 10.7
+Fan-out 2, 20% loss: 12.6 {warn}
+Fan-out 3, no loss: 8.2
+Fan-out 3, 20% loss: 9.4 {warn}
+```
+
+### Worked example: 1,000 nodes, fan-out 3
+
+The simulation behind the chart needed 8.2 rounds on average, 7 at best and 10 at worst. At memberlist's 200 ms gossip interval that is about 1.6 seconds, and 2 seconds in the worst run. Losing one message in five added only about one round, because each node hears the rumor from several peers. Each node still sends just 3 messages per round, whatever the cluster size.
+
+### What goes wrong
+
+- **Gossiping full state.** Sending every node's state each round grows with the cluster. Exchange digests (versions) first, then send only newer entries.
+- **Expecting a deadline.** Gossip spreads fast with high probability, but nothing guarantees that every node has heard by a given time. Don't gate correctness on it.
+- **Split clusters.** Two groups that never pick each other stay apart. Shared seed nodes reconnect them.
+
+<UseWhen>Cluster membership and propagating state in large clusters.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Quote it: with fan-out 3, about log₃(n) + a few rounds reach everyone.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Cache Stampede (Thundering Herd)
+
+<Lead>When a hot cache key expires, hundreds of requests miss at once and all hit the database, which slows down and makes things worse. Expire a hot key under each strategy and watch database load and latency.</Lead>
+
+<Viz kind="stampede" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Single-flight / request coalescing: one request rebuilds the value; others wait for it.
+- Stale-while-revalidate: serve the old value immediately while one background refresh runs.
+- Probabilistic early expiration: refresh slightly before TTL, at random, so keys do not expire together.
+- Jittered TTLs avoid many keys expiring at the same moment.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Protects the database from load spikes caused by the cache itself.</Pro>
+  <Con>Waiting requests add latency; stale data is served briefly.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A stampede needs a hot key, an expensive rebuild and an expiry. Say a key serves 2,000 reads per second and rebuilding it takes 200 ms. When it expires, every read in those 200 ms misses: about 400 identical database queries at once. The database slows down, the rebuild takes longer, and more reads miss.
+
+The fixes either allow one rebuild per key, or refresh before the key expires:
+
+- **Single-flight.** The first miss rebuilds; concurrent misses wait for its result. Go ships it as `golang.org/x/sync/singleflight`. It works per process, so 20 app servers still send up to 20 queries.
+- **Leases.** The cache chooses who rebuilds. Facebook's memcache hands one client a lease token per key, at most once every 10 seconds, and tells the others to wait briefly and retry.
+- **Stale-while-revalidate.** Serve the old value while one request refreshes it in the background. HTTP caches support this as `Cache-Control: stale-while-revalidate` (RFC 5861).
+- **Probabilistic early refresh (XFetch).** Each read may refresh early, with a probability that rises as expiry approaches, so one read usually refreshes before anyone misses.
+
+```sequence title="Memcache leases: one client rebuilds, the others wait"
+A: Client A [server]
+B: Client B [server]
+M: Memcache [cache]
+D: Database [db]
+A -> M: get feed:42
+M --> A: miss + lease token
+B -> M: get feed:42
+M --> B: miss: wait, retry {warn}
+A -> D: query
+D --> A: rows
+A -> M: set with lease token
+B -> M: get feed:42 (retry)
+M --> B: hit {ok}
+```
+
+### Worked example: XFetch
+
+Store δ, the time the last rebuild took, next to the value. On each read, refresh early if `now − δ · β · ln(random()) ≥ expiry`, with β = 1 by default (Vattani, Chierichetti and Lowenstein, VLDB 2015). With r milliseconds left, one read refreshes with probability `e^(−r/δ)`:
+
+| Time left | 2,000 ms | 1,000 ms | 500 ms | 200 ms | 100 ms |
+| --- | --- | --- | --- | --- | --- |
+| Chance per read, δ = 200 ms | 0.00% | 0.67% | 8.2% | 36.8% | 60.7% |
+
+At 2,000 reads per second, a seeded simulation started the first refresh about 1.3 seconds before expiry and ran 2.7 rebuilds on average, instead of 400.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="xfetch.js"
+const cache = new Map(); // key -> { value, delta, expiry }, all in ms from performance.now()
+
+export async function get(key, rebuild, ttlMs, beta = 1) {
+  const e = cache.get(key);
+  const now = performance.now();
+  if (e && now - e.delta * beta * Math.log(Math.random()) < e.expiry) return e.value;
+  const value = await rebuild();
+  const delta = performance.now() - now; // how long the rebuild took
+  cache.set(key, { value, delta, expiry: performance.now() + ttlMs });
+  return value;
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="xfetch.py"
+import math
+import random
+import time
+
+cache = {}  # key -> (value, delta, expiry), all in seconds from time.monotonic()
+
+def get(key, rebuild, ttl, beta=1.0):
+    e = cache.get(key)
+    now = time.monotonic()
+    if e and now - e[1] * beta * math.log(1.0 - random.random()) < e[2]:
+        return e[0]
+    value = rebuild()
+    delta = time.monotonic() - now  # how long the rebuild took
+    cache[key] = (value, delta, time.monotonic() + ttl)
+    return value
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="xfetch.go"
+type entry struct {
+	value  any
+	delta  time.Duration // how long the last rebuild took
+	expiry time.Time
+}
+
+// Get is not safe for concurrent use; guard the map with a mutex in real code.
+func Get(cache map[string]entry, key string, rebuild func() any, ttl time.Duration, beta float64) any {
+	if e, ok := cache[key]; ok {
+		early := time.Duration(-float64(e.delta) * beta * math.Log(1-rand.Float64()))
+		if time.Now().Add(early).Before(e.expiry) {
+			return e.value
+		}
+	}
+	start := time.Now()
+	v := rebuild()
+	cache[key] = entry{v, time.Since(start), time.Now().Add(ttl)}
+	return v
+}
+```
+
+</Tab>
+</Tabs>
+
+### What goes wrong
+
+- **A rebuild lock with no timeout.** If the holder dies, everyone waits or everyone misses. Give the lock a TTL a little longer than a normal rebuild.
+- **Identical TTLs.** A cache filled in one batch expires in one batch. Add jitter, for example TTL × a random factor between 0.9 and 1.1.
+- **Lookups for keys that don't exist.** Every miss for a missing ID reaches the database. Cache "not found" briefly too.
+
+<Callout kind="production" title="Leases cut Facebook's peak database load 13-fold">
+
+In the 2013 NSDI paper on scaling memcache, Facebook watched a set of stampede-prone keys for a week. Without leases, their misses drove the database to a peak of 17,000 queries per second. With leases, the peak was 1,300. Databases are provisioned for peak load, so that difference is hardware.
+
+</Callout>
+
+<UseWhen>Any hot key: home page data, popular products, configuration, session data.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention this whenever you add a cache with TTLs to a high-traffic design.
+
+</Callout>
+
+<Related>[Ch. 13: Caching for Backend Engineers](/backend/caching/)</Related>
+
+## Tail Latency, Fan-Out and Hedged Requests
+
+<Lead>When one request fans out to many backends, the slowest one decides the response time. Even if each backend is slow only 1% of the time, a 100-way fan-out is slow about 63% of the time. Change the fan-out and try hedged requests.</Lead>
+
+<Viz kind="tail" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- P(request is slow) = 1 − (1 − p)^N for N parallel calls with slow probability p.
+- Hedged requests: if a call has not returned by the p95 time, send a duplicate to another replica and use the first answer.
+- Tied requests and cancellation keep the extra load small (a few percent).
+- Other tools: timeouts with partial results, load balancing by latency, reducing fan-out.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Hedging cuts p99 dramatically for small extra load.</Pro>
+  <Con>Duplicate work; only safe for idempotent reads.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+If each of N backends is slow with probability p, and the request waits for all of them, the request is slow with probability `1 − (1 − p)^N`. Dean and Barroso's "The Tail at Scale" gives two examples. With a 1-in-100 slow rate and 100 servers, 63% of requests are slow. With 1-in-10,000 and 2,000 servers, almost 1 in 5 are.
+
+The paper's two cheap fixes:
+
+- **Hedged requests.** Send to one replica. If it has not answered by the 95th-percentile latency, send a copy to a second replica, take the first answer and cancel the other. Only the slowest 5% get a copy, so extra load is about 5%.
+- **Tied requests.** Enqueue the request on two servers at once, each told about the other. The first to start work tells the other to drop its copy, so nobody waits for a timer.
+
+```timeline title="A hedged read: the copy wins and the original is cancelled" unit="ms"
+Client | 0-10 wait "waiting", 10-14 wait "copy in flight", 14-20 ok "done"
+Replica 1 | 0-14 gc "stuck behind a GC pause", 14-15 err "cancel"
+Replica 2 | 10-11 recv "copy", 11-13 cpu "lookup", 13-14 send "reply"
+mark 10 "p95: send copy" {warn}
+mark 14 "answer" {ok}
+```
+
+### Worked example: what hedging bought Google
+
+In the paper's BigTable benchmark, reading 1,000 keys spread over 100 servers, sending a hedge after 10 ms cut the 99.9th-percentile latency from 1,800 ms to 74 ms, with only 2% more requests. In another test, tied requests cut median latency by 16% and the 99.9th percentile by nearly 40%, adding less than 1% disk load.
+
+### What goes wrong
+
+- **Hedging writes.** A copy of a non-idempotent write runs twice. Hedge reads, or writes that carry an idempotency key.
+- **Hedging when everything is slow.** During overload, copies add load the system does not have. Cap hedges at a share of traffic, such as 5%.
+- **Averaging percentiles.** The mean of each server's p99 is not the fleet's p99. Merge the histograms, then compute.
+- **Measuring only at the server.** Time spent in client queues, the network and the load balancer is invisible there. Measure where the user waits.
+
+<UseWhen>Search, feeds, recommendation and any scatter-gather service.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Reference "The Tail at Scale" (Dean and Barroso): optimise the tail, not the average.
+
+</Callout>
+
+<Related>[Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Queueing Theory: Utilization and Latency
+
+<Lead>A server busy 50% of the time feels fast; at 90% it feels broken. Queueing theory explains why waiting time explodes as utilization approaches 100%. Change the arrival rate and number of servers and watch the queue live.</Lead>
+
+<Viz kind="queue" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Utilization ρ = arrival rate λ ÷ (servers × service rate μ).
+- For one server with random arrivals (M/M/1), average time in system W = 1 / (μ − λ): it grows without bound as λ approaches μ.
+- Little’s law: items in system L = λ × W, for any stable system.
+- Pooling servers (one queue, several servers) beats separate queues per server.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Predicts capacity needs before you hit the wall.</Pro>
+  <Con>Real traffic is burstier than the models; use them for intuition, then measure.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+For one server with random (Poisson) arrivals and random (exponential) service times, the M/M/1 model gives:
+
+- utilisation `ρ = λ / μ`
+- mean time in the system `W = 1 / (μ − λ)`, which is the service time × `1 / (1 − ρ)`
+- mean number in the system `L = ρ / (1 − ρ)`, which also equals `λ × W` (Little's law)
+
+The `1 / (1 − ρ)` factor is the whole story. At 50% busy, a request spends 2 service times in the system. At 90%, 10. At 99%, 100.
+
+```chart line unit="ms" x="utilisation %" title="M/M/1 mean latency for a 10 ms service time"
+x: 50 60 70 80 90 95
+latency: 20 25 33 50 100 200 {err}
+```
+
+Real traffic is burstier than Poisson. Kingman's approximation covers any distribution: wait in queue ≈ `ρ/(1 − ρ) × (ca² + cs²)/2 × service time`, where ca and cs are the coefficients of variation of the gaps between arrivals and of service times. Both equal 1 for M/M/1. At 80% utilisation and a 10 ms service time, the wait is 40 ms. If arrivals are burstier, with ca² = 4, it becomes 100 ms.
+
+### Worked example: one server, then four
+
+- One server, 10 ms per request (μ = 100/s), 80 requests per second: ρ = 0.8, W = 1 / (100 − 80) = 50 ms, and L = 4 requests in the system on average.
+- Four such servers, each with its own queue: still 50 ms.
+- The same four servers behind one shared queue (M/M/4 at 320 requests per second): 17.5 ms, because any idle server takes the next request. At 360 requests per second (90%), pooled is 29.7 ms and separate queues are 100 ms.
+- Little's law for a connection pool: at 400 requests per second and 50 ms each, 400 × 0.05 = 20 connections are busy on average. Size above that for bursts.
+
+### What goes wrong
+
+- **Planning for 90% utilisation.** Fine for batch jobs, painful for anything with a latency target.
+- **Unbounded queues.** A queue that can grow forever turns overload into latency for everyone. Bound it and reject the excess.
+- **A queue per server behind random balancing.** Random assignment loses most of the pooling benefit. Least-loaded or power-of-two-choices balancing recovers much of it.
+
+<UseWhen>Capacity planning, autoscaling targets, thread and connection pool sizing.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Say "we target \~60–70% utilization because latency rises sharply beyond that".
+
+</Callout>
+
+<Related>[Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Adaptive Concurrency Limits (AIMD)
+
+<Lead>A fixed concurrency limit is either too low (wasted capacity) or too high (overload). Adaptive limits borrow TCP’s congestion control: increase slowly while latency is good, cut sharply when it degrades. Degrade the server and compare fixed and adaptive limits.</Lead>
+
+<Viz kind="aimd" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Additive increase: raise the limit by a small step while latency stays near the baseline.
+- Multiplicative decrease: cut the limit (×0.9 in Netflix's AIMD, ×0.75 in this demo) when latency rises or errors appear.
+- Requests beyond the limit are rejected fast (429/503) instead of queueing.
+- Libraries: Netflix concurrency-limits (AIMD, Vegas and gradient algorithms) and Envoy's adaptive concurrency filter (a gradient algorithm).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Finds the real capacity automatically and protects latency.</Pro>
+  <Con>Oscillates around the limit; needs a good latency signal.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+By Little's law, the concurrency a server sustains at good latency is `throughput × latency`. A server that handles 800 requests per second at 50 ms holds 40 requests in flight. Allow 100, and the extra 60 wait in a queue. The right number changes whenever the server, its dependencies or the request mix change, so adaptive limiters keep measuring.
+
+Netflix's `AIMDLimit` is the simplest. After each request, if it was dropped or took longer than a timeout (5 s by default), the limit is multiplied by 0.9. Otherwise, if at least half the limit was in use, the limit grows by 1. It stays between 20 and 200 by default.
+
+Gradient algorithms react to rising latency before errors appear. Envoy's adaptive concurrency filter regularly measures `minRTT`, the latency with almost no load, by briefly allowing only 3 requests in flight. Then, on every update interval, it computes:
+
+```text title="Envoy's gradient controller"
+gradient = (minRTT + B) / sampleRTT          B = minRTT × buffer (25% by default)
+newLimit = gradient × limit + sqrt(limit)    gradient is kept between 0.5 and 2.0
+```
+
+`sampleRTT` is the p50 of recent requests by default. Requests over the limit get an immediate 503.
+
+```flow title="What an adaptive limiter does with each request"
+in: Request arrives [gateway]
+q: In flight below the limit? [decision]
+rej: Reject now with 503 {err}
+fwd: Forward, time the call {ok}
+upd: Adjust the limit {accent}
+in -> q
+q -> rej: no
+q -> fwd: yes
+fwd -> upd: on completion
+```
+
+### Worked example: one gradient step
+
+minRTT is 50 ms, so B = 12.5 ms. The limit is 100 and the p50 rises to 100 ms. The gradient is 62.5 / 100 = 0.625, so the new limit is 0.625 × 100 + √100 = 72.5, which rounds down to 72. When the p50 drops back to 50 ms, the gradient is 1.25 and the limit grows: 1.25 × 72 + √72 ≈ 98.
+
+### What goes wrong
+
+- **Mixed request costs.** A health check and a 2-second report share one latency signal, so the limit swings with the mix. Use one limiter per class of endpoint.
+- **Clients that retry 503s at once.** The rejected load comes straight back. Pair limits with retry budgets and backoff.
+- **minRTT probes.** While Envoy re-measures minRTT, only 3 requests may be in flight, and its docs warn of extra 503s during that window. They recommend jitter and retries to absorb them.
+
+<UseWhen>Service-to-service calls, gateways, database connection gates.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Connect it to Little’s law: concurrency = throughput × latency.
+
+</Callout>
+
+<Related>[Ch. 16: Error Handling and Fault-Tolerant Systems](/backend/error-handling/) · [Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Stream Processing: Windows and Watermarks
+
+<Lead>Stream processors (Flink, Kafka Streams, Spark, Beam) group events into time windows. Events arrive late and out of order, so a watermark decides when a window is complete. Play the stream and change the allowed lateness.</Lead>
+
+<Viz kind="windows" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Event time is when something happened; processing time is when the system sees it.
+- Tumbling windows are fixed and non-overlapping; sliding and session windows also exist.
+- The watermark says "no more events older than T are expected"; windows before it are finalised.
+- A larger watermark delay (the demo's "allowed lateness" slider) gives more complete results, but later. Events behind the watermark are late: dropped, sent to a side output, or used to update a fired window if you set Flink's separate `allowedLateness`.
+- Exactly-once results come from checkpointed state plus transactional or idempotent sinks.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Correct results by event time despite delays and reordering.</Pro>
+  <Con>Trade-off between latency and completeness; state management.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A watermark is the stream's claim that "no more events with timestamps up to T are expected". The usual way to generate it is a **bounded out-of-orderness** rule: track the largest event time seen and subtract a fixed bound. Flink's `forBoundedOutOfOrderness(Duration.ofSeconds(3))` emits the largest timestamp minus 3 s minus 1 ms.
+
+A window covering event times [0 s, 10 s) fires when the watermark reaches its last millisecond, 9.999 s. With a 3 s bound, that happens once an event stamped 13 s or later has arrived.
+
+When an operator reads several inputs, such as Kafka partitions, its watermark is the **minimum** of theirs. One slow or silent partition holds back every window. Flink's `withIdleness(...)` marks an input idle after a quiet period, so it stops holding down the minimum.
+
+```arch title="An operator's watermark is the minimum of its inputs"
+p0: Partition 0 [stream] (watermark 15 s)
+p1: Partition 1 [stream] (watermark 12 s)
+p2: Partition 2 [stream] (silent: watermark 4 s) {warn}
+op: Window operator [worker] (watermark 4 s) {err}
+p0, p1, p2 -> op
+```
+
+```java title="Flink: a 3-second bound, and idle inputs ignored after 1 minute"
+WatermarkStrategy
+    .<Click>forBoundedOutOfOrderness(Duration.ofSeconds(3))
+    .withTimestampAssigner((click, ts) -> click.timestampMillis())
+    .withIdleness(Duration.ofMinutes(1));
+```
+
+### Worked example: 10-second windows with a 3-second bound
+
+Events in arrival order (ignoring the 1 ms):
+
+| Arrival | Event time | Watermark after it | Result |
+| --- | --- | --- | --- |
+| 1st | 2.0 s | −1.0 s | Added to [0, 10) |
+| 2nd | 8.5 s | 5.5 s | Added to [0, 10) |
+| 3rd | 11.0 s | 8.0 s | Opens [10, 20) |
+| 4th | 9.2 s | 8.0 s | 1.8 s out of order, still added to [0, 10) |
+| 5th | 13.4 s | 10.4 s | [0, 10) fires with 3 events |
+| 6th | 7.7 s | 10.4 s | Late: its window already fired |
+
+The 6th event was 5.7 s behind the newest one. A 6 s bound would have counted it, but every window would then close 3 s later.
+
+### What goes wrong
+
+- **Processing-time windows for money.** A consumer that restarts and replays an hour of events puts them all into the current window. Bill by event time.
+- **One idle partition.** Windows never fire. Turn on idleness detection.
+- **Late data dropped silently.** Flink drops late events by default. Route them to a side output (`sideOutputLateData`) and count them; a rising count means the bound is too small.
+- **An oversized bound.** Every result waits for it: a 5-minute bound means dashboards are at least 5 minutes old.
+
+<UseWhen>Real-time analytics, fraud detection, metrics aggregation, billing.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Always ask "by event time or processing time?" when a design counts things per minute.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A Raft leader in term 5 finds that entry 8, written in term 4, is now stored on 3 of 5 servers. What can it do?" options={["Mark entry 8 committed straight away", "Commit entry 8 only when a later entry from term 5 reaches a majority", "Rewrite entry 8 with term 5 and ask for votes on it", "Ask the followers to vote on entry 8"]} answer={1}>
+
+Raft commits by counting copies only for entries from the leader's current term. Entry 8 commits indirectly when a term-5 entry after it is stored on a majority. Committing it directly could break safety, as Figure 8 of the Raft paper shows.
+
+</MCQ>
+
+<MCQ q="Version A has the vector clock [3, 1, 0] and version B has [2, 2, 0]. What should the database do?" options={["Keep A, because its first entry is larger", "Keep B, because its entries add up to more", "Keep both as siblings, because neither dominates", "Keep whichever has the later wall-clock timestamp"]} answer={2}>
+
+A is larger in the first slot and B is larger in the second, so neither saw the other's write. They are concurrent, and something must merge them: the application, the user, or a CRDT.
+
+</MCQ>
+
+<MCQ q="A service takes 10 ms per request and runs at 90% utilisation. Using the M/M/1 model, what is the mean time a request spends in the system?" options={["11 ms", "19 ms", "100 ms", "900 ms"]} answer={2}>
+
+W = service time / (1 − ρ) = 10 ms / 0.1 = 100 ms. Nine tenths of that is waiting in the queue.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does a G-Counter merge take the maximum of each slot instead of adding the slots?">
+
+Max is idempotent: merging the same state twice gives the same result. A sum would double-count every time a state was delivered again, and gossip delivers states many times.
+
+</Question>
+
+<Question q="In an OR-Set, replica B removes an item while replica A concurrently adds it again. Why does the item survive the merge?">
+
+A remove deletes only the tags it has observed. A's new add carries a fresh tag that B never saw, so after the merge that tag, and the item, remain.
+
+</Question>
+
+<Question q="About how many rounds does push gossip with fan-out 1 need to reach 1,000 nodes, and what does 20% message loss cost?">
+
+About log2(1000) + ln(1000), roughly 17 rounds; the simulation averaged 18.1. With 20% loss it averaged 21.7, only a few rounds more, because nodes hear the rumor from many peers.
+
+</Question>
+
+<Question q="Why does single-flight inside each app server not fully stop a cache stampede?">
+
+It deduplicates only within one process. With 20 app servers, a hot key can still trigger 20 rebuilds at once. Leases or a lock in the shared cache reduce that to one.
+
+</Question>
+
+<Question q="A request fans out to 100 backends, each slow 1% of the time. What share of requests is slow, and what does hedging at the p95 cost?">
+
+1 − 0.99^100, about 63%. Hedging sends a copy only for calls slower than the p95, so it adds about 5% more backend requests.
+
+</Question>
+
+<Question q="A service handles 800 requests per second at 50 ms each. How many requests are in flight on average?">
+
+By Little's law, L = λ × W = 800 × 0.05 = 40. An adaptive limiter should settle near that number while latency stays at 50 ms.
+
+</Question>
+
+<Question q="Why can one silent Kafka partition stop all event-time windows from firing?">
+
+An operator's watermark is the minimum of its inputs' watermarks. A partition with no events never advances its watermark, so the minimum stays put until the input is marked idle.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Raft commits an entry when a majority stores it and it is from the current term; earlier entries commit underneath it.
+- Vector clocks detect concurrency exactly: A precedes B only if every entry is ≤ and at least one is smaller.
+- State-based CRDTs converge because merge is commutative, associative and idempotent; they cannot enforce global invariants.
+- Gossip reaches n nodes in O(log n) rounds and shrugs off heavy message loss.
+- Stop stampedes with one rebuild per key (single-flight, leases) or by refreshing early (XFetch, stale-while-revalidate).
+- Fan-out multiplies tail latency as 1 − (1 − p)^N; hedging reads after the p95 costs about 5% extra load.
+- Latency grows as 1 / (1 − ρ): keep latency-sensitive services well below full utilisation, and share queues.
+- Adaptive limits track throughput × latency and reject the excess fast; watermarks trade completeness for latency.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [In Search of an Understandable Consensus Algorithm (Raft)](https://raft.github.io/raft.pdf): sections 5.3 and 5.4 cover log replication and the Figure 8 commit rule.
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf): vector clocks and reconciliation in production.
+- [A comprehensive study of Convergent and Commutative Replicated Data Types](https://inria.hal.science/inria-00555588) by Shapiro, Preguiça, Baquero and Zawirski.
+- [Optimal Probabilistic Cache Stampede Prevention](https://www.vldb.org/pvldb/vol8/p886-vattani.pdf) by Vattani, Chierichetti and Lowenstein: the XFetch rule.
+- [Scaling Memcache at Facebook](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf): leases against stale sets and thundering herds.
+- [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/) by Jeffrey Dean and Luiz André Barroso.
+- [Netflix concurrency-limits](https://github.com/Netflix/concurrency-limits): AIMD, Vegas and gradient limiters.
+- [Envoy adaptive concurrency filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/adaptive_concurrency_filter): the gradient controller and minRTT measurement.
+- [The Dataflow Model](https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf) by Akidau et al.: windows, watermarks and triggers.
+- [Flink: Timely Stream Processing](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/): event time and watermarks in Flink.
+
+</Reading>

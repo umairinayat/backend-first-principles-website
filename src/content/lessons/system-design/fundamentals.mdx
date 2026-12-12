@@ -1,0 +1,983 @@
+---
+title: "Fundamentals"
+kind: concepts
+number: 1
+module: building-blocks
+summary: "The vocabulary and numbers every design starts from: the path of one request, DNS, latency, estimation, scaling, availability, CAP and consistency."
+concepts:
+  - { id: "request-lifecycle", title: "The Life of a Request", type: flow }
+  - { id: "dns", title: "DNS Resolution", type: flow }
+  - { id: "latency-numbers", title: "Latency Numbers", type: interactive }
+  - { id: "estimation", title: "Back-of-the-Envelope Estimation", type: interactive }
+  - { id: "scaling", title: "Vertical vs Horizontal Scaling", type: flow }
+  - { id: "availability", title: "Availability and the Nines", type: interactive }
+  - { id: "cap", title: "CAP Theorem", type: interactive }
+  - { id: "consistency-models", title: "Consistency Models", type: reference }
+---
+
+<Outcomes>
+
+- Follow one request from a name to a response, and say what happens at each hop and where the milliseconds go.
+- Read a `dig +trace`, and explain referrals, TTLs and negative caching.
+- Use the latency numbers, and the speed of light, to reject a design before you build it.
+- Turn a product statement into requests per second, storage and bandwidth in a couple of minutes.
+- Say what has to change in an application before it can scale out, and why the database is the hard part.
+- Compute the availability of a chain of dependencies, and turn an SLO into an error budget.
+- State CAP precisely, use PACELC, and pick a consistency model by naming the anomaly it prevents.
+
+</Outcomes>
+
+## The Life of a Request
+
+<Lead>Every system design is an elaboration of one picture: a client resolves a name, reaches a load balancer, an application server does work against caches and databases, and a response flows back. Learn this path and every later concept is a box you add to it.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["user","Browser",70,180,"client"],["dns","DNS",230,60,"svc"],["lb","Load balancer",260,220,"lb"],["app","App server",450,220,"svc"],["cache","Redis cache",650,110,"cache"],["db","Postgres",650,300,"db"]],"scenarios":[{"name":"Cache miss","steps":[["user","dns","api.shop.com?","The browser asks DNS for the IP of the domain."],["dns","user","203.0.113.7","DNS answers with the load balancer’s address (often cached for minutes)."],["user","lb","GET /products/42","HTTPS request travels to the load balancer, which terminates TLS."],["lb","app","forward","The load balancer picks a healthy, stateless app instance."],["app","cache","GET product:42","Cache-aside: check Redis first."],["cache","app","miss","Not cached yet.","err"],["app","db","SELECT …","Fall back to the database, using an index."],["db","app","row","The row comes back in a few milliseconds."],["app","cache","SET (TTL 60s)","Populate the cache for the next reader.","async"],["app","lb","200 JSON","Serialize and respond."],["lb","user","200 JSON","The browser renders the product.","ok"]]},{"name":"Cache hit","steps":[["user","lb","GET /products/42","The DNS answer is cached by the browser and OS, so we go straight to the load balancer."],["lb","app","forward","Any instance will do: state lives outside the servers."],["app","cache","GET product:42","Check the cache."],["cache","app","hit","Served from memory in under a millisecond; the database is never touched.","ok"],["app","lb","200 JSON","Respond."],["lb","user","200 JSON","Fast path complete.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- DNS maps a name to an IP; answers are cached at many levels.
+- A load balancer spreads requests across identical, stateless servers.
+- The app reads from a cache first and falls back to the database.
+- Each hop adds latency, and each component can fail independently.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Simple mental model that scales to any architecture.</Pro>
+  <Pro>Each layer can be scaled and replaced independently.</Pro>
+  <Con>Every added layer is another thing to monitor and another failure point.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Follow one request, `GET https://api.shop.com/products/42`, from a browser in Europe to servers in Virginia.
+
+1. **Name to address.** The browser checks its own DNS cache, then the operating system's. On a miss, the OS sends a UDP query to port 53 of a recursive resolver (your ISP's, `1.1.1.1`, `8.8.8.8`), which answers from its cache or walks the hierarchy (next section).
+2. **Connection.** A TCP handshake to the load balancer's IP costs one round trip, a TLS 1.3 handshake one more. The load balancer holds the certificate, so encryption ends there.
+3. **Routing.** An L7 load balancer reads the path and headers, picks a healthy backend, and forwards the request over a connection it already holds open. It adds `X-Forwarded-For` (the client's IP) and a request ID that every later log line can carry.
+4. **Work.** The app asks Redis first, well under a millisecond away. On a miss it borrows a pooled database connection, runs an indexed query, and writes the row back to Redis with a TTL.
+5. **Response.** The bytes return over the same connections. The browser keeps its connection open, so the next request skips steps 1 and 2.
+
+So a new visitor pays mostly for round trips, not for your code: at an 80 ms round trip, TCP and TLS cost 160 ms before the request leaves. And every arrow is a separate place to set a timeout, record a metric, and fail.
+
+```sequence title="A request on a new connection, message by message (Redis miss not shown)"
+B: Browser [browser]
+L: Load balancer [lb] (TLS ends here)
+A: App server [server]
+D: Postgres [db]
+B -> L: SYN
+L --> B: SYN-ACK
+B => L: ClientHello + SNI
+L --> B: ServerHello … Finished
+B => L: GET /products/42
+note over L,A: adds X-Forwarded-For, X-Request-Id
+L -> A: GET /products/42
+A -> D: SELECT … id = $1
+D --> A: 1 row
+A --> L: 200 OK
+L --> B: 200 OK {ok}
+```
+
+### Worked example: a latency budget
+
+Suppose product pages must answer within 200 ms at the 99th percentile for users about 80 ms away, on a connection that is already open. Write the budget down hop by hop before you build anything; every number below is a target you choose, not a measurement:
+
+| Hop | Budget | Why it is this size |
+| --- | --- | --- |
+| Network, there and back | 80 ms | Set by distance; nothing in your code changes it |
+| Load balancer | 2 ms | Routing and header work on a warm connection |
+| App logic and auth | 10 ms | Parsing, validation, a JWT check |
+| Redis | 2 ms | One round trip inside the data centre, with room for a slow moment |
+| Postgres, on a miss | 25 ms | One indexed query, including time to borrow a pooled connection |
+| Serialize and compress | 5 ms | A few kilobytes of JSON |
+| Headroom | 76 ms | Retries, GC pauses, a slow replica |
+
+The budget also tells you the **timeouts**, and they must nest: the database call gives up before the app's own deadline, the app before the load balancer's, the load balancer before the client's. A caller with a shorter timeout than its callee keeps working for an answer nobody is waiting for.
+
+<Callout kind="production" title="Keep-alive timeouts must nest too">
+
+A load balancer reuses idle connections to your servers. If a server closes one just as the load balancer sends a request on it, the client gets a 502. Make the server's idle timeout **longer** than the load balancer's: AWS Application Load Balancers default to 60 seconds, Node.js to 5 and gunicorn to 2.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js"
+const server = app.listen(8080);
+server.keepAliveTimeout = 65_000; // longer than the load balancer's 60 s
+server.headersTimeout = 66_000;   // keep this above keepAliveTimeout
+```
+
+</Tab>
+<Tab label="Python">
+
+```sh title="gunicorn"
+# The default sync worker closes every connection after one response, so the race cannot happen.
+# Workers that keep connections open (gthread, gevent) use --keep-alive: seconds, default 2.
+gunicorn app:app -k gthread --threads 8 --bind 0.0.0.0:8080 --keep-alive 65
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go"
+srv := &http.Server{
+	Addr:        ":8080",
+	Handler:     mux,
+	IdleTimeout: 65 * time.Second, // longer than the load balancer's 60 s
+}
+log.Fatal(srv.ListenAndServe())
+```
+
+</Tab>
+</Tabs>
+
+</Callout>
+
+### Common mistakes
+
+- **Trusting `X-Forwarded-For` blindly.** The client can send its own; only the entries added by your own proxies are reliable (see Forward and Reverse Proxies).
+- **No request ID.** Without one ID that travels through every hop, a slow request cannot be traced from the load balancer log to the database log.
+- **Missing timeouts.** A default of "wait forever" on one hop turns a slow dependency into exhausted threads and a full outage.
+
+<UseWhen>Draw this first in every design discussion, then add boxes only when a requirement demands them.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+In interviews, narrate this path before diving into components. It shows you understand where latency and failures come from.
+
+</Callout>
+
+<Related>[Ch. 2: What Is a Backend, and Why Do We Need One?](/backend/what-is-a-backend/) · [Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## DNS Resolution
+
+<Lead>The Domain Name System turns names into IP addresses through a hierarchy of servers. Caching at every level makes it fast; TTLs decide how quickly changes propagate.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["b","Browser / OS",80,190,"client"],["r","Recursive resolver",300,190,"svc"],["root","Root server",560,60,"svc"],["tld",".com TLD",640,190,"svc"],["auth","Authoritative NS",560,320,"svc"]],"scenarios":[{"name":"Cold lookup","steps":[["b","r","shop.com?","Browser and OS caches miss; the stub resolver asks a recursive resolver (your ISP, 1.1.1.1, 8.8.8.8)."],["r","root","shop.com?","The resolver starts at a root server."],["root","r","ask .com","Root servers only know who runs each top-level domain."],["r","tld","shop.com?","Ask the .com TLD servers."],["tld","r","ask ns1.shop.com","The TLD knows which name servers are authoritative for shop.com."],["r","auth","shop.com A?","Ask the authoritative server."],["auth","r","203.0.113.7 TTL 300","The final answer, with a time-to-live."],["r","b","203.0.113.7","The resolver caches it for 300 s and answers the browser.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Records: A/AAAA (IPv4/IPv6), CNAME (alias), MX (mail), TXT (verification), NS (delegation).
+- Recursive resolvers do the walking; authoritative servers hold the truth.
+- TTL controls cache lifetime: low TTLs allow fast failover, high TTLs reduce lookups.
+- GeoDNS and latency-based routing return different IPs to different users.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Massively cached and distributed.</Pro>
+  <Pro>Cheap global traffic steering (GeoDNS, weighted records).</Pro>
+  <Con>Changes are slow to propagate when TTLs are long.</Con>
+  <Con>Clients may ignore TTLs and cache stale answers.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Queries and answers share one format: a 12-byte header, then four sections (question, answer, authority, additional). The header carries a random 16-bit ID that matches answers to questions, and a handful of one-bit flags that tell you what kind of answer you got.
+
+```packet bits=16 title="The DNS header (RFC 1035): 12 bytes in front of every query and answer"
+0-15: Query ID {accent}
+16-16: QR
+17-20: Opcode
+21-21: AA {ok}
+22-22: TC {warn}
+23-23: RD
+24-24: RA
+25-27: Z
+28-31: RCODE {err}
+32-47: Questions (QDCOUNT)
+48-63: Answers (ANCOUNT)
+64-79: Authority records (NSCOUNT)
+80-95: Additional records (ARCOUNT)
+```
+
+- **RD** (recursion desired) is set by your stub resolver: "do the whole walk for me". The recursive resolver asks authoritative servers without it.
+- An authoritative server either answers (**AA** set) or sends a **referral**: NS records for the zone below, plus their addresses ("glue") so the resolver needs no extra lookup.
+- Classic DNS over UDP carries at most 512 bytes; EDNS(0) lets a client advertise a bigger buffer. If an answer still does not fit, the server sets **TC** (truncated) and the client retries over TCP port 53.
+- **RCODE** 3 is NXDOMAIN. Resolvers cache that too, for the smaller of the SOA record's TTL and its last field (RFC 2308).
+- The 13 root server names, `a` to `m.root-servers.net`, are run by 12 organisations and each is anycast from many sites. They hand out `.com` with a two-day TTL, so a busy resolver almost never asks the root.
+
+### Worked example: tracing a real lookup
+
+`dig +trace` makes the resolver's walk visible: it starts at the root and follows each referral itself. The records below come from a real trace of `example.com` on 12 December 2026, abridged: DNSSEC lines (DS, RRSIG) are removed, and only two records of each set are kept.
+
+```wire title="dig +trace example.com (abridged)"
+$ dig +trace example.com
+.                 518400  IN  NS  a.root-servers.net.  # The root servers, from the local resolver: 6-day TTL
+.                 518400  IN  NS  b.root-servers.net.  # ^
+com.              172800  IN  NS  l.gtld-servers.net.  # A root server refers us to .com (2-day TTL)
+com.              172800  IN  NS  j.gtld-servers.net.  # ^
+;; from 198.41.0.4#53(a.root-servers.net)
+example.com.      172800  IN  NS  hera.ns.cloudflare.com.  # .com refers us to the zone's own name servers
+example.com.      172800  IN  NS  elliott.ns.cloudflare.com.  # ^
+;; from 192.41.162.30#53(l.gtld-servers.net)
+example.com.      300     IN  A   104.20.23.154  # The authoritative answer: 5-minute TTL
+example.com.      300     IN  A   172.66.147.243  # ^ two addresses; clients may use either
+;; from 108.162.192.162#53(hera.ns.cloudflare.com)
+```
+
+Three round trips to three organisations, but the first two answers are cached for days. In steady state a resolver only repeats the last step, every 300 seconds, per name.
+
+Asking the same server for a name that does not exist returns NXDOMAIN plus the zone's SOA record, `example.com. 1800 IN SOA … 1800`. Both the record's TTL and its last field are 1800, so a resolver that hears "no such name" remembers it for 30 minutes.
+
+Your code rarely sees any of this. Most HTTP clients resolve through the system's `getaddrinfo`, which hides TTLs and, in Node.js, runs on libuv's small thread pool. When you need TTLs or a strict timeout, use a real DNS client: `dns.promises.Resolver` in Node.js, dnspython in Python, `net.Resolver` with `PreferGo` in Go.
+
+### Common mistakes
+
+- **Lowering the TTL too late.** Caches keep the *old* TTL until it expires. If the record had an 86,400-second TTL, lower it at least a day before the change, or some resolvers will hold the old address for a day after it.
+- **Looking a name up before it exists.** The NXDOMAIN is cached for the negative TTL, so a record you create five minutes later stays invisible to that resolver for up to 30 minutes in the example above.
+- **A CNAME at the zone apex.** `example.com` itself must carry SOA and NS records, and a CNAME may not share a name with other data. DNS providers offer ALIAS or "CNAME flattening" records for this.
+- **Blocking TCP port 53.** Truncated answers must be retried over TCP; a firewall that drops it breaks only the names with large answers.
+
+<Callout kind="production" title="DNS does not move open connections">
+
+Changing a record only affects *new* lookups. Connection pools, keep-alive connections and long-lived gRPC channels keep talking to the old address until the connection closes. After a migration, the old servers can see traffic for hours. Give pooled connections a maximum lifetime, and keep the old endpoint alive until its traffic falls to zero.
+
+</Callout>
+
+<UseWhen>Use DNS for coarse routing between regions; use load balancers for fine-grained routing within one.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Lower TTLs at least one old TTL before a planned migration (a day ahead if the TTL was a day), so every cache has picked up the short TTL by the time you switch.
+
+</Callout>
+
+<Related>[Ch. 2: What Is a Backend, and Why Do We Need One?](/backend/what-is-a-backend/)</Related>
+
+## Latency Numbers
+
+<Lead>Good designs come from knowing orders of magnitude. Memory is roughly a thousand times faster than an SSD read, which is far faster than a cross-continent round trip. The bars use a logarithmic scale.</Lead>
+
+<Viz kind="latency" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Memory access is about 100 ns; an SSD random read about 100 µs; a same-datacenter round trip about 0.5 ms.
+- A round trip across an ocean costs roughly 70–150 ms, and no optimisation beats the speed of light.
+- Sequential reads are far faster than random reads on every medium.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Lets you reject impossible designs in seconds.</Pro>
+  <Con>Exact numbers change with hardware; remember the ratios, not the digits.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Each number has a physical cause, and the cause tells you which numbers new hardware will improve and which it never will.
+
+- **CPU caches** answer in a few clock cycles: about a nanosecond for L1.
+- **Main memory** takes about 100 ns: a cache miss leaves the CPU, crosses the memory controller and opens a row in a DRAM chip.
+- **Flash** reads a whole page through a controller and the OS I/O stack: about 100 µs in the classic table.
+- **Spinning disks** wait for an arm and a platter. At 7,200 rpm one rotation takes 8.3 ms, so finding the sector alone averages about 4 ms.
+- **The data-centre network** costs about 0.5 ms per round trip in the classic table: switches, NICs, two kernels, two processes.
+- **Distance** is bounded by light, which covers about 200 km per millisecond in fibre, so every 100 km adds at least 1 ms to a round trip. Real cables are longer than straight lines, so measured times sit above this floor.
+
+Hardware keeps improving the first five. The last is physics: nothing makes London to Sydney faster than about 170 ms there and back.
+
+```chart bar unit="ms" title="The physical floor for one round trip in fibre: 2 × distance ÷ 200 km/ms"
+London–Frankfurt, 640 km: 6.4
+Mumbai–Singapore, 3,910 km: 39.1
+New York–London, 5,570 km: 55.7
+San Francisco–Tokyo, 8,280 km: 82.8
+London–Sydney, 16,990 km: 169.9 {err}
+```
+
+### Worked example: round trips add up
+
+A product page needs 40 small objects. Compare fetching them one at a time with fetching them in one request:
+
+```text title="40 lookups, sequential versus batched"
+Redis in the same data centre (0.5 ms round trip)
+  40 sequential GETs      40 × 0.5 ms  =    20 ms
+  one MGET of 40 keys      1 × 0.5 ms  =   0.5 ms   (+ a little transfer time)
+
+A service in another region (80 ms round trip)
+  40 sequential calls     40 × 80 ms   = 3,200 ms
+  one batched call         1 × 80 ms   =    80 ms
+```
+
+The work is identical; only the number of round trips changed. The same arithmetic explains N+1 queries, chatty microservices and slow mobile apps. Every Redis client has `MGET` and pipelining for this, and every database driver has batch queries.
+
+<Callout kind="production" title="Fan-out makes the tail the common case">
+
+If one server is slow 1% of the time, a request that waits for **100** such servers in parallel is slow 1 − 0.99¹⁰⁰ ≈ **63%** of the time. Dean and Barroso call this "the tail at scale". Fan-out designs (search, feeds, scatter-gather) need hedged requests, tight per-call timeouts, or fewer, larger calls.
+
+</Callout>
+
+### Common mistakes
+
+- **Quoting averages.** The average hides the slow 1%, and users who load many resources hit the slow 1% on almost every page.
+- **Calling across regions on the hot path.** One cross-ocean call per request adds 100 ms or more, every time, and no cache on the caller's side removes it if the data must be fresh.
+- **Treating the network as free inside the data centre.** 0.5 ms is small once and large inside a loop of a thousand.
+
+<UseWhen>Whenever you are deciding whether a cache, a CDN, batching or co-location is worth it.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Say "this call crosses the Atlantic, so at least 70 ms per round trip" out loud; interviewers listen for this kind of reasoning. Name the distance, not just "cross-region": two neighbouring regions can be 10 ms apart, opposite sides of the planet more than 200 ms.
+
+</Callout>
+
+<Related>[Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Back-of-the-Envelope Estimation
+
+<Lead>Before choosing components, estimate traffic, storage and bandwidth. A day has about 86,400 seconds (round to 100k), so 1 million requests per day is roughly 12 per second.</Lead>
+
+<Viz kind="estimate" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- QPS = daily actions ÷ 86,400; peak is often 2–10× the average.
+- Storage = writes per day × object size × retention.
+- Bandwidth = QPS × response size.
+- Read-heavy systems want caches and replicas; write-heavy ones want partitioning and queues.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Turns vague requirements into concrete constraints.</Pro>
+  <Con>Garbage in, garbage out: state your assumptions clearly.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Estimation is a chain. You choose one or two assumptions you can defend (users, actions per user, object size) and derive everything else from them, writing the units at every step.
+
+```flow title="One assumption becomes every number"
+dau: Daily active users (an assumption)
+act: Actions per day (users × actions each)
+bytes: Bytes per action (an assumption)
+qps: Average QPS (÷ 86,400)
+peak: Peak QPS (× 2 to 10)
+srv: Servers (÷ QPS per server)
+store: Storage per year (× 365 × copies)
+bw: Bandwidth (QPS × bytes)
+dau -> act
+act -> qps
+qps -> peak
+peak -> srv
+act -> store
+bytes -> store
+qps, bytes -> bw
+```
+
+A few constants carry most of the arithmetic:
+
+| Quantity | Exact | Round to |
+| --- | --- | --- |
+| Seconds in a day | 86,400 | 10⁵ |
+| Seconds in a month | about 2.6 million | 2.5 × 10⁶ |
+| Seconds in a year | about 31.5 million | 3 × 10⁷ |
+| 1 million a day | 11.6 per second | 12 /s |
+| 2¹⁰, 2²⁰, 2³⁰, 2⁴⁰ | KiB, MiB, GiB, TiB | 10³, 10⁶, 10⁹, 10¹² |
+
+Two more tools are worth having. **Little's law** says that the number of requests in flight equals the arrival rate times the time each one takes: 20,000 requests per second that each take 50 ms means 1,000 requests in progress at any moment. That number sizes thread pools, connection pools and memory. **Fan-out** multiplies load: if each page view calls five internal services, 10,000 page views per second are 50,000 internal requests per second.
+
+### Worked example: a photo-sharing app
+
+Assume 10 million daily users, each viewing 50 photos and uploading one every five days (0.2 a day). An original is 2 MB; three resized copies add 300 KB; a feed image is 200 KB; metadata is 500 bytes per photo.
+
+```text title="Back of the envelope"
+Uploads    10 M × 0.2 = 2 M a day ÷ 86,400 s        ≈ 23 /s      (peak ×3 ≈ 70 /s)
+Views      10 M × 50 = 500 M a day ÷ 86,400 s       ≈ 5,800 /s   (peak ×3 ≈ 17,000 /s)
+Storage    2 M a day × 2.3 MB                        = 4.6 TB a day
+           × 365                                     ≈ 1.7 PB a year, ≈ 5 PB with 3 copies
+Metadata   2 M a day × 500 B                         = 1 GB a day, 365 GB a year
+Egress     5,800 /s × 200 KB                         ≈ 1.2 GB/s ≈ 9 Gbit/s  (peak ≈ 28 Gbit/s)
+Ingress    23 /s × 2 MB                              ≈ 46 MB/s ≈ 370 Mbit/s
+```
+
+Each line points at a design decision. Uploads are rare: one database handles the writes easily. Views are 250 times more frequent and 28 Gbit/s at peak is a CDN problem, not a server problem. Storage grows by petabytes a year, so photos belong in object storage, while the metadata fits in an ordinary database for years.
+
+### Common mistakes
+
+- **Bits and bytes.** Network links are sold in bits per second, storage in bytes. 1 GB/s is 8 Gbit/s.
+- **Forgetting the multipliers:** peak over average, replicas, indexes, resized copies, backups.
+- **Too many digits.** 5,787 per second and 6,000 per second lead to the same design. Round, and say that you are rounding.
+- **Estimating nothing that matters.** Every number should change a decision; if it does not, skip it.
+
+<UseWhen>At the start of every design, right after clarifying requirements.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Round aggressively and keep units visible. Interviewers care about the method, not the third decimal.
+
+</Callout>
+
+<Related>[Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Vertical vs Horizontal Scaling
+
+<Lead>Scale up by buying a bigger machine, or scale out by adding more machines behind a load balancer. Scaling out removes the ceiling but requires stateless servers.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u","Users",80,190,"client"],["big","One big server",330,190,"svc"],["lb","Load balancer",330,70,"lb"],["s1","Server 1",600,60,"svc"],["s2","Server 2",600,190,"svc"],["s3","Server 3",600,320,"svc"],["r","Redis (sessions)",330,320,"cache"]],"scenarios":[{"name":"Scale up","steps":[["u","big","traffic","All traffic goes to a single machine. Simple: no coordination."],["!","big","hot","Load grows; you buy more CPU and RAM. Each upgrade costs more and usually needs downtime."],["!","big","down","Eventually you hit the largest machine available, and it is a single point of failure."]]},{"name":"Scale out","steps":[["u","lb","traffic","Traffic arrives at a load balancer."],["lb","s1","req","Requests spread across identical instances."],["lb","s2","req",""],["lb","s3","req",""],["s2","r","session?","Session state lives in Redis, so any instance can serve any user.","async"],["!","s3","down","An instance dies: health checks remove it, and the others carry on."],["lb","s1","req","Need more capacity? Add instances; there is no hard ceiling.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Vertical: more CPU, RAM, faster disks on one machine.
+- Horizontal: more machines, a load balancer, and shared state outside the servers.
+- Databases scale out with replicas (reads) and sharding (writes).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Vertical: no code changes, no distributed-systems problems.</Pro>
+  <Pro>Horizontal: no ceiling, built-in redundancy, scale in small steps.</Pro>
+  <Con>Vertical: hard limit, single point of failure, expensive top end.</Con>
+  <Con>Horizontal: needs statelessness, more moving parts, harder debugging.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Scaling up is limited by the biggest machine you can buy and by the single point of failure it remains. Scaling out is limited by everything the machines have to share. Two laws describe how much that sharing costs:
+
+- **Amdahl's law.** If a fraction *p* of the work can run in parallel, *n* machines give a speed-up of at most 1 / ((1 − p) + p/n). With 95% parallel work, no number of machines gets you past 20×.
+- **The Universal Scalability Law** (Neil Gunther) adds a coherency term: machines that must keep each other in sync (locks, cache invalidation, consensus) cost each other work, and past some point adding machines makes the system *slower*.
+
+```chart line x="nodes" unit="× one node" title="Speed-up with n nodes: ideal, Amdahl (95% parallel), USL (σ = 0.05, κ = 0.001)"
+x: 1 2 4 8 16 32 64
+Ideal: 1 2 4 8 16 32 64 {muted}
+Amdahl: 1 1.9 3.48 5.93 9.14 12.55 15.42 {accent}
+USL: 1 1.9 3.44 5.69 8.04 9.03 7.82 {err}
+```
+
+The curves are computed from the formulas with the parameters in the title, not measured. The lesson is the shape: stateless web servers sit near the ideal line because they share nothing; anything that coordinates bends over.
+
+That is why scaling out starts with moving state out of the process. Before a second instance can take traffic, every row in this table must be true:
+
+| State in one process | What breaks with two | Where it goes |
+| --- | --- | --- |
+| Sessions in memory | Users are logged out when the next request lands elsewhere | Redis, or signed tokens |
+| Uploaded files on local disk | The file exists on one machine only | Object storage |
+| An in-memory cache | Instances serve different versions of the same data | Shared cache, or short TTLs |
+| A cron job in the app | The job runs once per instance | One scheduler, or a lock |
+| WebSocket connections | A message for a user arrives at the wrong instance | Pub/sub between instances |
+
+### Worked example: the connection pool trap
+
+The app tier scales out easily; the database is the hard part, and connection counts show it first. PostgreSQL's `max_connections` defaults to 100, and each connection is a separate server process with its own memory.
+
+```text title="Autoscaling the app tier into the database"
+Before   4 app instances  × pool of 20  =   80 connections    fits under 100
+Peak    40 app instances  × pool of 20  =  800 connections    "sorry, too many clients already"
+Fix      a pooler (PgBouncer, transaction mode) in front:
+         800 client connections → 50 server connections
+```
+
+Reads scale out with replicas; writes scale out only by partitioning the data, which is a design change, not a configuration change. Scale the database up for as long as you can.
+
+<Callout kind="production" title="Scale-out moves the bottleneck">
+
+Adding app servers raises the load on everything behind them: database connections, cache traffic, rate limits at third-party APIs. Before an autoscaling policy goes live, compute what its maximum instance count does to each dependency, and cap it there.
+
+</Callout>
+
+### Common mistakes
+
+- **Sticky sessions as the fix for in-memory state.** They hide the problem until an instance dies and takes its users' sessions with it.
+- **Scaling the tier that is not the bottleneck.** CPU-bound app servers benefit from more instances; a lock-bound database does not.
+
+<UseWhen>Scale up first while it is cheap; scale out when you need redundancy or pass the biggest affordable machine.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention that application servers scale out easily but the database is the hard part.
+
+</Callout>
+
+<Related>[Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Availability and the Nines
+
+<Lead>Availability is the share of time a system works. Each extra nine allows ten times less downtime. Components in series multiply their availabilities; redundant components in parallel multiply their failure probabilities.</Lead>
+
+<Viz kind="nines" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- 99.9% allows \~8.8 hours of downtime a year; 99.99% allows \~53 minutes.
+- Series: A = A₁ × A₂ × …, so every dependency lowers the total.
+- Parallel: A = 1 − (1 − a)ⁿ, so redundancy raises it, as long as the copies fail independently.
+- SLIs measure, SLOs set targets, SLAs are contracts with penalties.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Gives reliability work a number and a budget.</Pro>
+  <Con>Extra nines cost exponentially more in engineering and money.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+There are two ways to measure availability, and they answer different questions:
+
+- **Time-based:** the fraction of minutes in which the service was up. Easy to explain, but a service that fails 5% of requests all month is "up" every minute.
+- **Request-based:** successful requests ÷ valid requests. Google's SRE book recommends this for request-serving systems, because it counts what users actually experienced.
+
+The downtime each target allows, for a 365-day year and a 30-day month:
+
+| Target | Per year | Per 30 days |
+| --- | --- | --- |
+| 99% | 3.65 days | 7.2 hours |
+| 99.9% | 8.76 hours | 43.2 minutes |
+| 99.95% | 4.38 hours | 21.6 minutes |
+| 99.99% | 52.6 minutes | 4.32 minutes |
+| 99.999% | 5.26 minutes | 26 seconds |
+
+Availability also follows from how often things break and how fast you fix them: A = MTBF ÷ (MTBF + MTTR). A component that fails once a month (720 hours) and takes an hour to repair is 99.86% available; halving the repair time to 30 minutes gives 99.93%. Faster detection and rollback are often cheaper than failing less often.
+
+### Worked example: a checkout path
+
+A request is only as available as the chain of dependencies it **must** succeed through. Redundant copies count in parallel; a dependency with a working fallback does not count at all.
+
+```arch title="Availability of one checkout request"
+direction down
+lb: Load balancer [lb] (99.99%)
+group app "3 app instances, 99.5% each" [server] {
+  a1: App 1 [server]
+  a2: App 2 [server]
+  a3: App 3 [server]
+}
+cache: Redis [cache] (fallback to DB: not in the chain) {muted}
+db: Postgres [db] (99.95%)
+pay: Payment API [payment] (99.9%)
+lb -> a1, a2, a3
+a1, a2, a3 -> db
+a1, a2, a3 -> pay
+a2 --> cache
+```
+
+```text title="Multiply the chain"
+App tier     1 − 0.005³                          = 99.99999%  (three independent instances)
+Chain        0.9999 × 0.9999999 × 0.9995 × 0.999 ≈ 99.84%
+Downtime     0.16% of a year                     ≈ 14 hours
+```
+
+The weakest links are the two you do not control: the database primary and the payment provider. Adding a fourth app instance changes nothing; a failover replica for the database or a second payment provider does.
+
+The same targets give you an **error budget**. With a 99.9% SLO and 100 million requests in a month, 100,000 requests may fail. While budget remains, ship features; when it is spent, spend the time on reliability instead.
+
+<Callout kind="production" title="Redundancy assumes independent failures">
+
+The parallel formula 1 − (1 − a)ⁿ is only true if the copies fail independently. Three instances in one availability zone, running the same build with the same configuration, fail together when the zone loses power or a bad config is pushed. Spread copies across zones, deploy in stages, and treat a shared dependency (DNS, a certificate, a config service) as a single component in series.
+
+</Callout>
+
+### Common mistakes
+
+- **Measuring at the server.** Requests that die at DNS, TLS or the load balancer never reach your logs. Measure at the load balancer or with synthetic clients too.
+- **Retries that multiply load.** A retry hides one failure and doubles the traffic to a struggling dependency.
+- **An SLA tighter than your dependencies.** Your SLA cannot honestly exceed the product of the SLAs you depend on.
+
+<UseWhen>When setting SLOs, choosing redundancy, or deciding whether a dependency is acceptable.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Point out that a 99.99% service calling five 99.9% dependencies in series cannot itself be 99.99%.
+
+</Callout>
+
+<Related>[Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## CAP Theorem
+
+<Lead>When a network partition separates nodes, a distributed system must choose: refuse some requests to stay consistent (CP), or keep answering and risk stale data (AP). Without a partition, you can have both.</Lead>
+
+<Viz kind="cap" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- C: every read sees the latest write or an error.
+- A: every request to a live node gets a response.
+- P: the system keeps working despite lost messages between nodes; in real networks this is not optional.
+- PACELC extends it: Else (no partition) you trade Latency against Consistency.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Forces an explicit decision about failure behaviour.</Pro>
+  <Con>Oversimplified: real systems tune consistency per operation and per read.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Brewer stated CAP as a conjecture in 2000; Gilbert and Lynch proved it in 2002 with precise definitions, and the precision matters:
+
+- **Consistency** means *linearizability*: the system behaves as if there were one copy of the data, and every read returns the value of the latest completed write.
+- **Availability** means every request received by a non-failing node gets a non-error response, eventually. No time limit, and no exceptions for nodes on the minority side of a partition.
+- **Partition tolerance** means the system keeps its guarantee even if the network drops any number of messages between nodes.
+
+The proof needs only two replicas. Cut the link between them, write to one, then read from the other:
+
+```sequence title="Why a partitioned system must give up C or A"
+C1: Client 1 [user]
+N1: Replica 1 [db] (x = 0)
+N2: Replica 2 [db] (x = 0)
+C2: Client 2 [user]
+C1 -> N1: write x = 1
+N1 -x N2: replicate x = 1
+N1 --> C1: OK
+C2 -> N2: read x
+alt choose consistency (CP)
+N2 --> C2: error or timeout {err}
+else choose availability (AP)
+N2 --> C2: x = 0 (stale) {warn}
+end
+```
+
+Replica 2 cannot know about the write, so it can only refuse or answer with old data. Notice how strong CAP's "A" is: a CP system such as etcd or a Raft-based database stays fully usable for every client that can reach the majority side. Only clients stuck with the minority see errors. That is why "CP" systems still advertise 99.99% availability in the everyday sense.
+
+**PACELC** (Abadi, 2012) covers the time without a partition, which is almost all of the time: **E**lse, you trade **L**atency against **C**onsistency. A synchronous replica in another zone adds a round trip to every write; an asynchronous one is fast but can lose the latest writes on failover.
+
+### Worked example: quorums
+
+Systems in the Dynamo family (Cassandra, ScyllaDB, Riak) keep *N* copies and let you choose how many must answer a write (*W*) and a read (*R*). When R + W > N, every read set overlaps every write set, so a read reaches at least one replica that has the latest acknowledged write.
+
+```text title="N = 3 replicas, one partition separates 2 from 1"
+W = 2, R = 2   R + W = 4 > 3   reads overlap writes; the minority side cannot reach 2: it refuses (CP-like)
+W = 1, R = 1   R + W = 2 ≤ 3   both sides keep answering; reads may be stale (AP-like)
+W = 3, R = 1   R + W = 4 > 3   fast reads, but any one replica down blocks every write
+```
+
+Overlap is necessary, not sufficient: concurrent writes, sloppy quorums and half-finished writes still need versioning and repair before you can call the result linearizable.
+
+The choice is usually made per request, not per system. DynamoDB reads are eventually consistent by default; passing `ConsistentRead: true` to `GetItem` or `Query` returns the latest committed value at twice the read cost, and global secondary indexes do not offer it at all. That is CAP showing up in an API reference.
+
+### Common mistakes
+
+- **Claiming CA.** In a distributed system partitions are not optional, so "CA" just means "undefined behaviour during a partition".
+- **Thinking a partition is rare and obvious.** A long GC pause, a saturated link or a stuck disk looks exactly like a partition to the other nodes, because all they see is a timeout.
+- **One label for a whole system.** The same database can serve a CP read and an AP read a millisecond apart; describe the behaviour of each operation.
+
+<UseWhen>CP for balances, inventory, locks, leader election; AP for feeds, likes, caches, shopping carts.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Never say "we choose CA". Partitions happen; the real choice is what to do during one.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Consistency Models
+
+<Lead>Consistency is a spectrum, not a switch. Stronger models are easier to program against but cost latency and availability.</Lead>
+
+| Model | Guarantee | Example |
+| --- | --- | --- |
+| Linearizable (strong) | Reads see the most recent completed write, as if there were one copy | etcd, Spanner, a single Postgres primary |
+| Sequential | All nodes see operations in the same order, consistent with each client's own order, but possibly behind real time | ZooKeeper (one global order of writes; a follower's read may lag) |
+| Causal | Causally related writes are seen in order | Comment appears after the post it replies to |
+| Read-your-writes | You always see your own updates | Read from the primary after you write |
+| Monotonic reads | You never see time go backwards | Stick a user to one replica |
+| Eventual | Replicas converge if writes stop | DNS, DynamoDB default reads, CDN caches |
+
+<Columns>
+<div>
+
+#### How it works
+
+- Pick the weakest model your feature can tolerate.
+- Session guarantees (read-your-writes, monotonic reads) fix most user-visible anomalies cheaply.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Weaker models give lower latency and higher availability.</Pro>
+  <Con>Weaker models push complexity into application code.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Each model is a promise about which orders of events a reader may observe. The easiest way to keep them apart is by the anomaly each one forbids:
+
+- **Linearizable**: once a write completes, every read that *starts later in real time* sees it. It needs a single leader or a consensus group (etcd, Spanner), and it is the only model here that respects the wall clock.
+- **Sequential**: one order of operations that respects each client's own order, but reads may lag real time. ZooKeeper behaves this way: writes have one global order, and a follower's read may be behind.
+- **Causal**: if one write depends on another (a reply on a post), everyone sees them in that order; unrelated writes may appear in any order.
+- **Read-your-writes** and **monotonic reads** are *session guarantees*: they constrain only what one client sees, which makes them cheap. Most complaints about stale data are violations of one of these two.
+- **Eventual**: if writes stop, replicas converge. No promise in the meantime.
+
+With asynchronous replicas, the standard way to give a session guarantee is a **version token**: after a write, remember how far the primary's log had got, and read from a replica only if it has replayed that far. In PostgreSQL the log position is the WAL LSN.
+
+```sequence title="Read-your-writes on a lagging replica, with an LSN token"
+U: Browser [browser]
+A: App server [server]
+P: Primary [db]
+R: Replica [db] (lagging)
+U -> A: POST /profile (name = Ada)
+A -> P: UPDATE users …
+A -> P: pg_current_wal_lsn()
+P --> A: 0/3A1F2B8
+A --> U: 200 OK, session lsn
+U -> A: GET /profile
+A -> R: replayed ≥ 0/3A1F2B8?
+alt replica has caught up
+R --> A: true
+A -> R: SELECT … FROM users
+else replica is behind
+R --> A: false {warn}
+A -> P: SELECT … FROM users
+end
+A --> U: name = Ada {ok}
+```
+
+### Worked example: read-your-writes in code
+
+Store the LSN in the user's session after a write. On reads, ask the replica how far it has replayed; if it is behind, read from the primary. Users who did not write recently, which is almost all of them, stay on replicas.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="ryw.mjs"
+// pg (node-postgres): each query on a pool runs in its own transaction
+export async function saveName(session, userId, name) {
+  await primary.query('UPDATE users SET name = $1 WHERE id = $2', [name, userId]);
+  const { rows } = await primary.query('SELECT pg_current_wal_lsn() AS lsn');
+  session.lsn = rows[0].lsn; // e.g. '0/3A1F2B8'
+}
+
+export async function poolFor(session) {
+  if (!session.lsn) return replica;
+  const { rows } = await replica.query(
+    'SELECT pg_last_wal_replay_lsn() >= $1::pg_lsn AS ok', [session.lsn]);
+  return rows[0].ok ? replica : primary;
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="ryw.py"
+import psycopg
+
+primary = psycopg.connect(PRIMARY_DSN, autocommit=True)
+replica = psycopg.connect(REPLICA_DSN, autocommit=True)
+
+def save_name(session, user_id, name):
+    primary.execute("UPDATE users SET name = %s WHERE id = %s", (name, user_id))
+    session["lsn"] = primary.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
+
+def conn_for(session):
+    lsn = session.get("lsn")
+    if lsn is None:
+        return replica
+    ok = replica.execute("SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", (lsn,)).fetchone()[0]
+    return replica if ok else primary
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="ryw.go"
+// pgx v5
+func saveName(ctx context.Context, s *Session, id int64, name string) error {
+	if _, err := primary.Exec(ctx, "UPDATE users SET name = $1 WHERE id = $2", name, id); err != nil {
+		return err
+	}
+	return primary.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&s.LSN)
+}
+
+func poolFor(ctx context.Context, s *Session) *pgxpool.Pool {
+	if s.LSN == "" {
+		return replica
+	}
+	var ok bool
+	err := replica.QueryRow(ctx, "SELECT pg_last_wal_replay_lsn() >= $1::pg_lsn", s.LSN).Scan(&ok)
+	if err != nil || !ok {
+		return primary
+	}
+	return replica
+}
+```
+
+</Tab>
+</Tabs>
+
+The simpler rule, "read from the primary for five seconds after a write", works until replication lag exceeds five seconds, and that is exactly when you need it to work.
+
+<Callout kind="production" title="Replica lag is not a constant">
+
+Lag is usually milliseconds, then a large batch update, an index build or a long-running query on the replica pushes it to minutes. Alert on it (in PostgreSQL, `now() - pg_last_xact_replay_timestamp()` on the replica), and make sure the code path for "replica is behind" is exercised, not just written.
+
+</Callout>
+
+### Common mistakes
+
+- **Round-robin reads across replicas.** Each replica lags by a different amount, so a user who reloads twice can see a comment appear and then disappear. Pin a session to one replica, or use a version token.
+- **Forgetting the cache.** A cache in front of a linearizable database is an eventually consistent system.
+- **Trusting the word "strong".** Vendors use it for different models. Check whether a guarantee covers reads after writes from *other* clients, and across regions.
+
+<UseWhen>Money and inventory need strong consistency; social counters and feeds rarely do.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Name the anomaly you are preventing ("a user edits their profile and sees the old name") rather than the model in the abstract.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A record had a TTL of 86,400 seconds. At 09:00 you lower it to 60 and, at 10:00, point it at a new server. When can you be sure no well-behaved resolver still uses the old address?" options={["At 10:01, one new TTL after the change", "At about 09:00 the next day, when caches holding the old 86,400-second TTL have expired", "Immediately: lowering the TTL flushes caches", "Never: DNS changes do not propagate"]} answer={1}>
+
+A resolver that cached the record at 08:59 keeps it, with its old 86,400-second TTL, until 08:59 the next day; your change to the TTL only reaches it when it asks again. Lower the TTL at least one old TTL before the switch. And even then, open connections keep using the old address until they close.
+
+</MCQ>
+
+<MCQ q="A request must succeed through a load balancer (99.99%), an app tier of three independent instances (99.5% each), a database (99.95%) and a payment API (99.9%). Roughly how available is it?" options={["99.99%: the load balancer is the front door", "About 99.84%: multiply the chain, with the app tier close to 100%", "99.5%: the weakest component sets the total", "About 98.5%: multiply all six numbers"]} answer={1}>
+
+Components in series multiply. The app tier is in parallel, so its unavailability is 0.005³, practically zero. The chain is 0.9999 × 0.9999999 × 0.9995 × 0.999 ≈ 0.9984, about 14 hours of failure a year, almost all of it from the database and the payment provider.
+
+</MCQ>
+
+<MCQ q="Which statement about CAP is correct?" options={["A system can choose CA and ignore partitions", "During a partition, a replica that cannot reach the others must either refuse some requests or risk returning stale data", "CAP says strongly consistent systems are always slower", "AP systems never return the latest value"]} answer={1}>
+
+That is the whole theorem: a replica cut off from the latest write cannot both answer and be sure it is right. Latency belongs to PACELC, not CAP. AP systems usually return fresh data; they just do not *guarantee* it during a partition.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does the first request from a new visitor cost so much more than the second?">
+
+The first request pays for DNS (if not cached), a TCP handshake and a TLS handshake, two round trips before the HTTP request even leaves. The second reuses the open connection and the cached DNS answer, so it costs one round trip plus server time. At an 80 ms round trip the difference is 160 ms or more.
+
+</Question>
+
+<Question q="What does the TC flag in a DNS answer mean, and what does the client do?">
+
+The answer was truncated because it did not fit in the UDP message (512 bytes without EDNS, or the advertised EDNS buffer). The client retries the same query over TCP on port 53, so firewalls must allow TCP 53 as well as UDP 53.
+
+</Question>
+
+<Question q="What is the smallest possible round trip between New York and London, about 5,570 km apart?">
+
+Light in fibre covers about 200 km per millisecond, so 2 × 5,570 ÷ 200 ≈ 56 ms. Real paths are longer than the great circle and add router hops, so measured round trips are higher. No software change can beat this floor; only moving the data closer can.
+
+</Question>
+
+<Question q="20,000 requests per second each take 50 ms. How many are in flight, and why does it matter?">
+
+By Little's law, 20,000 × 0.05 s = 1,000 requests in progress at any moment. That is how many threads, connections or event-loop tasks the tier needs, and if each holds a database connection, it is also how many database connections you need, which is far beyond PostgreSQL's default of 100.
+
+</Question>
+
+<Question q="With a 99.9% SLO and 50 million requests a month, what is the error budget?">
+
+0.1% of 50 million is 50,000 failed requests a month. In time, 99.9% over 30 days allows 43.2 minutes of full outage.
+
+</Question>
+
+<Question q="A user edits their name and the page still shows the old one. Which consistency guarantee is missing, and how do you provide it cheaply?">
+
+Read-your-writes. Remember the primary's log position (LSN) after the write and read from a replica only once it has replayed that far, otherwise from the primary. Or pin that user to the primary for a while, accepting that lag can exceed the pin.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- A request crosses DNS, TCP, TLS, a load balancer, an app, a cache and a database. Each hop adds latency, needs a timeout, and fails on its own.
+- DNS is a tree of referrals with caches everywhere. TTLs, including the negative TTL, decide how fast a change spreads, and open connections ignore DNS entirely.
+- Light in fibre covers about 200 km per millisecond. Count round trips, and batch them.
+- Estimate from one or two stated assumptions, keep units visible, round hard, and let every number drive a decision.
+- Stateless tiers scale out; anything that coordinates bends over. Move state out first, and watch the database connection count.
+- Series multiplies availability, independent redundancy multiplies failure. Measure success per request, and spend the error budget deliberately.
+- CAP is about what one cut-off replica can do. PACELC covers the rest of the time: latency against consistency.
+- Pick the weakest consistency model that prevents the anomaly users would notice, often a session guarantee.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [RFC 1034](https://www.rfc-editor.org/rfc/rfc1034) and [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035): DNS concepts, the message format and the header flags.
+- [RFC 2308](https://www.rfc-editor.org/rfc/rfc2308): negative caching, and where the NXDOMAIN TTL comes from.
+- [Peter Norvig: Teach Yourself Programming in Ten Years](https://norvig.com/21-days.html#answers): the original table of approximate timings.
+- [Jeff Dean: Designs, Lessons and Advice from Building Large Distributed Systems (LADIS 2009)](https://www.cs.cornell.edu/projects/ladis2009/talks/dean-keynote-ladis2009.pdf): the "numbers everyone should know" slide and back-of-the-envelope design.
+- [Dean and Barroso: The Tail at Scale](https://research.google/pubs/the-tail-at-scale/): why fan-out turns rare slowness into common slowness.
+- [Google SRE book: Embracing Risk](https://sre.google/sre-book/embracing-risk/) and the [availability table](https://sre.google/sre-book/availability-table/): request-based availability and error budgets.
+- [Gilbert and Lynch: Brewer's Conjecture and the Feasibility of Consistent, Available, Partition-Tolerant Web Services](https://users.ece.cmu.edu/~adrian/731-sp04/readings/GL-cap.pdf): the proof of CAP.
+- [Eric Brewer: CAP Twelve Years Later](https://www.infoq.com/articles/cap-twelve-years-later-how-the-rules-have-changed/): how the theorem should and should not be used.
+- [Daniel Abadi: Consistency Tradeoffs in Modern Distributed Database System Design](https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf): PACELC.
+- [Herlihy and Wing: Linearizability](https://cs.brown.edu/~mph/HerlihyW90/p463-herlihy.pdf): the definition behind "strong consistency".
+- [Jepsen: Consistency Models](https://jepsen.io/consistency): a map of the models and how they relate.
+- [Amazon DynamoDB: read consistency](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html) and [PostgreSQL: WAL functions](https://www.postgresql.org/docs/current/functions-admin.html): the knobs used in the examples.
+
+</Reading>

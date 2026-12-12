@@ -1,0 +1,988 @@
+---
+title: "Complete"
+subtitle: "REST API Design"
+navTitle: "REST API Design"
+kind: chapter
+number: 11
+module: apis-and-data
+summary: "In which we learn where REST came from and what its name means, then design a real API from scratch, endpoint by endpoint: resources and URLs, plurals, PATCH and PUT, status codes, offset and cursor pagination, sorting, filtering, custom actions, one error format for everything, versioning and safe concurrent edits."
+epigraph:
+  quote: "Consistency of styling in API design is one of the most important characteristics of a good backend engineer."
+  cite: "from this chapter"
+legacyId: 11
+---
+
+<Outcomes>
+
+- Explain where REST came from, name Fielding’s six constraints, and say honestly which of them a typical JSON API follows.
+- Design URLs for resources: plural collections, one level of nesting, custom actions as POST.
+- Pick methods and status codes by what actually happened: 200, 201, 202, 204, 404, 412 and 422.
+- Paginate with offsets or cursors, know when each one breaks, and sort deterministically.
+- Return every error in one shape, the RFC 9457 problem details format.
+- Version an API, announce deprecations on the wire, and stop concurrent edits from overwriting each other.
+
+</Outcomes>
+
+## Why API Design Confuses People
+
+API design is something backend engineers spend **a lot** of time on, and I consider this one of the most important chapters in the book. We will focus on **REST**; there are other styles, such as **RPC** and **GraphQL**, but REST is the one you will meet most.
+
+Even today, experienced engineers argue about the same questions. Should a path segment be **plural or singular**? When updating, **PATCH or PUT**? For a **custom action** that isn’t create, read, update or delete, which **method**? Which **status code** for which situation?
+
+Why so much confusion? Because the standards were written when the web was dominated by **multi-page applications (MPAs)**. Today we mostly build **single-page applications (SPAs)**, where the first request downloads all the JavaScript and routing happens on the client. The old rules don’t always map neatly onto the new world.
+
+My goal here is **not** to invent new standards. It is to **extract clear rules and guidelines** from the existing ones, so that we can all follow **one consistent style** for routes, payloads and documentation, and then **stop worrying** whether our API is "RESTful enough" and focus on the **business logic**.
+
+## How the Web Was Born
+
+```stack title="From the World Wide Web to REST"
+1989–90 | The web | Berners-Lee: URLs, HTTP, HTML, a server, a browser
+1994–95 | HTTP object model | Fielding’s model of why the web works
+1996 | HTTP/1.0 | RFC 1945 writes down what the web already does
+1997–99 | HTTP/1.1 | RFC 2068, then RFC 2616, shaped by that model
+2000 | REST | Fielding’s dissertation gives the style its name
+```
+
+In **1989**, **Tim Berners-Lee**, working at CERN, proposed the **World Wide Web** project to share knowledge globally. By the end of **1990** he had built:
+
+1. The **URI**, the Uniform Resource Identifier: an address for every resource.
+2. **HTTP**.
+3. **HTML**, the markup that forms the skeleton of web pages.
+4. The **first web server**.
+5. The **first web browser**.
+6. The first **WYSIWYG HTML editor**, built into that browser.
+
+We still use advanced versions of every one of these today: HTTP has gone from 0.9 to 1.0, 1.1, 2 and 3, and there are countless servers and browsers. But there was a problem. The web grew **exponentially**, and it was heading towards a **breakdown**. Its design had never accounted for that scale.
+
+## Roy Fielding’s Six Constraints
+
+From **1994**, **Roy Fielding**, then a graduate student at UC Irvine and soon a co-founder of the **Apache HTTP Server** project (1995), was one of the people writing the HTTP and URI specifications. Worried that the web’s growth would break it, he worked out a model of **why the web worked**, first called the *HTTP object model*, and used it to judge every proposed change to the protocols. In his dissertation he builds it up as **six constraints**, added one at a time in this order:
+
+1. **Client–server.** Separate the concerns: the client handles the **UI and UX**; the server handles **data storage and business logic**, which is our frontend and backend. Each side can **evolve independently**, which improves scalability.
+2. **Stateless.** Every request contains **all the information** needed to process it; the server stores **no client context** between requests. This improves reliability, scalability and visibility. Behind a **load balancer** using, say, **round robin**, **any server** can handle any request.
+3. **Cache.** Responses must be labelled, **implicitly or explicitly**, as **cacheable or not**, which reduces server load and improves network efficiency and response times.
+4. **Uniform interface.** A standardised way for components to communicate, with four sub-constraints: **resource identification**; **manipulation of resources through representations**; **self-descriptive messages**; and **hypermedia as the engine of application state (HATEOAS)**. In a JSON API that means: URLs identify resources, JSON bodies are their representations, methods, status codes and `Content-Type` make each message self-explanatory, and links in responses tell the client what it can do next.
+5. **Layered system.** The architecture is built in hierarchical layers, and each component sees only the layer it talks to. This allows **load balancers**, **CDNs** and **proxies** in between, improving scalability and security without affecting core functionality.
+6. **Code on demand (optional).** Servers may extend clients by sending executable code, such as **JavaScript**. This one is optional, and APIs rarely use it; every web page that ships a script bundle does.
+
+Here is what those constraints look like in an ordinary deployment today:
+
+```arch title="Fielding’s constraints, visible in one ordinary deployment"
+direction down
+c: Browser [browser] (client: UI only, runs JS we send)
+cdn: CDN [cdn] (cache: obeys Cache-Control)
+lb: Load balancer [lb] (layered: the client can’t tell)
+group api "Stateless API servers" {
+  s1: API server [server]
+  s2: API server [server]
+}
+db: Postgres [db] (server side: data and rules)
+c -> cdn: GET /v1/books/42 (uniform interface)
+cdn -> lb: cache miss
+lb -> s1, s2
+s1, s2 -> db
+```
+
+Fielding was the lead author of the **HTTP/1.1** specification (RFC 2068 in 1997, revised as RFC 2616 in 1999), with Berners-Lee among his co-authors, and he co-wrote the URI standard. HTTP/1.1 was the first version of HTTP published as a proper standard, and its design was checked against his model throughout. In **2000**, once the crisis had been averted, Fielding described the web’s architectural style in his **PhD dissertation** and gave it a name: **REST, Representational State Transfer**.
+
+<Callout kind="note" title="My recommendation">
+
+Read [chapter 5 of Roy Fielding’s dissertation](https://ics.uci.edu/~fielding/pubs/dissertation/rest_arch_style.htm), where REST is defined. It is a **must-read** for backend engineers. It gives you the context for where every pattern in this chapter came from.
+
+</Callout>
+
+<Callout kind="interview" title="Is your API really REST?">
+
+Strictly, probably not, and that is fine. Fielding himself wrote in 2008 that an API which doesn’t let clients discover their next actions through **hypermedia links** isn’t REST at all. Most "REST APIs" in the wild, including the one we design here, are better described as **resource-oriented HTTP APIs**: nouns in URLs, HTTP methods and status codes used for their meaning, JSON representations, no HATEOAS. If an interviewer asks, say exactly that. It shows you know both the theory and the practice.
+
+</Callout>
+
+## What REST Actually Means
+
+Let’s take the name apart.
+
+- **Representational.** Resources, meaning data or objects, are **represented** in specific formats: **JSON** (the most popular), **XML**, **HTML**. The same resource can have different representations. A **user** resource (`id`, `name`, `createdAt`) might be sent as JSON in a server-to-server call, or rendered as HTML for a browser; the client picks with the `Accept` header, as we saw in [the HTTP chapter](/backend/http/).
+- **State.** The current condition, the attributes, of a resource. Think of an **Amazon shopping cart**: its state is its items, their quantities and the total price, transferred with each API call.
+- **Transfer.** The movement of those representations between client and server over **HTTP**, using its methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD. A GET for a web page transfers a representation from the server to the client.
+
+Put together: resources have representations in various formats; their state is transferred between client and server through those representations; and the whole system follows constraints that keep it scalable. You don’t need to memorise the theory. It gives you **context**.
+
+## The Anatomy of an API URL
+
+An industry-standard API URL looks like `https://api.example.com/v1/books`: the `https` scheme, an **`api.` subdomain**, a **version** (`v1`, `v2`), and then the resource. Our running example is a platform like **Goodreads**, with books, authors and reviews. Here is one URL, split into its parts:
+
+```wire label="https://api.example.com/v1/books/harry-potter?sort=title#reviews" title="The parts of an API URL"
+https://  # Scheme: always https in production
+api.example.com  # Authority: an api. subdomain on your domain
+/v1  # Version: change the API later without breaking old clients
+/books  # The collection: a plural, lowercase noun
+/harry-potter  # One resource in it: an ID or a slug
+?sort=title  # Query parameters: filtering, sorting, pagination
+#reviews  # Fragment: stays in the browser, never sent to the server
+```
+
+- The **scheme** and **host** are case-insensitive, but **everything after the host is case-sensitive**: to most servers `/Books` and `/books` are different URLs. That is one reason we stick to lowercase.
+- The **path** names the resource. The slashes express a **hierarchy** between resources.
+- **Query parameters** are key–value pairs for filters and other options, mostly used with GET. Values must be **percent-encoded**: a space becomes `%20`.
+- The **fragment** (`#reviews`) tells the browser which part of the page to scroll to. The browser **never sends it** to the server, so an API can’t use it for anything.
+
+## Naming Rules
+
+- **Resources in the path are always plural**: `/books`, even when you fetch a **single** book: `/books/:id`, not `/book/:id`. Switching to singular for a single item is a very common mistake. (Plural is a convention, not part of any standard, which is exactly why you must pick it once and keep it. The one natural exception is a **singleton**, a resource there is only one of from the caller’s point of view: `/v1/me`, `/v1/projects/:id/settings`.)
+- **No spaces or underscores**, and prefer **lowercase**. URLs travel through many environments and operating systems, and you don’t want case mismatches.
+- **Slugs**: a human-readable, URL-safe version of a property. "Harry Potter" becomes lowercase, with spaces replaced by **hyphens**: `harry-potter`, giving `/books/harry-potter`.
+- **Hierarchy**: `/books/:id` reads as "from the collection *books*, this one resource."
+- **Nouns, never verbs**: `/organizations`, not `/getOrganizations` or `/createOrganization`. The **method** is the verb.
+
+## Modelling Resources
+
+Before naming anything, decide **what the resources are** and **how they relate**. A project-management SaaS like **Linear** or **Jira** has organizations, which contain projects, which contain tasks. How much of that hierarchy belongs in the URL?
+
+My rule: **nest one level, to scope a collection; address a single resource by its own ID.**
+
+```wire title="One resource tree, nested at most one level"
+GET  /v1/organizations/:orgId/projects  # The projects of one organization: a scoped list
+POST /v1/organizations/:orgId/projects  # Create a project inside that organization
+GET  /v1/projects/:projectId  # One project: its ID is enough on its own
+GET  /v1/projects/:projectId/tasks  # The tasks of one project
+GET  /v1/tasks/:taskId  # One task: flat again
+GET  /v1/organizations/:orgId/projects/:projectId/tasks/:taskId  # Too deep: three IDs to know, and to check against each other
+```
+
+The deep URL in the last line looks tidy, but every request now carries three IDs that the server must **verify belong together** (is task 9 really in project 4, in organization 2?), and the client must know all three just to fetch one task. A flat `/v1/tasks/:taskId` needs one ID and one authorisation check.
+
+Nested lists and filters are two spellings of the same thing: `/v1/organizations/:orgId/projects` and `/v1/projects?organizationId=…` return the same rows. In the demo below I keep projects flat and pass `organizationId` in the body and as a filter. Both styles are fine; mixing them across resources is not.
+
+<Callout kind="production" title="What to use as IDs">
+
+Sequential integer IDs in URLs (`/v1/invoices/1043`) tell the world how many invoices you have and invite people to try `1042` and `1044`. Random **UUIDs** reveal nothing and can be generated anywhere, which is why we will use them as primary keys in the next chapter. They don’t replace authorisation: every request still checks that the caller may see that resource.
+
+</Callout>
+
+## Idempotency, Method by Method
+
+We met **idempotency** in [the HTTP chapter](/backend/http/): performing the same operation many times has the **same effect on the server** as performing it once. Call it once or a thousand times; the outcome is the same. Here is every main method:
+
+| Method | Use | Idempotent? | Why |
+| --- | --- | --- | --- |
+| GET | Fetch | Yes | It causes no side effects. (If someone else adds a book, the response changes, but idempotency is about the side effects *your* call causes.) |
+| PUT | Full replacement | Yes | The same payload replaces the resource with the same result. |
+| DELETE | Remove | Yes | The first call deletes; later calls return 404, but cause no further change. |
+| PATCH | Partial update | Not guaranteed | "Set the name to B" is idempotent: A to B, then B to B. "Add 1 to the count" is not. |
+| POST | Create, custom actions | **No** | Each call creates a **new** book with a **new ID** (generated by the database, a UUID or a serial). Names can repeat, so there is no error, and each call has a different side effect. |
+
+The HTTP specification does not *guarantee* that PATCH is idempotent, because a patch could say "add 1 to the count." The simple "set these fields" PATCH that most APIs use, as here, is idempotent. When a POST must be safe to retry, such as a payment, the client sends an **idempotency key**, exactly as in the HTTP chapter.
+
+## PATCH or PUT?
+
+**PATCH** updates **part** of a resource: you send one or a few fields, say only `name`. **PUT** **completely replaces** the representation: you send everything, `name`, `status`, `description` and the rest, and anything you leave out is gone.
+
+They are often used interchangeably. That is tolerable for **internal** APIs, but for **public** APIs, stick to the standard so integrators aren’t misled.
+
+In my own experience, I have **rarely used PUT**. In JSON-heavy SPAs we usually send only the fields that changed, so **PATCH expresses the meaning better**, and it is the best practice for edits. PUT earns its place when the client really owns **the whole document**: uploading a file to a known URL, saving a settings object, or creating a resource at a URL the client chose (`PUT /v1/users/me/avatar`). PUT may create as well as replace, answering **201** the first time and **200** or **204** afterwards.
+
+The "send only the changed fields" PATCH has a name: **JSON Merge Patch** (RFC 7396), content type `application/merge-patch+json`. One detail is worth knowing: in a merge patch, `"description": null` means **remove** the description, not "leave it alone". Decide what `null` means in your API and document it; it is a classic source of bugs.
+
+## POST for Custom Actions
+
+When an operation is **not CRUD** (not fetch, create, update or delete), REST leaves **POST open-ended** for **custom actions**. For example, a "send email" API whose body is `{ "target": "someone@example.com" }` performs an action rather than an operation on a resource, so it uses **POST**.
+
+## Why Follow Standards at All?
+
+If you ignore the standards (POST where PUT belongs, DELETE to fetch something), the only way consumers can learn your API is by **reading your code** or by **trial and error**. That leaves lots of room for confusion, assumptions and bugs.
+
+Follow the standards, even 80% of the way, and there is far less guesswork: **faster integration**, fewer bugs, fewer meetings to sync up. Add documentation and an interactive playground, and there is almost no room left for confusion.
+
+<Ornament />
+
+## The Design Workflow
+
+```flow title="Design before you code"
+ui: Wireframes and user stories [file]
+nouns: Find the nouns [search] (projects, users, tasks)
+schema: Design the schema [db]
+actions: List the actions (CRUD, then custom actions)
+api: Design the interface [code] (Insomnia, Postman or OpenAPI)
+review: Frontend agrees? [decision]
+build: Implement it {ok}
+ui -> nouns {main}
+nouns -> schema {main}
+schema -> actions {main}
+actions -> api {main}
+api -> review {main}
+review -> build: yes {main}
+review -> actions: no, revise
+```
+
+1. **Start from the UI designs.** Look at the **Figma** wireframes or user stories from your designer or product team. They show how **end users** will interact with the data. The chain runs: users → the platform built by frontend engineers → your API → the database.
+2. **Identify the resources.** As a rule of thumb, they are the **nouns** in the requirements. For a project-management SaaS like **Jira** or **Linear**, that means **projects, users, organizations, tasks, tags**.
+3. **Design the database schema.** (We cover this in [the next chapter](/backend/databases-postgres/), so I will skip it here.) Say our tables are **organizations**, **projects** and **tasks**.
+4. **List the actions** clients need. Start from the CRUD template (list all, get one, create, update, delete), then add any custom actions.
+5. **Design the API interface** in a tool such as **Insomnia**, a lighter alternative to **Postman**, or directly as an **OpenAPI** document. This step is about the **interface**, not the implementation or business logic. Show it to the frontend engineers before you write a handler: changing a contract on paper costs minutes, changing it after two teams have built against it costs days.
+
+## Designing the Organizations API
+
+Our server runs at `http://localhost:3000`. In production it would use `https`, a real domain, and usually `/v1`; I am skipping versioning in this demo.
+
+### List: GET /organizations
+
+**Lowercase** and **plural**. At first it returns an empty result.
+
+### Create: POST /organizations
+
+The **same URL** as listing; the server tells them apart by **method**. The body **excludes fields the server handles** (`id`, `createdAt`, `updatedAt`). We send `name`, `status` and `description`, with JSON keys in double quotes:
+
+```wire http label="POST http://localhost:3000/organizations" dir="client → server" title="Create: send only the fields the client owns"
+POST /organizations HTTP/1.1
+Host: localhost:3000
+Content-Type: application/json
+Content-Length: 73
+  # An empty line ends the headers
+{"name":"Org 1","status":"active","description":"Our first organization"}  # No id, createdAt or updatedAt: the server sets those
+```
+
+The response is **201 Created**, with the **newly created entity**, including its server-generated `id` and `createdAt`, and a `Location` header saying where it now lives:
+
+```wire http label="Response" dir="server → client" title="201 Created: the new entity, and its address"
+HTTP/1.1 201 Created
+Content-Type: application/json; charset=utf-8
+Location: /organizations/c0a8f1e2-4b7d-4e19-9a3c-6d2f8b1e5a07  # Where to GET it from now on
+  # 
+{
+  "id": "c0a8f1e2-4b7d-4e19-9a3c-6d2f8b1e5a07",  # Generated by the server
+  "name": "Org 1",
+  "status": "active",
+  "description": "Our first organization",
+  "createdAt": "2026-12-10T15:47:20.215Z",  # Set by the server, in UTC
+  "updatedAt": "2026-12-10T15:47:20.215Z"
+}
+```
+
+Listing again now returns **200** with the new organization.
+
+## Pagination
+
+The list response contains **data**, **total**, **page** and **totalPages**. Why paginate at all?
+
+- Serializing, say, **1,000** organizations is **resource-heavy** and adds delay.
+- Slow responses create **perceived delay** for users, three or four seconds, even though they only ever see 10 or 20 items at a time.
+- So we return **portions**, the latest items first (sorted by `createdAt`), and page 2, or infinite scroll, fetches the next portion.
+
+Each field has a job. **data** is the current portion. **total** is the total count in the database, independent of the page, for UI such as "10 of 50." **page** says which portion this is. **totalPages** is the number of pages; for infinite scroll, you stop when `page` equals `totalPages`.
+
+Clients control it with two query parameters, **limit** (items per response) and **page**, and the server provides **defaults**: `page = 1` and `limit = 10` or `20` when they aren’t sent. The server also enforces a **maximum** limit, say 100, so nobody can ask for a million rows in one request.
+
+In the demo I created five organizations and set **limit=2**. Page 1 returns org 5 and org 4 (latest first), with `total=5` and `totalPages=3`. Page 2 returns org 3 and org 2. Page 3 returns only org 1.
+
+```sequence title="Five organizations, two per page, newest first"
+C: Client [browser]
+A: API [server]
+C -> A: GET /organizations?limit=2&page=1
+A --> C: 200 OK {ok}
+    data: [Org 5, Org 4]
+    total: 5, page: 1, totalPages: 3
+C -> A: GET /organizations?limit=2&page=2
+A --> C: 200 OK {ok}
+    data: [Org 3, Org 2]
+    total: 5, page: 2, totalPages: 3
+C -> A: GET /organizations?limit=2&page=3
+A --> C: 200 OK {ok}
+    data: [Org 1]
+    total: 5, page: 3, totalPages: 3
+note over C: page = totalPages: stop asking
+```
+
+Here is page 1 exactly as it crosses the wire:
+
+```wire http label="GET /organizations?limit=2&page=1" dir="server → client" title="Page 1: the portion, plus what the UI needs to draw a pager"
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+  # 
+{
+  "data": [  # This portion: the two newest organizations
+    {"id": "9b2f4c71-3d8e-4a6b-b1f0-7e5c2a9d4f18", "name": "Org 5", "status": "active", "createdAt": "2026-12-10T16:05:12.904Z"},
+    {"id": "6a4c2e1f-8b3d-4f7a-9e2c-1d5b7a3f9c60", "name": "Org 4", "status": "active", "createdAt": "2026-12-10T16:02:44.318Z"}
+  ],
+  "total": 5,  # Matching rows across all pages
+  "page": 1,  # Which portion this is
+  "totalPages": 3  # ceil(total / limit)
+}
+```
+
+Behind it, the server runs two queries: one for the rows and one for the count. The page number becomes an **offset**, `(page − 1) × limit`, because the database counts skipped rows from zero:
+
+```sql title="Offset pagination: page 2 with limit 2"
+SELECT id, name, status, created_at
+FROM organizations
+ORDER BY created_at DESC, id DESC
+LIMIT 2 OFFSET 2;          -- skip page 1, take page 2
+
+SELECT count(*) FROM organizations;   -- for total and totalPages
+```
+
+<Callout kind="production" title="The hidden cost of total">
+
+`count(*)` has to visit every matching row; Postgres keeps no running total. On a table with tens of millions of rows, the count can take longer than fetching the page itself. Large APIs often drop `total` for that reason, or return an estimate, and many infinite-scroll UIs don’t need it at all. Keep it while your tables are small, and know what it costs.
+
+</Callout>
+
+## Sorting
+
+Two parameters: **sortBy** (for example `name`, `status`, `id`) and **sortOrder** (`asc` or `desc`).
+
+**A default sort is required.** Databases do not return rows in any guaranteed order unless you ask for one, so without a default sort, results can come back in a **different order** from one call to the next. The sane defaults are `sortBy = createdAt` and `sortOrder = desc`: newest first.
+
+The sort must also be **deterministic**. If two organizations share the same `createdAt` (a bulk import does that easily), the database may order those two differently on each query, and with pagination one of them can appear on both page 1 and page 2 while the other never appears. The fix is a **tie-breaker**: always append a unique column, such as the ID, to whatever the client asked for: `ORDER BY name ASC, id ASC`. The client never sees it; it just makes every page boundary well defined.
+
+In the demo, `sortBy=name` (with the default descending order) returns 5, 4, 3, 2, 1. Adding `sortOrder=asc` returns 1, 2, 3, 4, 5.
+
+Only allow sorting on a **whitelist** of columns. Column names can’t be passed to SQL as parameters, so the server maps `sortBy=name` to a known column and rejects anything else with a 400. We will see why in the next chapter.
+
+## Filtering
+
+I create org 6 with `status: archived`. Now `?status=archived` returns only archived organizations, and `?status=active` only active ones. You can filter on other fields too: `?name=org%204` (Insomnia encodes the space for you) returns exactly one result.
+
+Filters, sorting and pagination combine freely in one request:
+
+```wire http label="List request" dir="client → server" title="Filtering, sorting and pagination together"
+GET /v1/projects?organizationId=c0a8f1e2-4b7d-4e19-9a3c-6d2f8b1e5a07&status=active&sortBy=name&sortOrder=asc&limit=20&page=2 HTTP/1.1
+Host: api.example.com
+Accept: application/json
+```
+
+Two rules keep filters predictable. **Validate them** like any other input: `?status=deleted` when the allowed values are `active` and `archived` is a **400** (or **422**) that names the allowed values, not a silent empty list. And **ignore nothing silently**: if a client misspells `?stauts=active` and you ignore unknown parameters, they get unfiltered results and never notice. Many APIs reject unknown parameters for exactly that reason.
+
+**Every list API should support pagination, sorting and filtering.**
+
+## Update, Get One, Delete
+
+### Update: PATCH /organizations/:id
+
+A dynamic `:id` path parameter, and a body of just the changes: `{ "status": "active" }`. The response is **200**, with the **updated entity**.
+
+### Get one: GET /organizations/:id
+
+Returns **200** with the single organization. Notice that **get one, update and delete share the same route**; only the method differs.
+
+### Delete: DELETE /organizations/:id
+
+Returns **204 No Content** with an empty body: success, with nothing to return. That is standard practice for deletes. Getting the same organization again now returns **404**: "organization not found."
+
+## 404 or an Empty List?
+
+This rule trips people up, so let me state it clearly. **404** is only for requests that target a **specific resource**, by ID, that doesn’t exist. **List APIs never return 404.** If nothing matches, for example `?status=randomValue` on a field that accepts free text, return **200** with `data: []`, `total: 0`, `page: 1` and `totalPages: 0`. An empty list is a perfectly valid answer.
+
+```wire http label="GET /organizations?name=nobody" dir="server → client" title="Nothing matched: still a 200"
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+  # 
+{"data": [], "total": 0, "page": 1, "totalPages": 0}  # The collection exists; it just has no matching members
+```
+
+## A Custom Action: Archive
+
+Changing an organization’s `status` to archived through PATCH is **not the same thing** as *archiving* it. Archiving may mean archiving or deleting all its **projects** and **tasks**, **notifying users**, **sending emails**. That is a **custom action**, so it gets its own endpoint: **POST /organizations/:id/archive**.
+
+Look how hierarchical that route is: all organizations, then one organization, then an action on it. And the response is **200**, not 201, because **nothing was created**. Don’t assume POST always returns 201.
+
+If archiving takes a while (thousands of tasks, hundreds of emails), don’t keep the request open until it finishes. Put the work on a queue, answer **202 Accepted** at once, and give the client somewhere to check on it:
+
+```sequence title="A slow custom action: accept now, finish in the background"
+C: Client [browser]
+A: API [server]
+Q: Job queue [queue]
+C -> A: POST /v1/organizations/:id/archive
+A ~> Q: enqueue an archive job
+A --> C: 202 Accepted {info}
+    Location: /v1/jobs/7f3e9c
+C -> A: GET /v1/jobs/7f3e9c
+A --> C: 200 OK
+    {"status": "running", "progress": 0.4}
+... a few seconds later ...
+C -> A: GET /v1/jobs/7f3e9c
+A --> C: 200 OK {ok}
+    {"status": "succeeded"}
+```
+
+**202** means "I have accepted this, and it is not done yet." We build the queue side of this in [the task-queues chapter](/backend/task-queues/).
+
+## Designing the Projects API
+
+In Insomnia, I group the organization requests into an `org` folder and create a new `project` folder. Watch how the same patterns repeat.
+
+- **Create**: `POST /projects` with `name`, `organizationId`, `status` (say `planned`) and `description`, leaving out server-handled fields. **JSON keys use camelCase**, a common JSON convention for both payloads and responses. Returns **201**.
+- **List**: `GET /projects`, the same route as create, with `limit` and `page` (for example limit 1, page 2), sorting and filters.
+- **Get one**: `GET /projects/:id` returns **200**.
+- **Update**: `PATCH /projects/:id` with `{ "description": "new description" }` returns **200** and the updated entity.
+- **Delete**: `DELETE /projects/:id` returns **204**.
+- **Custom action, clone**: `POST /projects/:id/clone`.
+
+Why a clone endpoint instead of letting the client call create with copied values? Because the server may also need to **clone the project’s tasks**, **email the owner**, and so on, which the client can’t do. It could accept a body of fields to override. Called with a deleted ID, it returns **404**. With a valid ID it returns **201**, with a `Location` header pointing at the copy, because this time a **new project was created**. The status code depends on what actually happened.
+
+Tasks would follow exactly the same patterns: list, get, create, update, delete, plus custom actions.
+
+```wire title="The complete pattern for one resource"
+GET    /organizations  # List: 200, even when nothing matches
+POST   /organizations  # Create: 201, a Location header, the new entity
+GET    /organizations/:id  # Get one: 200, or 404 if it doesn’t exist
+PATCH  /organizations/:id  # Update some fields: 200 and the updated entity
+DELETE /organizations/:id  # Delete: 204 and an empty body
+POST   /organizations/:id/archive  # Custom action: 200; 201 if it creates; 202 if it finishes later
+```
+
+## Consistency Across Resources
+
+Payload keys and query parameters must be **consistent across every resource** in a project. If organizations use `description`, projects must not use `desc`.
+
+A frontend engineer integrates one of your APIs and naturally **assumes** the next works the same way. If you rename fields, or switch to singular (`/project` next to `/organizations`), they hit validation errors and have to dig through the docs, wasting their time. In my view, **consistency of styling in API design is one of the most important characteristics of a good backend engineer.**
+
+The same goes for case. camelCase JSON keys are common, but plenty of large public APIs use snake_case (`created_at`) instead. Neither is wrong. Mixing them is.
+
+## Errors: One Shape for Every Endpoint
+
+Consistency applies to errors as much as to successes. Pick one error shape and use it for every endpoint, so the frontend can handle all failures with one piece of code. Rather than invent your own, use the standard one: **Problem Details for HTTP APIs**, **RFC 9457**. Its content type is `application/problem+json`, and it defines five members:
+
+```wire http label="GET /v1/organizations/c0a8f1e2-4b7d-4e19-9a3c-6d2f8b1e5a07" dir="server → client" title="A 404 as problem details (RFC 9457)"
+HTTP/1.1 404 Not Found
+Content-Type: application/problem+json  # This body is a problem report
+  # 
+{
+  "type": "https://api.example.com/problems/not-found",  # Identifies the kind of problem; ideally a page that documents it
+  "title": "Resource not found",  # Short, and the same for every occurrence of this type
+  "status": 404,  # The HTTP status, repeated for convenience
+  "detail": "No organization with id c0a8f1e2-4b7d-4e19-9a3c-6d2f8b1e5a07.",  # This occurrence, in words
+  "instance": "/v1/organizations/c0a8f1e2-4b7d-4e19-9a3c-6d2f8b1e5a07",  # Which request or resource it concerns
+  "requestId": "req_8f2c1d9e40b7"  # An extension member: lets support find this request in the logs
+}
+```
+
+Every member is optional; if `type` is missing it means `about:blank`, "nothing more specific than the status code". You may add your own **extension members**, like `requestId` above. The RFC’s own example of an extension is a list of validation errors, each pointing into the request body with a **JSON Pointer**:
+
+```wire http label="POST /v1/organizations" dir="server → client" title="A validation failure: one entry per problem"
+HTTP/1.1 422 Unprocessable Content
+Content-Type: application/problem+json
+  # 
+{
+  "type": "https://api.example.com/problems/validation-error",
+  "title": "Your request is not valid.",
+  "status": 422,
+  "errors": [  # An extension member: every problem at once, not just the first
+    {"detail": "must not be empty", "pointer": "#/name"},  # A JSON Pointer to the bad field in the body
+    {"detail": "must be one of: active, archived", "pointer": "#/status"}
+  ]
+}
+```
+
+The client branches on **`type`**, which never changes; it shows `title` and `detail` to humans; and it can highlight the right form field from each `pointer`. Frameworks don’t produce this shape out of the box: Express answers an unhandled error with an HTML page, and FastAPI answers validation errors with its own `{"detail": [...]}` body. So you add one central error handler that turns every error into problem details. We build that handler in [the error-handling chapter](/backend/error-handling/).
+
+<Callout kind="warning" title="Never put internals in an error body">
+
+`detail` is for the caller, not for you. Stack traces, SQL statements, table names and file paths belong in your logs, keyed by the request ID. Put them in a response and you have given an attacker a map of your system.
+
+</Callout>
+
+## Offset vs Cursor Pagination
+
+The `page` and `limit` style we used is called **offset pagination**: page 3 with limit 20 means "skip 40 rows, take 20." It is simple and supports "jump to page 7," which is why it is the default choice. It has two weaknesses on large or fast-changing data.
+
+**It gets slower the deeper you go.** The database can’t jump to row 40,000; it has to walk past every skipped row and throw it away. The PostgreSQL documentation says it plainly: the rows skipped by an `OFFSET` still have to be computed inside the server. Here is the work for 20 rows per page:
+
+```chart bar unit="rows" scale=log title="Rows the database walks through to return one page of 20"
+Offset, page 1: 20 {ok}
+Offset, page 100: 2000 {warn}
+Offset, page 10000: 200000 {err}
+Cursor, any page: 20 {ok}
+```
+
+**Pages shift under the reader.** If new items arrive while a user is paging, everything moves down. Three new organizations created between page 1 and page 2 push three items from page 1 onto page 2, and the user sees them twice. Deletions do the opposite, and items are skipped.
+
+**Cursor pagination**, also called **keyset pagination**, fixes both. Instead of a page number, the response includes a **cursor**, an opaque pointer to the last item returned, and the client asks for "the next 20 after this cursor":
+
+```wire http label="GET /v1/organizations?limit=2" dir="server → client" title="Page 1 of a cursor-paginated list"
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+  # 
+{
+  "data": [
+    {"id": "9b2f4c71-3d8e-4a6b-b1f0-7e5c2a9d4f18", "name": "Org 5", "status": "active", "createdAt": "2026-12-10T16:05:12.904Z"},
+    {"id": "6a4c2e1f-8b3d-4f7a-9e2c-1d5b7a3f9c60", "name": "Org 4", "status": "active", "createdAt": "2026-12-10T16:02:44.318Z"}  # The last row sent
+  ],
+  "nextCursor": "WyIyMDI2LTEyLTEwIDE2OjAyOjQ0LjMxODIwNCswMCIsIjZhNGMyZTFmLThiM2QtNGY3YS05ZTJjLTFkNWI3YTNmOWM2MCJd"  # Encodes Org 4’s sort key: its createdAt and id
+}
+```
+
+```wire http label="The next page" dir="client → server" title="The client hands the cursor back, unchanged"
+GET /v1/organizations?limit=2&cursor=WyIyMDI2LTEyLTEwIDE2OjAyOjQ0LjMxODIwNCswMCIsIjZhNGMyZTFmLThiM2QtNGY3YS05ZTJjLTFkNWI3YTNmOWM2MCJd HTTP/1.1
+Host: api.example.com
+```
+
+The second response holds Org 3 and Org 2 and a new `nextCursor`; the third holds Org 1 and `"nextCursor": null`, which tells the client there is nothing more. Behind the cursor is a plain `WHERE` on the sort key, which an index can jump straight to:
+
+```sql title="Keyset pagination in SQL"
+-- first page: no cursor yet
+SELECT id, name, status, created_at
+FROM organizations
+ORDER BY created_at DESC, id DESC
+LIMIT 3;                                   -- limit + 1: the extra row says "there is a next page"
+
+-- every later page: strictly after the last row we sent
+SELECT id, name, status, created_at
+FROM organizations
+WHERE (created_at, id) < ($1, $2)          -- the decoded cursor
+ORDER BY created_at DESC, id DESC
+LIMIT 3;
+
+-- the index that makes both fast at any depth
+CREATE INDEX organizations_created_at_id_idx ON organizations (created_at, id);
+```
+
+`(created_at, id) < ($1, $2)` is a **row comparison**: "created earlier, or created at the same moment with a smaller ID". That is the tie-breaker from the sorting section, now doing real work: it guarantees no row is ever skipped or repeated, even when timestamps collide. And because the database starts at the cursor instead of counting from the top, page 10,000 costs the same as page 1.
+
+Here is the whole endpoint in three stacks. Each one asks for `limit + 1` rows, returns `limit` of them, and builds the next cursor from the last row it returns:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/organizations.js (Express 5, node-postgres)"
+import express from 'express';
+import pg from 'pg';
+
+const pool = new pg.Pool();   // connection settings come from PGHOST, PGUSER, … in the environment
+const app = express();
+
+// created_at::text keeps Postgres's microseconds; a JS Date would round them to milliseconds
+// and the cursor would point slightly off, skipping rows.
+const COLS = 'id, name, status, created_at, created_at::text AS cursor_ts';
+const ORDER = 'ORDER BY created_at DESC, id DESC LIMIT $1';
+const encode = (row) => Buffer.from(JSON.stringify([row.cursor_ts, row.id])).toString('base64url');
+const decode = (cursor) => JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+
+app.get('/v1/organizations', async (req, res) => {
+  const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 20, 1), 100);
+  let sql = `SELECT ${COLS} FROM organizations ${ORDER}`;
+  const params = [limit + 1];                         // one extra row: is there a next page?
+
+  if (req.query.cursor) {
+    let ts, id;
+    try {
+      [ts, id] = decode(req.query.cursor);
+    } catch {
+      return res.status(400).type('application/problem+json')
+        .json({ title: 'Invalid cursor', status: 400 });
+    }
+    sql = `SELECT ${COLS} FROM organizations
+           WHERE (created_at, id) < ($2::timestamptz, $3::uuid) ${ORDER}`;
+    params.push(ts, id);
+  }
+
+  const { rows } = await pool.query(sql, params);    // Express 5 passes a rejected promise to the error handler
+  const page = rows.slice(0, limit);
+  res.json({
+    data: page.map((r) => ({ id: r.id, name: r.name, status: r.status, createdAt: r.created_at })),
+    nextCursor: rows.length > limit ? encode(page.at(-1)) : null,
+  });
+});
+
+app.listen(3000);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/organizations.py (FastAPI, asyncpg)"
+import base64
+import json
+from datetime import datetime
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import FastAPI, HTTPException, Query
+
+app = FastAPI()
+# pool = await asyncpg.create_pool(...) in the app's lifespan handler
+
+# Constant SQL fragments only: every value travels as a $n parameter.
+COLS = "SELECT id, name, status, created_at FROM organizations"
+ORDER = "ORDER BY created_at DESC, id DESC LIMIT $1"
+
+
+def encode(created_at: datetime, row_id: UUID) -> str:
+    raw = json.dumps([created_at.isoformat(), str(row_id)]).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode(cursor: str) -> tuple[datetime, UUID]:
+    raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+    ts, row_id = json.loads(raw)
+    return datetime.fromisoformat(ts), UUID(row_id)
+
+
+@app.get("/v1/organizations")
+async def list_organizations(
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: str | None = None,
+):
+    if cursor is None:
+        rows = await pool.fetch(f"{COLS} {ORDER}", limit + 1)  # one extra row: is there a next page?
+    else:
+        try:
+            ts, last_id = decode(cursor)
+        except (ValueError, TypeError):  # bad base64, JSON, date or UUID
+            raise HTTPException(status_code=400, detail="Invalid cursor")
+        rows = await pool.fetch(
+            f"{COLS} WHERE (created_at, id) < ($2::timestamptz, $3::uuid) {ORDER}",
+            limit + 1, ts, last_id,
+        )
+
+    page = rows[:limit]
+    return {
+        "data": [
+            {"id": r["id"], "name": r["name"], "status": r["status"], "createdAt": r["created_at"]}
+            for r in page
+        ],
+        "nextCursor": encode(page[-1]["created_at"], page[-1]["id"]) if len(rows) > limit else None,
+    }
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="organizations.go (net/http, Go 1.22+, pgx v5)"
+type Org struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type cursor struct {
+	CreatedAt time.Time `json:"t"` // time.Time keeps Postgres's microseconds
+	ID        string    `json:"id"`
+}
+
+const (
+	orgSelect = `SELECT id, name, status, created_at FROM organizations `
+	orgOrder  = ` ORDER BY created_at DESC, id DESC LIMIT $1`
+)
+
+func listOrgs(db *pgxpool.Pool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit := 20
+		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n >= 1 && n <= 100 {
+			limit = n
+		}
+		sql, args := orgSelect+orgOrder, []any{limit + 1} // one extra row: is there a next page?
+
+		if c := r.URL.Query().Get("cursor"); c != "" {
+			var cur cursor
+			raw, err := base64.RawURLEncoding.DecodeString(c)
+			if err != nil || json.Unmarshal(raw, &cur) != nil {
+				http.Error(w, "invalid cursor", http.StatusBadRequest)
+				return
+			}
+			sql = orgSelect + `WHERE (created_at, id) < ($2::timestamptz, $3::uuid)` + orgOrder
+			args = append(args, cur.CreatedAt, cur.ID)
+		}
+
+		rows, err := db.Query(r.Context(), sql, args...)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		orgs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Org])
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
+		var next *string // stays nil, and encodes as null, on the last page
+		if len(orgs) > limit {
+			orgs = orgs[:limit]
+			last := orgs[limit-1]
+			raw, _ := json.Marshal(cursor{last.CreatedAt, last.ID})
+			s := base64.RawURLEncoding.EncodeToString(raw)
+			next = &s
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"data": orgs, "nextCursor": next})
+	})
+}
+
+// In main: mux.Handle("GET /v1/organizations", listOrgs(pool))
+```
+
+</Tab>
+</Tabs>
+
+The error responses in these snippets are kept short; in a real service they would go through the same problem-details handler as everything else.
+
+Cursor pagination is fast at any depth and stable under inserts, which is why infinite feeds (social timelines, activity logs) use it. The trade-offs: **no jumping straight to page 7**, no cheap "page 7 of 52", and the sort order must be on columns you have indexed. Many APIs use cursors for feeds and huge collections, and offsets for small admin tables where "go to page 7" matters. Some, GitHub’s REST API among them, put the next-page URL in a `Link` response header instead of the body; the idea is the same.
+
+<Callout kind="tip" title="Keep cursors opaque">
+
+Base64 is an encoding, not encryption: anyone can decode your cursor and read what is inside, so never put anything secret in it. Calling it opaque is a promise in the other direction: clients must treat it as a black box and never build one themselves. That leaves you free to change what is inside later, such as adding a sort field, without breaking anyone.
+
+</Callout>
+
+<MCQ q="A user reads page 1 of a newest-first feed that uses `?page=&limit=20`. While they read, five new posts are published. What do they see on page 2?" options={["Exactly the next 20 posts, as expected", "The last five posts of page 1 again, then 15 new ones", "An error, because the total changed", "Only the five new posts"]} answer={1}>
+
+The five new posts pushed everything down by five, so the first five rows of the new page 2 are the last five rows the user already saw on page 1. A cursor (`WHERE (created_at, id) < cursor`) doesn’t have this problem: it continues after the last row actually sent, however many rows were added above it.
+
+</MCQ>
+
+## Versioning
+
+Sooner or later you need a change that would break existing clients. The first step is knowing which changes those are:
+
+| Safe (additive) | Breaking |
+| --- | --- |
+| Adding a new endpoint | Removing or renaming an endpoint or a field |
+| Adding an optional request field | Making an optional field required |
+| Adding a field to a response | Changing a field’s type or format (`"42"` to `42`) |
+| Adding a new value to a filter | Changing a default, or what a status code means |
+
+Additive changes only stay safe if clients **ignore fields they don’t recognise**, so say so in your documentation from day one. For breaking changes you release a new version, and run the old one alongside it until clients have moved. There are three common ways to say which version a request wants:
+
+| Where | Example | Notes |
+| --- | --- | --- |
+| URL path | `GET /v2/organizations` | Visible, easy to route and to cache; what most APIs do, and what I recommend |
+| Request header | `X-GitHub-Api-Version: 2022-11-28` | GitHub’s REST API uses dated versions in a header; the URL stays the same |
+| Media type | `Accept: application/vnd.example.v2+json` | Purest in REST terms; the hardest to test in a browser or curl |
+
+Retiring a version is a process, not a deploy. Announce it in your docs and changelog, then tell clients **on every response**, so that even integrators who never read your emails see it in their logs. Two standard headers exist for exactly this: `Deprecation` (RFC 9745) says when the endpoint became deprecated, and `Sunset` (RFC 8594) says when it is expected to stop working:
+
+```wire http label="GET /v1/organizations" dir="server → client" title="v1 still works, and says when it will stop"
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+Deprecation: @1788220800  # Deprecated since 1 Sep 2026 00:00 UTC, in seconds since 1970
+Sunset: Mon, 01 Mar 2027 00:00:00 GMT  # Expect it to stop responding after this date
+```
+
+Then watch your logs for traffic still arriving on v1, and contact those clients before the sunset date, not after.
+
+## Concurrent Edits: ETags and If-Match
+
+Two people open the same project in two browser tabs. Alice renames it; a minute later, Bob saves an edit he started before her change. With a plain PATCH, Bob’s request silently wins, and nobody knows Alice’s work was overwritten. This is the **lost update** problem, and HTTP has a built-in answer: **conditional requests**.
+
+Every response for a resource carries an **ETag**, a version identifier (it can simply be a `version` column you increment on each update). The client sends it back in **`If-Match`** when it writes, meaning "only apply this if the resource is still the version I saw":
+
+```sequence title="Optimistic concurrency: the stale save is refused, not silently lost"
+A: Alice [browser]
+API: API [server]
+B: Bob [browser]
+A -> API: GET /v1/projects/42
+API --> A: 200 OK, ETag: "v7"
+B -> API: GET /v1/projects/42
+API --> B: 200 OK, ETag: "v7"
+A -> API: PATCH /v1/projects/42
+    If-Match: "v7"
+    {"name": "Launch plan"}
+API --> A: 200 OK, ETag: "v8" {ok}
+B -> API: PATCH /v1/projects/42
+    If-Match: "v7"
+    {"description": "Q3 scope"}
+API --> B: 412 Precondition Failed {err}
+note over B: Reload v8, reapply the edit, save again
+```
+
+On the server this is one SQL statement: `UPDATE projects SET …, version = version + 1 WHERE id = $1 AND version = $2`. If it updates zero rows, someone got there first, and you answer **412 Precondition Failed**. An API that insists on this can answer **428 Precondition Required** to writes that arrive without `If-Match` at all. It is called **optimistic** concurrency because nobody locks anything; you only detect the conflict when it happens. We look at the database side of the same problem in the next chapter.
+
+<MCQ q="Bob’s `PATCH /v1/projects/42` carries `If-Match: &quot;v7&quot;`, but the project is now at version `v8`. What should the API answer?" options={["200 OK, applying Bob’s change on top of v8", "409 Conflict", "412 Precondition Failed", "428 Precondition Required"]} answer={2}>
+
+The request’s own precondition (`If-Match`) is false, and HTTP defines **412** for exactly that. 428 is for a request that has *no* precondition when the server requires one. 409 is for conflicts with the resource’s state that aren’t about a precondition, such as a duplicate name.
+
+</MCQ>
+
+## My Best-Practice Checklist
+
+1. **Provide interactive documentation**, such as a **Swagger / OpenAPI** playground. Plan it from the start, and use it for testing too. How consistently you maintain your OpenAPI docs **sets you apart** as a backend engineer. (We write one in [the OpenAPI chapter](/backend/openapi/).)
+2. **Make APIs intuitive and consistent**: routes, dynamic parameters, custom actions, payloads, errors. Even if you don’t follow the global standard for some reason, **pick one style and stick to it**.
+3. **Provide sane defaults.** For GET: `page=1`, `limit=10` or `20`, `sortBy=createdAt`, `sortOrder=desc`. For POST, require only what is absolutely necessary: new organizations default to `status: active` and `description` is optional, so a `name` alone is enough.
+4. **Avoid abbreviations**, such as `desc` for description. Integrators don’t share your context; keep fields readable.
+5. **Design before you code.** A REST API is **designed first**, not programmed first. Use Swagger, Insomnia or Postman to design the interface in a **separate session**, independent of the language you will implement it in. That is why almost everything in this chapter is about the interface; the one piece of code is there only to show how a cursor works.
+
+## Looking Back
+
+We went from Fielding’s dissertation to a cursor in a query string. If you remember one thing, make it the epigraph: an API that is consistent everywhere is easier to use than a clever one that surprises people.
+
+<KeyPoints title="Remember">
+
+- REST comes from **Fielding’s six constraints** and his **2000 dissertation**; it means **representations** of resource **state**, **transferred** over HTTP. Most JSON APIs skip HATEOAS, and that’s fine if you know it.
+- URLs: `https://api.example.com/v1/books`, **plural**, **lowercase**, **hyphenated slugs**, nouns not verbs, **nested at most one level**.
+- Know which methods are **idempotent**; prefer **PATCH** over PUT for edits; use **POST** for custom actions.
+- Design **from the UI**: find the nouns, design the schema, list the actions, design the interface **before** coding.
+- Lists support **pagination, sorting and filtering**, with **sane defaults** and a **unique tie-breaker** in every sort, and never return 404.
+- **Offsets** are simple but slow down with depth and shift under inserts; **cursors** are stable and fast at any depth.
+- Status codes follow what actually happened: **201** created, **200** for an action that creates nothing, **202** for work that finishes later, **204** for delete, **404** only for a missing specific resource, **412** for a stale `If-Match`.
+- Every error uses **one shape**: RFC 9457 problem details, `application/problem+json`.
+- Version breaking changes, and announce retirement with **`Deprecation`** and **`Sunset`** headers.
+- **Consistency** across every resource is the mark of a good backend engineer.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| REST | Representational State Transfer: the web’s architectural style, named by Roy Fielding. |
+| Resource | A noun the API exposes, such as books or organizations. |
+| Representation | A format a resource is expressed in, such as JSON or HTML. |
+| HATEOAS | Hypermedia as the engine of application state: responses link to possible next actions. |
+| MPA / SPA | Multi-page application / single-page application. |
+| Slug | A human-readable, URL-safe identifier, such as harry-potter. |
+| Custom action | A non-CRUD operation, exposed as POST /resource/:id/action. |
+| Pagination | Returning list results in pages, with metadata. |
+| Offset pagination | Paging by skipping a number of rows: `LIMIT 20 OFFSET 40`. |
+| Cursor (keyset) pagination | Paging by continuing after the sort key of the last row sent. |
+| Tie-breaker | A unique column appended to a sort so the order is fully determined. |
+| Sane defaults | Sensible values used when the client omits optional parameters. |
+| camelCase | Naming style such as organizationId, common for JSON keys. |
+| Problem details | The standard error body of RFC 9457, sent as `application/problem+json`. |
+| 202 Accepted | "Received, will finish later": the answer for work handed to a background job. |
+| ETag / If-Match | A resource’s version, and the request header that makes a write conditional on it. |
+| Deprecation / Sunset | Response headers announcing that an endpoint is deprecated, and when it will stop working. |
+
+## Check Your Understanding
+
+<MCQ q="`POST /v1/projects/:id/clone` succeeds and creates a copy. Which response is right?" options={["200 OK with the original project", "201 Created, a Location header for the copy, and the copy in the body", "204 No Content", "202 Accepted, always, because it is a custom action"]} answer={1}>
+
+A new resource was created, so the answer is **201** with the new resource’s `Location`. Custom actions don’t have a fixed status: archiving creates nothing (200), and an action that finishes in the background answers 202.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does REST API design still confuse people?">
+
+The standards were written in the multi-page-application era, while today we mostly build single-page applications.
+
+</Question>
+
+<Question q="Name Fielding’s six constraints, in the order his dissertation adds them.">
+
+Client–server, stateless, cache, uniform interface, layered system, code on demand (optional).
+
+</Question>
+
+<Question q="What do &quot;representational,&quot; &quot;state&quot; and &quot;transfer&quot; each mean?">
+
+Representational: resources expressed in formats like JSON. State: a resource’s current attributes. Transfer: moving those representations over HTTP.
+
+</Question>
+
+<Question q="Should it be /book/:id or /books/:id? Why?">
+
+/books/:id. Resources are always plural, even when fetching one. Singletons such as /me are the exception.
+
+</Question>
+
+<Question q="Why is GET /v1/organizations/:orgId/projects/:projectId/tasks/:taskId a poor route for fetching one task?">
+
+The client must know three IDs to fetch one task, and the server must check that all three belong together. Address a single resource flat, by its own ID: /v1/tasks/:taskId. Nest only one level, to scope a list.
+
+</Question>
+
+<Question q="What happens to a URL’s #fragment?">
+
+Nothing on the server: the browser keeps it and never sends it, so an API can’t use it.
+
+</Question>
+
+<Question q="Is DELETE idempotent, even though the second call returns 404?">
+
+Yes. Idempotency is about side effects: the first call deletes, and later calls change nothing.
+
+</Question>
+
+<Question q="When should you use PATCH, and when PUT?">
+
+PATCH to update some fields (the usual case); PUT only to replace the whole resource, or to create one at a URL the client chooses.
+
+</Question>
+
+<Question q="What are the four fields of a paginated response, and what are the default page and limit?">
+
+data, total, page, totalPages. Defaults: page 1, limit 10 or 20, with a maximum limit enforced by the server.
+
+</Question>
+
+<Question q="Why is a default sort order necessary, and why add the ID to it?">
+
+Databases don’t guarantee row order without ORDER BY, so results could change order between calls. Adding a unique column such as the ID breaks ties, so rows with equal sort values can’t jump between pages.
+
+</Question>
+
+<Question q="What should GET /organizations?name=nobody return?">
+
+200 with an empty data array, total 0, page 1, totalPages 0. Never 404 for a list.
+
+</Question>
+
+<Question q="Why is archiving a custom action rather than a PATCH, and what status does it return?">
+
+Archiving may involve archiving projects and tasks, notifying users and sending emails, which is more than changing a field. It returns 200, since nothing was created, or 202 Accepted if the work is handed to a background job.
+
+</Question>
+
+<Question q="Why does POST /projects/:id/clone return 201?">
+
+Because it actually creates a new project. It should also send a Location header pointing to the copy.
+
+</Question>
+
+<Question q="Name two weaknesses of offset pagination, and how a cursor avoids them.">
+
+Deep pages are slow, because the database walks through every skipped row; and inserts or deletes shift rows between pages, causing duplicates or gaps. A cursor encodes the sort key of the last row sent, so the next query starts right after it using an index, whatever changed above.
+
+</Question>
+
+<Question q="What are the five standard members of an RFC 9457 problem details body, and which one should clients branch on?">
+
+type, title, status, detail and instance. Clients branch on type, which is stable; title and detail are for humans.
+
+</Question>
+
+<Question q="Which of these changes is breaking: adding a response field, or making an optional request field required?">
+
+Making an optional field required breaks every client that doesn’t send it. Adding a response field is safe as long as clients ignore fields they don’t recognise.
+
+</Question>
+
+<Question q="How do If-Match and 412 prevent lost updates?">
+
+The client sends the ETag it last saw in If-Match. The server applies the write only if the resource is still at that version; otherwise it answers 412 Precondition Failed, and the client reloads and retries instead of overwriting someone else’s change.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Roy Fielding’s dissertation, chapter 5: Representational State Transfer](https://ics.uci.edu/~fielding/pubs/dissertation/rest_arch_style.htm): where the constraints are defined, one at a time.
+- [Roy Fielding: REST APIs must be hypertext-driven](https://roy.gbiv.com/untangled/2008/rest-apis-must-be-hypertext-driven): the 2008 post on what most "REST" APIs leave out.
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110): methods, status codes and conditional requests such as If-Match.
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457): the standard error format, with examples.
+- [RFC 7396: JSON Merge Patch](https://www.rfc-editor.org/rfc/rfc7396): the "send only what changed" PATCH format, including what null means.
+- [RFC 9745: The Deprecation HTTP Response Header Field](https://www.rfc-editor.org/rfc/rfc9745) and [RFC 8594: The Sunset HTTP Header Field](https://www.rfc-editor.org/rfc/rfc8594): announcing the end of an endpoint.
+- [PostgreSQL: LIMIT and OFFSET](https://www.postgresql.org/docs/current/queries-limit.html): why large offsets are slow, and why LIMIT needs a unique ORDER BY.
+- [The OpenAPI Specification](https://spec.openapis.org/oas/latest.html): the format for designing and documenting the interface first.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Origins | Berners-Lee’s web (1989–90); Fielding’s model from 1994; REST named in 2000. |
+| Constraints | Client–server, stateless, cache, uniform interface, layered, code on demand. |
+| URLs | https://api.domain/v1/plural-resources/:id; lowercase; hyphens; nouns; nest one level. |
+| Methods | GET, PUT, DELETE idempotent; PATCH not guaranteed; POST not; PATCH for edits; POST for actions. |
+| Workflow | Wireframes → nouns → schema → actions → interface, reviewed before code. |
+| Lists | Pagination, sorting with a tie-breaker, validated filters, sane defaults; empty list = 200. |
+| Pagination | Offset: simple, slow when deep, shifts under inserts. Cursor: stable and fast, no page jumps. |
+| Codes | 201 created; 200 OK or action; 202 accepted for later; 204 deleted; 404 missing resource; 412 stale If-Match. |
+| Errors | One shape everywhere: RFC 9457 problem details; never leak internals. |
+| Versioning | Additive changes are safe; breaking ones get a new version; announce with Deprecation and Sunset. |
+| Above all | Consistency, readable fields, interactive docs, design first. |

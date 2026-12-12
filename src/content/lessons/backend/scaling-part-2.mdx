@@ -1,0 +1,838 @@
+---
+title: "Scaling and Performance:"
+subtitle: "From One Server to the World"
+kind: chapter
+number: 22
+module: security-scale-concurrency
+summary: "In which we make servers stateless, put a load balancer with health checks in front of them, scale reads with replicas and survive replication lag, partition and shard the data, beat the speed of light with CDNs and the edge, move work out of the request path, weigh microservices and serverless honestly, and draw the whole scaled system before ending with my rules of thumb."
+epigraph:
+  quote: "Distributed systems don’t eliminate problems. They transform them."
+  cite: "the theme of this chapter"
+legacyId: 22
+---
+
+<Outcomes>
+
+- Explain why scaling out needs **stateless** servers, and move sessions, files and data out of the instance.
+- Pick a **load-balancing algorithm** on purpose, and configure **health checks** that remove broken instances without taking everything down.
+- Scale reads with **replicas**, and keep users from reading stale data during **replication lag**.
+- Tell **partitioning** from **sharding**, choose a **shard key**, and explain why consistent hashing matters when you add shards.
+- Read a **CDN’s** cache headers, decide what belongs at the edge, and know what edge functions can’t do.
+- Weigh **async processing**, **microservices** and **serverless** honestly, and draw a realistic scaled architecture.
+
+</Outcomes>
+
+## Statelessness: The Key to Scaling Out
+
+We left off with horizontal scaling: several instances running the **same code**, sharing incoming traffic. It only works if the servers are **stateless**. A **stateful** server holds data **only it knows about**. If instance D remembers something that A and C can’t see, horizontal scaling breaks with **strange errors** throughout the stack. That is why scaling out needs **planning across the whole stack**, code and infrastructure alike, unlike scaling up, where you simply pick a bigger machine in a dashboard.
+
+**Stateless** means **it must not matter which server receives a request**: the result is the same. Remove instance B, and A, C and D behave identically. Anything that must persist has to live **outside every server**, somewhere **all instances can reach**.
+
+- **Sessions.** A user logs in on **instance A**, which keeps the session in an in-memory array. Their next request lands on **B**, which has never heard of it: **401, please log in**. Confusing and frustrating. Keep sessions in **Redis**, shared by every instance.
+- **Files.** A user uploads a file, which A saves to **its own disk**. The next request hits C, which doesn’t have it. Put uploads in **object storage**: **S3**, **Cloudflare R2**, or **MinIO** on your own servers. (The [object storage](/backend/object-storage-part-1/) chapters are all about this.)
+
+Here is the session bug, step by step:
+
+```sequence title="A stateful server: the session lives on one instance"
+B: Browser [browser]
+A: Instance A [server]
+I: Instance B [server]
+B -> A: POST /login
+note over A: sessions["s_8f2"] = user 42, in memory
+A --> B: 200 OK {ok}
+    Set-Cookie: sid=s_8f2
+note over B, I: The load balancer sends the next request elsewhere
+B -> I: GET /me
+    Cookie: sid=s_8f2
+note over I: s_8f2? Never heard of it {err}
+I --> B: 401 Unauthorized {err}
+```
+
+The rule: with horizontal scaling, **nothing** lives on a single instance. In-memory data goes to **Redis**; files go to **object storage**; data goes to a **central database** (Postgres, RDS), never a SQLite file on one server.
+
+```arch title="Stateless instances: everything that must survive lives outside them"
+direction down
+u: Browser [browser]
+lb: Load balancer [lb]
+group app "Identical instances" {
+  a: Instance A [server]
+  b: Instance B [server]
+  c: Instance C [server]
+}
+redis: Redis [cache] (sessions)
+s3: Object storage [storage] (uploads)
+pg: Postgres [db] (data)
+u => lb: HTTPS
+lb -> a, b, c
+app -> redis
+app -> s3
+app -> pg
+```
+
+<Callout kind="tip" title="Two quick tests for statelessness">
+
+Kill a random instance in the middle of a busy minute: nobody should have to log in again, and no upload should vanish. Then run two instances locally behind a tiny proxy and click through your app. Both tests catch in-memory sessions, local files, per-instance caches that must agree, and cron jobs that run once *per instance* instead of once in total.
+
+</Callout>
+
+## Load Balancers
+
+A **load balancer** is a **mandatory** part of horizontal scaling; setting one up is where scaling out begins. With many instances, something must decide **which one** handles each request. Every client request goes to the load balancer, not to the servers. It picks an instance, **forwards** the request, receives the response and returns it to the client: a middleman. The interesting part is how it picks: the **algorithm**. But first, what exactly does it see?
+
+### Layer 4 or layer 7
+
+Load balancers come in two kinds, named after the network layers from the [HTTP chapter](/backend/http/):
+
+| | Layer 4 (transport) | Layer 7 (application) |
+| --- | --- | --- |
+| Sees | TCP or UDP connections: IPs and ports | Full HTTP requests: method, path, headers, cookies |
+| Can route by | connection | host, path, header, cookie |
+| TLS | passes it through (or terminates it) | usually terminates it |
+| Examples | AWS Network Load Balancer, HAProxy in TCP mode | AWS Application Load Balancer, Nginx, Envoy, HAProxy in HTTP mode |
+
+Most web backends sit behind a **layer 7** balancer. It keeps **two connections**: one with the client, and a pooled one to your server. Two consequences follow. Your server sees the **balancer’s** IP address, not the user’s, so the real one arrives in a header such as **`X-Forwarded-For`**, and your framework must be told to trust it (in Express, `app.set('trust proxy', 1)` for one proxy hop). And the balancer’s own **idle timeout** now matters, which is exactly the keep-alive bug from the HTTP chapter.
+
+## Load-Balancing Algorithms
+
+### Round robin
+
+Requests go to each server **in turn**: 1 to A, 2 to B, 3 to C, 4 to A again. It works well when requests cost **about the same** and servers have **equal capacity**. But real workloads are mixed. A cheap request (fetch a profile) takes **200–300 ms**; an expensive one (call Elasticsearch, then write to a heavily indexed table) takes **2 seconds**. Round robin routes **blindly**, so an unlucky sequence can send **every expensive request to one server**, which may fall over.
+
+### Weighted round robin
+
+Give servers weights by capacity. If A has **8 GB and 4 cores** while B and C have **4 GB and 2 cores**, A gets **twice** as many requests. Still blind to what each request costs.
+
+### Least connections
+
+Send each request to the server with the **fewest requests in progress**. Say request 1 (expensive, 2 seconds) goes to A, and requests 2 and 3 (cheap) go to B and C. By request 4, B and C have finished and are back to zero, while A is still busy, so request 4 goes to B or C, not A. That is **smarter**, because it reflects real load. **Weighted least connections** adds capacity weights on top.
+
+One precision: with keep-alive and HTTP/2, connections stay open between requests, so counting raw connections can mislead. Layer 7 balancers count **requests in flight** instead: AWS’s Application Load Balancer calls its version **least outstanding requests**, and Envoy calls it **least request**.
+
+```sequence title="Round robin counts turns; least connections counts work"
+L: Load balancer [lb]
+A: Server A [server]
+B: Server B [server]
+C: Server C [server]
+== Round robin: A, B, C, A… ==
+L -> A: #1 search (2 s)
+L -> B: #2 profile (0.3 s)
+L -> C: #3 profile (0.3 s)
+B --> L: #2 done
+C --> L: #3 done
+L -> A: #4 search (2 s) {err}
+note over A: Two slow requests at once; B and C sit idle {err}
+== Least connections ==
+L -> A: #1 search (2 s)
+L -> B: #2 profile (0.3 s)
+L -> C: #3 profile (0.3 s)
+B --> L: #2 done
+C --> L: #3 done
+note over L: In flight: A 1, B 0, C 0
+L -> B: #4 search (2 s) {ok}
+```
+
+### Hashing and sticky sessions
+
+**Hash-based** balancing sends the same **key** to the same server every time: the client’s IP, a user ID, a cookie. It is useful when each server keeps a **local cache** that you want to stay warm per user. Its cousin, **sticky sessions** (session affinity), pins a user to one instance with a cookie. Be careful: stickiness is often a **crutch for state that should have moved out**. When that instance dies or is replaced in a deploy, its users lose whatever it held, and one heavy user can overload one server.
+
+### Others
+
+**Least response time** prefers the servers answering fastest. **Resource-based** balancing prefers servers with lower **CPU and memory** usage. Some balancers pick **two servers at random and send the request to the less busy one** ("power of two choices"), which is nearly as good as checking every server and much cheaper. Same idea every time: some logic picks the next instance.
+
+In practice the algorithm is one line of configuration. Here it is in Nginx, a very common layer 7 balancer:
+
+```nginx title="/etc/nginx/conf.d/api.conf"
+upstream api {
+    least_conn;                                   # the default, without this line, is round robin
+    server 10.0.1.10:8080 weight=2;               # 8 GB, 4 cores: twice the share
+    server 10.0.1.11:8080;                        # 4 GB, 2 cores
+    server 10.0.1.12:8080 max_fails=3 fail_timeout=10s;  # passive health check
+    keepalive 32;                                 # reuse connections to the servers
+}
+
+server {
+    listen 80;
+    location / {
+        proxy_pass http://api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";           # needed for upstream keep-alive
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+## Health Checks
+
+Instance A crashes. The load balancer keeps sending it requests, and users get **502** errors. The fix: alongside real traffic, the load balancer sends its **own test requests** to a simple endpoint on every instance, say `GET /healthz` every few seconds, expecting **200** (the endpoint returns immediately, so it adds no real load). An instance that fails several checks in a row is **removed from rotation**, and traffic goes only to healthy ones. The load balancer keeps checking, and once the instance answers 200 again for a few checks, it is **put back**. If **no** instance is healthy, there is nothing to forward to, and clients get **503**.
+
+```state title="An instance moving in and out of rotation"
+direction down
+s: start [start]
+boot: Starting {muted}
+in: In rotation {ok}
+out: Out of rotation {err}
+drain: Draining {warn}
+e: end [end]
+s -> boot
+boot -> in: 2 checks pass
+in -> out: 3 checks fail in a row
+out -> in: 2 checks pass
+in -> drain: deploy sends SIGTERM
+drain -> e: in-flight requests done
+```
+
+Those thresholds exist so that one slow answer doesn’t flap an instance in and out. There are two styles of check, and production setups use both:
+
+- **Active** checks: the balancer calls your health endpoint on a schedule. In HAProxy that is `option httpchk GET /healthz` plus `check inter 2s fall 3 rise 2` on each server; AWS load balancers have the same settings under other names.
+- **Passive** checks: the balancer watches **real traffic** and backs off from a server whose requests keep failing, like `max_fails` in the Nginx example above.
+
+<Callout kind="production" title="In production: what should /healthz check?">
+
+Keep it **cheap** and about **this instance**: the process is up, it can serve requests, it isn’t shutting down. Be careful about checking **shared dependencies**. If every instance’s health check queries the database, a short database blip fails **all** of them at once, the balancer removes every instance, and a slow database becomes a full outage with 503s everywhere. During deploys, fail the check **first**, let the balancer stop sending traffic, then finish in-flight requests and exit: that is [graceful shutdown](/backend/graceful-shutdown/).
+
+</Callout>
+
+<Ornament />
+
+## Scaling the Database
+
+Once state lives outside your servers (sessions in Redis, files in S3, data in a database), scaling the **application** is straightforward: add instances behind the load balancer. The hard part is the **database**, because it **is** the state. You can’t simply copy it, because every copy must stay **consistent**, and coordinating that is hard.
+
+## Read Replicas and Replication Lag
+
+All your app servers still talk to **one** database server, which eventually runs out of room. So we split the work. One **primary** instance handles **writes**. Several **replicas** hold copies of the data and serve **reads only**. Rule number one: **you can’t write to a replica**. Replicas can be spread **around the world** (the primary in the US, replicas in India, Japan and elsewhere), each paired with app servers in that region.
+
+The gains: much **less load** on the primary, and **lower latency** for users near a replica. In most SaaS apps, the large majority of requests, often **70–90%**, are **reads**, so moving them to replicas leaves the primary with mostly the writes. Replicas also serve a second purpose: if the primary dies, one of them can be **promoted** to take its place.
+
+How does the data get there? Postgres and MySQL replicate changes natively. In Postgres, the primary writes every change to its **write-ahead log** (WAL) and streams it to each replica, which replays it. By default that streaming is **asynchronous**: the primary commits, answers your application, and ships the change **afterwards**. Fast for writes, but it opens a gap.
+
+That gap is the trade-off: **consistency**. A user in **India** changes their name from "A" to "AB." The **write** goes to the **primary in the US**. Physics applies: data crosses undersea fibre, and the US-to-India copy might take **200–300 ms**. That delay is **replication lag**. Meanwhile, the app saves, gets **200**, and immediately fires a GET to refresh the form. That **read** goes to the India replica, which hasn’t received the change yet, and shows "A." The UI said "updated," then showed the old value. For payments or invoices, that can be genuinely damaging.
+
+```sequence title="Replication lag: a user reads their own write from a stale replica"
+U: API (India) [server]
+P: Primary (US) [db]
+R: Replica (India) [db]
+U -> P: UPDATE users SET name = 'AB'
+P --> U: UPDATE 1 {ok}
+note over U, P: 200 to the client; the UI refetches at once
+U -> R: SELECT name FROM users
+R --> U: 'A', the old name {err}
+... 200–300 ms of replication lag ...
+P ~> R: WAL record: name = 'AB'
+R -> R: replay it
+U -> R: SELECT name FROM users
+R --> U: 'AB' {ok}
+```
+
+Lag is normally small, but it is **unbounded**: a long-running query on the replica, a burst of writes, or a network problem can push it to seconds or minutes. You can see it on the primary at any time:
+
+```text frame="terminal" title="psql, connected to the primary"
+app=# SELECT application_name, state, replay_lag FROM pg_stat_replication;
+ application_name |   state   |   replay_lag
+------------------+-----------+-----------------
+ replica-mumbai   | streaming | 00:00:00.248113
+ replica-tokyo    | streaming | 00:00:00.191207
+(2 rows)
+```
+
+Alert on that number. On a replica, `SELECT now() - pg_last_xact_replay_timestamp();` gives a similar figure, but it keeps growing when the primary is simply idle, so read it with care.
+
+Mitigations, from simplest to most precise:
+
+1. **Don’t refetch what you just wrote.** Return the updated object from the write itself (`UPDATE … RETURNING`, as a `200` with a body) and let the UI use it. No second read, no stale read.
+2. **Read your own writes from the primary** for a short while after a user writes: a few seconds, longer than your normal lag. Everyone else keeps reading from replicas.
+3. **Track the position.** After a write, remember the primary’s WAL position (`pg_current_wal_lsn()`), and only read from a replica whose `pg_last_wal_replay_lsn()` has passed it. Precise, but more plumbing.
+4. **Make replication synchronous** for the replicas that must never lag: Postgres can wait until a standby has *applied* a change before confirming the commit (`synchronous_commit = remote_apply` with `synchronous_standby_names`). Now every write waits for that standby, across the ocean if it is far away, and stalls if it is unreachable. Use it sparingly.
+
+As always in distributed systems, you choose a **trade-off**, usually around consistency. Managed providers (**AWS RDS**, **Google Cloud SQL**) make replicas a matter of a few settings and handle failover for you, but you still need to know the trade-off exists.
+
+Here is mitigation 2 in each stack: two connection pools, and a cookie that remembers when this client last wrote.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js (Express 5 + node-postgres)"
+import express from 'express';
+import cookieParser from 'cookie-parser';
+import pg from 'pg';
+
+const primary = new pg.Pool({ connectionString: process.env.PRIMARY_URL });
+const replica = new pg.Pool({ connectionString: process.env.REPLICA_URL });
+const STICKY_MS = 5_000;               // comfortably longer than normal replication lag
+
+const app = express();
+app.use(express.json(), cookieParser());
+// (req.user is set by your authentication middleware)
+
+// Reads go to the replica, unless this client wrote in the last few seconds.
+const readPool = (req) =>
+  Date.now() - Number(req.cookies.lastWrite ?? 0) < STICKY_MS ? primary : replica;
+
+app.patch('/me', async (req, res) => {
+  const { rows } = await primary.query(
+    'UPDATE users SET name = $1 WHERE id = $2 RETURNING id, name',
+    [req.body.name, req.user.id],
+  );
+  res.cookie('lastWrite', String(Date.now()), { httpOnly: true, maxAge: STICKY_MS });
+  res.json(rows[0]);                   // mitigation 1: the client needs no refetch
+});
+
+app.get('/me', async (req, res) => {
+  const { rows } = await readPool(req).query(
+    'SELECT id, name FROM users WHERE id = $1', [req.user.id]);
+  res.json(rows[0]);
+});
+
+app.listen(3000);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI + asyncpg)"
+import os
+import time
+from contextlib import asynccontextmanager
+
+import asyncpg
+from fastapi import Depends, FastAPI, Request, Response
+from pydantic import BaseModel
+
+STICKY_S = 5.0  # comfortably longer than normal replication lag
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.primary = await asyncpg.create_pool(os.environ["PRIMARY_URL"])
+    app.state.replica = await asyncpg.create_pool(os.environ["REPLICA_URL"])
+    yield
+    await app.state.primary.close()
+    await app.state.replica.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+class Rename(BaseModel):
+    name: str
+
+
+async def current_user_id(request: Request) -> int:
+    return request.state.user_id  # set by your authentication middleware
+
+
+def read_pool(request: Request) -> asyncpg.Pool:
+    last_write = float(request.cookies.get("last_write", "0"))
+    recent = time.time() - last_write < STICKY_S
+    return request.app.state.primary if recent else request.app.state.replica
+
+
+@app.patch("/me")
+async def rename(body: Rename, request: Request, response: Response,
+                 user_id: int = Depends(current_user_id)):
+    row = await request.app.state.primary.fetchrow(
+        "UPDATE users SET name = $1 WHERE id = $2 RETURNING id, name", body.name, user_id)
+    response.set_cookie("last_write", str(time.time()), max_age=int(STICKY_S), httponly=True)
+    return dict(row)  # mitigation 1: the client needs no refetch
+
+
+@app.get("/me")
+async def me(request: Request, user_id: int = Depends(current_user_id)):
+    row = await read_pool(request).fetchrow("SELECT id, name FROM users WHERE id = $1", user_id)
+    return dict(row)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (net/http, Go 1.22+, pgx)"
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+const sticky = 5 * time.Second // comfortably longer than normal replication lag
+
+var primary, replica *sql.DB
+
+// Reads go to the replica, unless this client wrote in the last few seconds.
+func readDB(r *http.Request) *sql.DB {
+	if c, err := r.Cookie("last_write"); err == nil {
+		if ms, err := strconv.ParseInt(c.Value, 10, 64); err == nil && time.Since(time.UnixMilli(ms)) < sticky {
+			return primary
+		}
+	}
+	return replica
+}
+
+func main() {
+	primary, _ = sql.Open("pgx", os.Getenv("PRIMARY_URL"))
+	replica, _ = sql.Open("pgx", os.Getenv("REPLICA_URL"))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("PATCH /me", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		id := userID(r) // from your authentication middleware
+		if _, err := primary.ExecContext(r.Context(),
+			"UPDATE users SET name = $1 WHERE id = $2", body.Name, id); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "last_write", Path: "/", HttpOnly: true,
+			Value: strconv.FormatInt(time.Now().UnixMilli(), 10), MaxAge: int(sticky.Seconds())})
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"id": id, "name": body.Name})
+	})
+	mux.HandleFunc("GET /me", func(w http.ResponseWriter, r *http.Request) {
+		var name string
+		err := readDB(r).QueryRowContext(r.Context(),
+			"SELECT name FROM users WHERE id = $1", userID(r)).Scan(&name)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"name": name})
+	})
+	http.ListenAndServe(":8080", mux)
+}
+```
+
+</Tab>
+</Tabs>
+
+A client could forge the cookie, but the worst it can do is send its own reads to the primary. For a stronger guarantee, keep the last-write time in the user’s server-side session instead.
+
+<MCQ q="A user renames themselves; the API answers 200, and the page immediately refetches from a read replica and shows the old name. Which fix removes the bug without slowing down every write in the system?" options={["Make replication synchronous for every replica", "Send that user’s reads to the primary for a few seconds after they write", "Add more read replicas", "Give the replicas more CPU"]} answer={1}>
+
+Read-your-writes routing affects only users who just wrote, for a few seconds. Synchronous replication fixes it too, but makes **every** write wait for a replica. More or bigger replicas don’t change the lag caused by distance.
+
+</MCQ>
+
+## Partitioning and Sharding
+
+An e-commerce **orders** table grows to **billions** of rows. Here I have to correct a common belief: `SELECT * FROM orders WHERE user_id = 5` is **not** slow just because of the volume. A B-tree index grows **logarithmically**, so finding one user’s orders among billions takes only a few more page reads than among thousands. What actually breaks is the **one machine**: the indexes no longer fit in memory, so lookups hit the disk; a single primary can only accept so many **writes** per second; and maintenance (vacuuming, building an index, taking a backup, restoring it) takes hours. Two techniques split the data, and people often confuse them.
+
+**Partitioning** splits one table into pieces **inside one database server**. Postgres does it natively: you declare the parent table and its partitions, and queries that filter on the partition key only touch the partitions they need.
+
+```sql title="Range partitioning orders by date, inside one Postgres server"
+CREATE TABLE orders (
+  id         bigserial,
+  user_id    bigint        NOT NULL,
+  created_at timestamptz   NOT NULL,
+  total      numeric(12,2) NOT NULL,
+  PRIMARY KEY (id, created_at)          -- must include the partition key
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE orders_2026_h1 PARTITION OF orders
+  FOR VALUES FROM ('2026-01-01') TO ('2026-07-01');
+CREATE TABLE orders_2026_h2 PARTITION OF orders
+  FOR VALUES FROM ('2026-07-01') TO ('2027-01-01');
+
+-- Retention becomes instant: drop a partition instead of deleting a billion rows.
+DROP TABLE orders_2024_h1;
+```
+
+**Sharding** goes further: **divide the data across several physical database instances**, each with its own CPU, memory, disk and write capacity. Rows for some users live on instance 1, others on instance 2. Two instances serve twice the writes, and each holds half the data.
+
+The hard part is choosing the **shard key**, the rule deciding where each row lives, and then a **routing layer** in your data-access code (or a proxy in front of the databases) works out which shard holds the data before querying it.
+
+| Shard key | Good at | The catch |
+| --- | --- | --- |
+| Order date (January–June on shard 1, July–December on shard 2) | Archiving old data | **All new orders hit the newest shard**: one hot shard takes every write. "Orders of user 5" must ask every shard. |
+| `hash(user_id)` | Even spread; one user’s orders live together | Queries across users (reports, "top products") must ask every shard. |
+| Tenant or region | Isolation, data residency laws | Shards grow unevenly: one huge customer can outgrow a shard. |
+
+So for this table, date is a fine **partition** key inside one server (as in the SQL above), but a poor **shard** key. Shard by the thing most queries filter on, usually the user or the tenant.
+
+```arch title="Sharding orders by user: the router picks one shard per query"
+direction down
+app: API servers [server]
+router: Shard router [gateway] (shard = hash(user_id) % 4)
+s0: Shard 0 [db]
+s1: Shard 1 [db] (holds user 5) {ok}
+s2: Shard 2 [db]
+s3: Shard 3 [db]
+app -> router: orders of user 5
+router --> s0
+router -> s1 {ok}
+router --> s2, s3
+```
+
+Sharding solves the size problem and creates new ones. **Cross-shard queries** become a fan-out to every shard plus a merge. **Transactions across shards** need distributed protocols, so you design to avoid them. **Joins** only work when both tables are sharded by the same key. **Unique IDs** can’t come from one sequence. And **resharding**, adding shards as you grow, means moving data while the system runs.
+
+That last one depends on how you map keys to shards. With `hash(key) % N`, changing N changes the answer for almost every key. **Consistent hashing** places shards at many points on a ring, so adding a shard only takes over the keys next to its points. I measured both with 100,000 keys:
+
+```text frame="terminal" title="node reshard.js"
+keys: 100,000, growing from 4 shards to 5
+hash % N          moved 79.7%
+consistent hash   moved 19.8%
+```
+
+That matches the theory: going from 4 to 5 shards, modulo keeps only one key in five where it was, while consistent hashing moves only the fifth that the new shard should own.
+
+<MCQ q="Orders are sharded by `hash(user_id) % 4`, and you add a fifth shard, keeping the same formula with 5. Roughly how much data has to move?" options={["About 20%", "About 50%", "About 80%", "None: existing rows stay where they are"]} answer={2}>
+
+A key stays put only if `hash % 4` equals `hash % 5`, which is true for one key in five. So about 80% of the rows move. With consistent hashing, only about the fifth that the new shard takes over moves.
+
+</MCQ>
+
+## Distributed Databases
+
+The current trend is databases and layers that handle sharding and replication for you. They come in three flavours:
+
+- **Distributed SQL** databases (**CockroachDB**, **YugabyteDB**, **Google Spanner**) split tables into ranges, replicate each range, and run **distributed transactions** across them. To your code they look like one database.
+- **Sharding layers** in front of a familiar database: **Vitess** (the MySQL sharding system that came out of YouTube, and the base of **PlanetScale**) and **Citus** for Postgres.
+- **Managed and serverless Postgres** (**Neon**, **Amazon Aurora**, RDS) separate storage from compute and make replicas, backups and branching easy. Writes still go to **one primary**, so they scale reads and operations, not write capacity.
+
+My realistic advice: **don’t build your own database infrastructure**, especially early on or without deep database expertise. Replication, sharding and **backups** are hard to get right. Pick a provider by features, price and team preference; create a database; plug in the URL. You won’t implement replication or sharding yourself, but you must **understand them**, so you can make the right choices in the provider’s console: **backup frequency**, **replica regions**, **sharding plans**.
+
+<Ornament />
+
+## CDNs: Beating the Speed of Light
+
+All our caching so far has happened **inside data centres**. **CDNs** ([caching](/backend/caching/), Chapter 13) work **globally**, in terms of **geography**. And they exist because of physics. Light in fibre travels at about **200,000 km/s**. A request from **Tokyo** to **US-East-1** in North Virginia, where many apps are hosted, is a round trip of about **20,000 km**: at least **100 ms**, and no optimisation can beat that. Add routing, deserializing the payload, business logic and database queries (**50–100 ms**), and an external API call (**200 ms**), and the Tokyo user waits **500–800 ms**.
+
+After every database and cache optimisation, the last source of latency is the **distance** itself. CDNs put **edge locations** (points of presence) near users. Tokyo’s trip shrinks from 20,000 km to **100–200 km**, and the network delay from about 100 ms to **2–3 ms**. Remember that a cold HTTPS request pays that round trip **three times** (TCP, TLS, then the request), so the saving multiplies:
+
+```timeline title="A cold HTTPS request from Tokyo: origin in Virginia vs a CDN edge in Tokyo" unit="ms"
+Origin in Virginia | 0-100 tcp "TCP", 100-200 tls "TLS", 200-400 wait "request + 100 ms work"
+Edge in Tokyo (cache hit) | 0-3 tcp, 3-6 tls, 6-10 wait "about 10 ms"
+```
+
+- **Latency**: content is served from nearby nodes (Tokyo, Mumbai, Singapore…).
+- **Load**: every cache hit is a request your origin never sees, so you need to scale out less often.
+- **Security**: **DDoS** protection. An attacker with **20,000** malware-infected machines floods you from everywhere. Your server crashes, or your autoscaling dutifully launches instances until you could face a **$50,000 bill for one day**. With **Cloudflare** in front, every request passes through it first; it **detects attacks** with years of experience, **challenges** suspicious clients, and **absorbs** enormous volumes across its network.
+
+This is what a hit looks like from the first visitor and the second:
+
+```sequence title="The first visitor fills the edge cache; the next one never leaves Tokyo"
+V: Visitors [browser] (Tokyo)
+E: CDN edge [cdn] (Tokyo)
+O: Origin [server] (us-east-1)
+V -> E: visitor 1: GET /catalog.json
+E -> O: GET /catalog.json (cache MISS)
+O --> E: 200 OK {ok}
+    Cache-Control: public, s-maxage=300
+E --> V: 200 OK, after a trip to Virginia
+note over E: Stored, fresh for 300 s
+V -> E: visitor 2: GET /catalog.json
+E --> V: 200 OK (HIT), in a few ms {ok}
+    Age: 42
+```
+
+You can see the same thing on any CDN-served file. jsDelivr serves npm packages through CDNs:
+
+```text frame="terminal" title="curl -sI https://cdn.jsdelivr.net/npm/react@18.3.1/package.json  (trimmed)"
+HTTP/1.1 200 OK
+Content-Type: application/json; charset=utf-8
+Content-Length: 999
+Cache-Control: public, max-age=31536000, s-maxage=31536000, immutable
+ETag: W/"3e7-e5cd75aef645c08e"
+Age: 648306
+X-Cache: HIT, MISS
+Vary: Accept-Encoding
+```
+
+The URL contains an exact version, so the content can **never** change: it is cached for a year and marked `immutable`. `Age` says this copy has sat in the cache for about seven and a half days. `X-Cache` lists two cache layers: the edge nearest me missed, and a larger regional cache behind it (a **shield**) had a copy, so the origin was never asked. Your output will differ, but the headers to look for are always these. Cloudflare reports the same thing in `cf-cache-status`, CloudFront in `x-cache`.
+
+What belongs on a CDN? **Static content** that rarely changes: **JavaScript and CSS bundles, HTML, images, videos, fonts**. A deployed React SPA is exactly that. **Some API responses** too, such as a product catalogue, controlled with the `Cache-Control` headers from the HTTP chapter: `s-maxage` for how long the CDN may keep it, `stale-while-revalidate` to serve a slightly old copy while refreshing. And when content changes, **purge** it. Cloudflare (`Cache-Tag`) and Fastly (`Surrogate-Key`) let you **tag** cached responses, say by author, and purge the tag when that author publishes a new post. For static assets, put a **content hash in the file name** and you never need to purge at all.
+
+<Callout kind="warning" title="Never cache a personal response at the edge">
+
+A CDN caches by **URL** (plus whatever `Vary` names). If `GET /me` is served with `Cache-Control: public`, the next visitor can receive the previous visitor’s profile. Personal and authenticated responses get `private` or `no-store`; only responses that are identical for everyone may be `public`.
+
+</Callout>
+
+## Edge Computing
+
+CDN nodes sit at the **edge of the network**, the first point of contact, often inside internet providers’ infrastructure. Traditionally they just returned files. **Edge computing** means **running some logic there** before responding. There will always be far more edge nodes than primary data centres, so even if the processing takes as long, the **short round trip** makes it feel faster.
+
+- **Authentication at the edge**: a Tokyo user with an invalid token shouldn’t travel 100 ms to the US just to receive a 401. With a **signed token** such as a JWT, the edge can verify the signature itself and answer in **2–3 ms**; only legitimate requests reach your origin.
+- **Personalisation**: the edge knows the region and the browser’s language, so it can serve the **Japanese** version of a page directly.
+- Validation, redirects, A/B test assignment and **routing** to the right server.
+
+Why not run everything at the edge? **Limited resources** and **runtime limits**. **Cloudflare Workers** run on **V8 isolates** for very fast start-up, but each isolate gets **128 MB** of memory, CPU time per request is capped, and there is no local disk. Workers can open outbound TCP connections (Cloudflare added a `connect()` API for that), but your database is still in one region, so a Tokyo edge function that queries a Virginia database pays the ocean crossing anyway. So the edge and your main servers **work together**: the edge answers what it can alone, and forwards the rest.
+
+## Asynchronous Processing
+
+One of the easiest ways to cut **perceived latency**, and unlike horizontal scaling, something worth doing **from day one**. Some operations need **synchronous** behaviour: when a user renames themselves, the server must respond only after the database update succeeds, so a refresh shows the new name. Many others don’t.
+
+Take **inviting a team member** in a tool like **Jira** or **Notion**. The server validates, checks the person isn’t already a member, and inserts an **invite** with status **pending** (50–100 ms). Then it **sends an email** through Mailchimp, SendGrid or Resend: an external call of **200–300 ms** you don’t control. That is about **400 ms** of spinner. Instead, insert the row, **respond immediately** (about 100 ms), and push a "send email" job onto a **queue** ([task queues](/backend/task-queues/), Chapter 14). Snappier, and resilient if the email provider is down. Workers can live in the same codebase or a separate one, which lets you **scale workers** on their own.
+
+```timeline title="Inviting a team member: waiting for the email vs queueing it" unit="ms"
+Synchronous | 0-100 io "validate + insert", 100-400 wait "send email (external)"
+With a queue | 0-100 io "validate + insert", 100-105 send "enqueue"
+Worker, later | 105-405 wait "send email, retried if it fails"
+mark 105 "user sees success" {ok}
+```
+
+Other natural candidates: **emails and notifications**; **video processing** (YouTube needs your tab open only during the **upload**; thumbnails, HD encoding and subtitles happen afterwards); **image resizing**; and **deleting an account**: a to-do app user with **a million** to-dos across eight tables might take **eight seconds** to delete in one transaction. Do a quick check, respond, log them out, and let a `deleteUser` job take as long as it needs. A managed Redis (such as **Upstash**) plus **BullMQ** is a simple, production-grade setup. Start by **listing the work users don’t need to wait for**.
+
+<Ornament />
+
+## Microservices: Scaling Teams
+
+Someone will eventually tell you to split your app into microservices "to scale." First, the alternative. A **monolith** is a **single deployable unit**: authentication, orders, notifications, payments and webhooks are just **modules in one codebase**, deployed together (as one process, or several identical ones when scaled out). It is **simple to develop, test, deploy and refactor**. And you can always scale a monolith horizontally. So why consider anything else?
+
+Because **microservices are mainly about scaling teams, not machines**. They make sense with a **large team**, think **100–200+ developers** on one product, where three problems appear:
+
+1. **Deployment coupling.** The **payments** team must ship a critical fix, but the **notifications** team has unfinished code on main. Feature flags and Git discipline help, but with 500 developers and loose communication, it becomes real. (With 10–30 people, everyone knows what everyone is doing.)
+2. **Uniform scaling.** Notifications are light; orders and payments are heavy. A monolith must scale **everything** together; services scale **independently**.
+3. **Technology fit.** A blogging platform may need a particular **npm** package to render Markdown, while a CPU-heavy job such as **image processing** may run far faster in **Go or Rust** (perhaps 50 ms against 500 ms in a single-threaded runtime without native libraries). A monolith forces one language; services can each use the best tool.
+
+And the costs are real. **Function calls become network calls**, with added **latency**, **failures**, **retries** and **timeouts**. **Debugging** a request that passes through the load balancer, the order service, the payment service and the notification service means reading logs from four places, so you need **distributed tracing** from the start. And each service usually has **its own database**, so **keeping data consistent** is hard. Choose microservices for **large teams** with clear boundaries, **different scaling needs**, or **different technology needs**. Otherwise, the complexity usually **outweighs** the benefits.
+
+## Serverless
+
+Popularised by **Vercel**, **Netlify** and **Cloudflare**. First, the traditional "serverful" model: rent a virtual machine (an **EC2** instance running Ubuntu), install **Nginx** and **Docker**, configure it to build and run your code, and **look after it for its whole life**. You know exactly what you get, say **2–4 cores, 4–32 GB of RAM, 30 GB of disk, 1 TB of bandwidth a month**. It has worked for decades, but it has problems:
+
+- **Capacity planning.** You must **predict** traffic. **Under-provision**, and a spike from a campaign crashes the server or slows it to 3–4 seconds, losing **conversions** and paying customers. **Over-provision** (32 GB when 8 would do), and you pay for idle capacity: perhaps **$5,000 a week** instead of **$500**.
+- **Autoscaling** helps, but new instances take **seconds to minutes** to boot, build and join the load balancer, and a spike can arrive in three or four. You must set a **maximum**: too low, and you are under-provisioned again; too high, and an attack or a genuine Black Friday rush can launch hundreds of instances and a **$100,000-a-day** bill. And it is **reactive**: it only scales after crossing a threshold. Still, autoscaling remains **standard practice**.
+- **Always-on cost.** There is always a minimum you pay for, whether you serve 500 requests a second or none.
+
+```chart line unit="req/s" x="hour of the day" title="One illustrative day: serverful capacity is sized for the peak, all day"
+x: 0 2 4 6 8 10 12 14 16 18 20 22
+Traffic (what serverless bills for): 20 15 12 18 60 90 70 45 85 120 60 30
+Provisioned servers (what you pay for): 130 130 130 130 130 130 130 130 130 130 130 130 {warn}
+```
+
+For apps with **steady, predictable traffic** (most SaaS), the serverful model makes a lot of sense. **Serverless** emerged for unpredictable workloads. The servers still exist; you just **don’t manage them**. You manage two things: **functions** and the **events** that trigger them. An **API gateway** maps routes to functions. At deploy time, **nothing** is provisioned. When a request arrives, the provider (**AWS Lambda**, **Cloudflare Workers**) spins up an instance, runs your code, responds, and keeps the instance warm for a while or returns it to a pool. And you pay only for **execution time**, not for every hour of the day.
+
+The catches:
+
+- **Cold starts**, the number-one problem: the time to start a new instance. Keep-warm pings help (but overdo them and you are paying for always-on again). Faster runtimes help more: AWS built **Firecracker** micro-VMs for Lambda, and its **SnapStart** feature restores a snapshot of an already-initialised runtime; **Cloudflare Workers** use **V8 isolates** that start in a few milliseconds, and Cloudflare starts warming the isolate while the TLS handshake is still in progress; and interpreted languages such as **JavaScript** and **Python** generally start faster than the **JVM**. But cold starts never fully disappear; an always-on server always wins here.
+- **Execution limits**: **AWS Lambda** stops a run after **15 minutes**, so a 30-minute job fails halfway.
+- **Statelessness**: instances are short-lived and constantly replaced, so long-lived **database connections** and **WebSockets** have to be rethought, for example with **connection poolers** in front of the database or **serverless databases**.
+
+Avoid serverless for **latency-critical** user-facing systems (banking, payments), **long-running** operations, and apps needing **many database connections**. Use it for **irregular, event-driven** work: **video and image processing**, reacting to a **queue message**, a **file upload** or a **database change**. My honest opinion: the industry is **somewhat over-excited** about serverless. It is powerful for specific jobs, **not a universal replacement** for servers.
+
+## Putting It Together
+
+Here is what all of this looks like in one picture: a realistic architecture for a web app that has outgrown one server, but is still a monolith.
+
+```arch title="A scaled web app: every piece from this chapter"
+direction down
+users: Users [browser]
+cdn: CDN [cdn] (assets, cacheable GETs)
+lb: Load balancer [lb] (TLS, health checks)
+api: API instances × 3 [server] (stateless, autoscaled)
+redis: Redis [cache] (sessions, cache)
+primary: Postgres primary [db] (writes)
+replicas: Read replicas × 2 [db] (reads)
+queue: Queue [queue]
+workers: Workers [worker] (email, video)
+s3: Object storage [storage] (uploads)
+users -> cdn: static
+users => lb: API
+cdn --> s3: origin
+lb -> api {main}
+api -> redis
+api -> primary: writes
+api -> replicas: reads
+api ~> queue: jobs
+queue -> workers
+workers -> s3
+primary ~> replicas: WAL
+```
+
+Read it from the top. Static files and cacheable responses never leave the CDN. Everything else reaches **identical, stateless** instances behind a load balancer that health-checks them. Sessions and hot data live in **Redis**, files in **object storage**, writes go to the **primary**, most reads to **replicas**, and anything slow becomes a **job** for workers. Sharding is not on this picture on purpose: most apps never need it, and you should be able to say why before you add it.
+
+## My Rules of Thumb
+
+1. **Start with the problem.** Everything in these two chapters is a **solution**. First find out **whether** and **where** your system is slow, with traces, metrics, logs and **load tests**. Know the specific bottleneck ("this missing index," "no sharding"). Anything else is **premature optimisation**, and **the worst outcome is fixing the wrong bottleneck**: it gives a false sense of having solved the problem while the real one grows.
+2. **Prefer simple solutions.** Microservices and **Kubernetes** are not simple. Start with a **big vertically scaled server** before scaling out on day one, **proper indexes** before a Redis cache in front of every query, a **monolith** before microservices. Every component can fail and must be monitored, understood and operated. Accept complexity only when simplicity is **genuinely** not enough.
+3. **Scale for the problems you actually have.** You don’t need to build for a million users on day one; most platforms never get there. Build for your current scale **plus reasonable headroom**. Advice from Netflix, Facebook or Google engineering blogs may not fit you; your **own measurements** are worth more.
+4. **Observability from day one.** The one exception to "keep it simple." Production-grade **logs, metrics and traces** always pay off: no mystery crashes, no guessing at bottlenecks, and early warning before problems hit users.
+5. **Keep learning.** Like security, performance is a mindset built through **experience**: build systems, watch them struggle, fix them, and learn what actually helps.
+
+<PullQuote cite="the takeaway">Your job is not to predict every problem, but to build systems that handle problems gracefully, and to measure, diagnose and resolve them quickly.</PullQuote>
+
+## Going deeper: The CAP Theorem
+
+The replication-lag story is one face of a famous result. The **CAP theorem** says that when the network between parts of a distributed system **partitions** (messages can’t get through), the system must choose between **consistency** (every read sees the latest write, or gets an error) and **availability** (every request gets an answer, possibly stale). You can’t have both during a partition. Real systems pick their trade-off per operation: a bank balance favours consistency; a social feed favours availability.
+
+Notice that our replicas were stale **without** any partition: asynchronous replication trades consistency for **latency** every single day. The **PACELC** extension names exactly that: if there is a Partition, choose Availability or Consistency; Else, choose Latency or Consistency. Read replicas with lag are a choice for speed, which is exactly why we "read our own writes" from the primary after an update.
+
+## Looking Back
+
+<KeyPoints title="Remember">
+
+- **Statelessness** first: no instance-local state. Sessions in Redis, files in S3, R2 or MinIO, data in one central database.
+- **Load balancing**: round robin, weighted, least connections (in-flight requests), hashing, least response time, resource-based. Sticky sessions are usually a crutch.
+- **Health checks** take broken instances out of rotation; keep them cheap, and don’t let a shared dependency fail them all at once.
+- **Read replicas** scale reads but **lag**; read your own writes from the primary, or return the written object instead of refetching.
+- **Partitioning** splits a table inside one server; **sharding** splits data across servers. Choose the shard key by your queries; consistent hashing keeps resharding cheap.
+- **CDNs and the edge** beat physics with nearby PoPs: static assets and public API responses, purge by tag, DDoS shield, small edge functions within strict limits.
+- **Async processing**: queue the work users don’t wait for, from day one.
+- **Monolith first**; microservices for large teams and different scaling or technology needs; serverless for irregular, event-driven work.
+- **Mindset**: measure first, keep it simple, scale for real problems, observe from day one.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Stateless server | One whose results don’t depend on which instance served the request. |
+| Load balancer | A middleman distributing requests across instances. |
+| Layer 4 / layer 7 balancer | One that forwards TCP connections / one that reads and routes HTTP requests. |
+| Least connections | Send each request to the instance with the fewest requests in progress. |
+| Sticky session | Pinning a client to one instance, usually with a cookie. |
+| Health check | A test request deciding whether an instance stays in rotation. |
+| Primary / replica | The writable database / read-only copies. |
+| Write-ahead log (WAL) | Postgres’s log of every change, streamed to replicas. |
+| Replication lag | The delay before a write reaches a replica. |
+| Read-your-writes | A guarantee that a user always sees their own latest changes. |
+| Partitioning | Splitting a table into pieces inside one database server. |
+| Sharding | Splitting data across several database servers. |
+| Shard key | The rule deciding which shard holds a row. |
+| Consistent hashing | Mapping keys to shards on a ring, so adding a shard moves few keys. |
+| CDN / edge / origin | A network of caches near users / one of its locations / your own server behind it. |
+| Edge computing | Running logic on CDN nodes near users. |
+| DDoS | Distributed denial of service: flooding a system from many machines. |
+| Monolith / microservices | One deployable unit / many independently deployed services. |
+| Cold start | The delay when a serverless platform starts a new instance. |
+| CAP theorem | Under a network partition, choose consistency or availability. |
+
+## Check Your Understanding
+
+<MCQ q="An API’s requests take anywhere from 50 ms to 5 seconds, and all servers are the same size. Which algorithm spreads the real load best?" options={["Round robin", "Weighted round robin", "Least connections (least outstanding requests)", "Hashing the client’s IP address"]} answer={2}>
+
+Round robin and its weighted version are blind to how long requests take; IP hashing pins clients regardless of load. Counting requests in flight follows the actual work on each server.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What does &quot;stateless&quot; mean, and what happens to sessions and uploads without it?">
+
+The result doesn’t depend on which instance handles a request. Without it, a session stored on A is unknown to B (401), and a file saved on A’s disk is missing on C.
+
+</Question>
+
+<Question q="What is the difference between a layer 4 and a layer 7 load balancer, and why does your app need X-Forwarded-For behind one?">
+
+Layer 4 forwards TCP connections without reading them; layer 7 terminates the connection, reads the HTTP request and can route by host, path or header. Behind a layer 7 balancer your app sees the balancer’s IP, so the client’s real IP arrives in `X-Forwarded-For`, which the framework must be configured to trust.
+
+</Question>
+
+<Question q="Why can round robin overload one server, and how does least connections help?">
+
+It routes blindly, so a run of expensive requests can land on one server. Least connections sends work to the server with the fewest requests in progress.
+
+</Question>
+
+<Question q="How do health checks work, and why shouldn’t they query a shared database?">
+
+The load balancer calls each instance’s health endpoint every few seconds; after several failures in a row the instance leaves rotation, and after several successes it returns. If every check depends on the shared database, a database blip fails every instance at once and the balancer removes them all: a full outage.
+
+</Question>
+
+<Question q="Explain replication lag with the renamed-user example, and give three mitigations.">
+
+The write goes to the US primary, but the immediate read hits the India replica before the change arrives, showing the old name. Return the updated object instead of refetching; route that user’s reads to the primary for a few seconds; or wait until the replica has replayed past the write’s WAL position (or replicate synchronously, at a cost to every write).
+
+</Question>
+
+<Question q="What is the difference between partitioning and sharding?">
+
+Partitioning splits a table into pieces inside one database server, mainly for maintenance and pruning. Sharding splits the data across several servers, multiplying storage and write capacity.
+
+</Question>
+
+<Question q="What does sharding solve, and what is its hardest decision?">
+
+The limits of one database instance: memory, write throughput, storage and maintenance time. Choosing the shard key, so that most queries touch one shard and no shard becomes hot.
+
+</Question>
+
+<Question q="Why is order date a poor shard key for an orders table?">
+
+Every new order lands on the newest shard, so one shard takes all the writes, and per-user queries must ask every shard.
+
+</Question>
+
+<Question q="Why is there a minimum latency from Tokyo to North Virginia, and how do CDNs help?">
+
+Light in fibre needs about 100 ms for the round trip, and a cold HTTPS request pays several round trips. CDNs serve content from nearby edge locations.
+
+</Question>
+
+<Question q="What do the Age and X-Cache headers on a CDN response tell you?">
+
+`Age` is how many seconds the response has sat in a cache. `X-Cache` (or `cf-cache-status` on Cloudflare) says whether each cache layer had it (HIT) or had to ask further back (MISS).
+
+</Question>
+
+<Question q="Give two uses and two limits of edge computing.">
+
+Uses: rejecting invalid tokens early, personalisation, validation, routing. Limits: small resources (128 MB per isolate on Cloudflare Workers, capped CPU time), no local disk, and data that still lives in one region.
+
+</Question>
+
+<Question q="Why should sending an invitation email be asynchronous?">
+
+The external call adds hundreds of milliseconds and may fail; queueing it lets you respond immediately and retry.
+
+</Question>
+
+<Question q="What do microservices really scale, and what do they cost?">
+
+Teams. They cost network latency and failures, harder debugging, and data consistency problems.
+
+</Question>
+
+<Question q="What are serverless’s three main catches?">
+
+Cold starts, execution limits, and statelessness (database connections, WebSockets).
+
+</Question>
+
+<Question q="State the four rules of thumb.">
+
+Start with the problem; prefer simple solutions; scale for the problems you have; observability from day one.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [AWS Builders’ Library: Implementing health checks](https://aws.amazon.com/builders-library/implementing-health-checks/): how Amazon designs health checks so they don’t cause the outages they should prevent.
+- [NGINX: HTTP load balancing](https://docs.nginx.com/nginx/admin-guide/load-balancer/http-load-balancer/): every algorithm and health-check option from this chapter, with configuration.
+- [PostgreSQL: High availability, load balancing, and replication](https://www.postgresql.org/docs/current/high-availability.html): streaming replication, synchronous standbys and failover.
+- [PostgreSQL: Table partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html): range, list and hash partitioning, and partition pruning.
+- [MDN: HTTP caching](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching): shared caches, `s-maxage`, `Vary` and the rest of the CDN vocabulary.
+- [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/): the real memory, CPU and connection limits of an edge runtime.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Scale out | Stateless servers behind a load balancer with health checks. |
+| Load balancing | Layer 7 for HTTP; least connections for mixed workloads; hashing for affinity. |
+| Replicas | Scale reads; async lag; read your own writes from the primary. |
+| Partitioning and sharding | One server vs many; shard by the key your queries use; consistent hashing. |
+| Global | CDNs and edge logic beat distance; cache headers; purge by tag; DDoS protection. |
+| Async | Queue everything users don’t wait for. |
+| Architecture | Monolith first; microservices for big teams; serverless for irregular work. |
+| Rules | Measure first, keep it simple, scale for real problems, observe from day one. |

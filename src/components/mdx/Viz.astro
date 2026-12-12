@@ -1,0 +1,7 @@
+---
+/** An animated flow or interactive simulation from the system-design engine (public/sd/*.js). */
+interface Props { kind: string; spec?: unknown; caption?: string }
+const { kind, spec, caption } = Astro.props;
+---
+<div class="viz" data-viz={kind}>{spec ? <script type="application/json" set:html={JSON.stringify(spec).replace(/</g, '\\u003c')} /> : null}</div>
+{caption && <p class="viz-cap">{caption}</p>}

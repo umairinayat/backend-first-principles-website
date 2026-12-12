@@ -1,0 +1,573 @@
+---
+title: "LLM Inference Platform (like OpenAI / Bedrock APIs)"
+kind: case
+number: 54
+level: hard
+module: cases-hard
+summary: "Serve many models to thousands of tenants through one API: token-based rate limits that reserve and refund, fair queueing between tenants, cache-aware routing to GPU replicas, and a usage ledger exact enough to bill from."
+---
+
+An inference platform sells GPU time by the token. Thousands of tenants send requests to a handful of models, and the platform has to keep every GPU busy (idle GPUs burn money), stop any one tenant from starving the rest, and bill each request exactly once. The awkward part is the unit: you meter and limit **tokens**, but you do not know how many output tokens a request will cost until it has finished. Almost every interesting decision in this design follows from that.
+
+<Outcomes>
+
+- Size a GPU fleet from requests per second, tokens per request and a model mix, and see where the money goes.
+- Rate-limit by tokens with a bucket that reserves the worst case and refunds the difference.
+- Keep one tenant's burst from becoming everyone's latency, with weighted fair queueing.
+- Route requests to replicas that balance load and still hit the prefix cache.
+- Meter usage idempotently, so billing survives retries, replays and dropped streams.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- A chat-completion API, streaming or not, for several models and sizes.
+- Per-tenant limits on requests and tokens per minute, per model.
+- Usage metering and billing by tenant, model and token type.
+- Pinned model versions with advance notice before retirement.
+- A batch API for work that can wait hours, at a lower price.
+
+</div>
+<div>
+
+#### Non-functional
+
+- High GPU utilisation: GPUs are the cost.
+- p50 time to first token **under 500 ms** for small models.
+- Isolation: one tenant cannot starve the others.
+- Billing is exact: every request billed once, none lost.
+- Limit checks add a few milliseconds at most.
+
+</div>
+</Columns>
+
+Out of scope: training and fine-tuning, the model internals, and the end-user product built on top (the [LLM chat app](/system-design/cases/llm-chat/) is one such product, and covers streaming and the KV cache in more depth).
+
+## 2. Estimates
+
+Every input below is an assumption (marked `*`); the rest is arithmetic.
+
+```text title="Back of the envelope (assumptions marked *)"
+Requests   20,000 /s at peak*
+Tokens     1,500 in* and 500 out* per request
+           output  20,000 × 500     = 10 M tokens /s
+           input   20,000 × 1,500   = 30 M tokens /s (prefill; shared prefixes are cached)
+Mix        80% of output tokens on small models*, 20% on large ones
+Fleet      small: 1 GPU per replica, ~4,000 tokens/s*   8 M ÷ 4,000 = 2,000 GPUs
+           large: 8 GPUs per replica, ~2,000 tokens/s*  2 M ÷ 2,000 × 8 = 8,000 GPUs
+Cost       10,000 GPUs × $2 per GPU-hour* × 8,760 h   ≈ $175 M a year at peak size
+           1% better utilisation ≈ 100 GPUs           ≈ $1.75 M a year
+Metering   ~10,000 /s on average × 86,400 s           ≈ 860 M usage events a day
+           × ~200 bytes each                          ≈ 170 GB a day
+Limits     2 bucket operations per request            = 40,000 /s at peak
+```
+
+```chart bar unit="GPUs" title="GPUs needed at peak, by pool (assumed mix)"
+Small models, 80% of tokens: 2000
+Large models, 20% of tokens: 8000 {accent}
+```
+
+Four conclusions shape the design:
+
+1. **Large models dominate the bill.** A fifth of the tokens needs four-fifths of the GPUs, so pricing per model and steering simple work to small models matter more than anything in the API tier.
+2. **Utilisation is money.** One percent is worth about a hundred GPUs. Batching, caching, and filling idle hours with batch jobs are features, not tuning.
+3. **The control plane is small.** 40,000 bucket operations a second and 170 GB of usage a day are ordinary. The hard part is correctness (exact limits, exact bills), not scale.
+4. **Capacity is slow to add.** A 70B model's weights are 140 GB in 16-bit precision; a new replica takes minutes to load them. Bursts must be absorbed by queues and warm spares, not by reactive autoscaling.
+
+## 3. API
+
+```wire http label="POST https://api.llm.example/v1/chat/completions" dir="client → server" title="A streaming completion request"
+POST /v1/chat/completions HTTP/1.1  # One endpoint for every model
+Host: api.llm.example  # The API host
+Authorization: Bearer key_live_…  # API key: identifies the tenant
+Content-Type: application/json  # How to read the body
+Content-Length: 130  # ^
+  # Empty line: headers end
+{"model":"small-2026-06","max_tokens":300,"stream":true,"messages":[{"role":"user","content":"Summarise: printer offline again"}]}  # Exactly 130 bytes
+```
+
+The model name includes a **version**. Tenants that pin `small-2026-06` get the same weights until that version is retired; tenants that send the alias `small` get whatever is current.
+
+```wire http label="Response headers" dir="server → client" title="Limits passed: the stream starts"
+HTTP/1.1 200 OK  # Reservation succeeded; tokens follow
+Content-Type: text/event-stream  # Server-Sent Events
+x-request-id: req_5d1e9a  # Also the key of this request's usage row
+x-ratelimit-limit-tokens: 2000000  # This tenant's tokens per minute for this model
+x-ratelimit-remaining-tokens: 1999680  # After reserving 20 prompt + 300 max_tokens
+```
+
+```wire label="The response body" title="The stream ends with the real token counts"
+data: {"id":"req_5d1e9a","delta":"Customer's printer"}  # One text fragment per event
+
+data: {"id":"req_5d1e9a","delta":" keeps going offline."}
+
+data: {"id":"req_5d1e9a","finish":"stop","usage":{"input":20,"output":9}}  # Actual usage: what the bill uses
+
+data: [DONE]  # End marker, a convention of OpenAI-compatible APIs
+```
+
+The headers show the **reservation**: 320 tokens, because the reply could have used all 300 of `max_tokens`. The last event shows what was really used, 29 tokens, and the platform refunds the other 291 to the tenant's bucket.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/chat/completions` | Generate, streaming or not | `200` | `400` invalid, or larger than the limit; `401`; `404` unknown model; `429` over limit; `503` at capacity |
+| `GET /v1/models` | Models and versions this key may use | `200` | `401` |
+| `POST /v1/batches` | Submit many requests to run when capacity is spare | `202` | `400`, `429` |
+| `GET /v1/batches/{id}` | Batch status and results | `200` | `404` |
+| `GET /v1/usage?from=&to=&group_by=model` | Usage for billing and dashboards | `200` | `400` |
+
+`429` and `503` both carry `Retry-After`, but they mean different things, and clients should treat them differently: `429` says **you** are over your limit, `503` says **we** are over capacity.
+
+## 4. Data model
+
+Four kinds of state, each in the store that fits its access pattern.
+
+```sql title="schema.sql"
+CREATE TABLE api_keys (
+  key_hash   bytea PRIMARY KEY,                 -- SHA-256 of the key: the key itself is never stored
+  tenant_id  bigint NOT NULL,
+  revoked_at timestamptz
+);
+
+CREATE TABLE tenant_limits (
+  tenant_id        bigint NOT NULL,
+  model            text   NOT NULL,             -- a model family, e.g. 'small'
+  requests_per_min int    NOT NULL,
+  tokens_per_min   int    NOT NULL,
+  weight           int    NOT NULL DEFAULT 1,   -- share of a saturated pool (fair queueing)
+  PRIMARY KEY (tenant_id, model)
+);
+
+CREATE TABLE model_versions (
+  model       text NOT NULL,
+  version     text NOT NULL,                    -- '2026-06'
+  weights_uri text NOT NULL,                    -- object storage
+  pool        text NOT NULL,                    -- which replica pool serves it
+  status      text NOT NULL CHECK (status IN ('shadow', 'canary', 'live', 'deprecated')),
+  PRIMARY KEY (model, version)
+);
+
+-- The usage ledger: one row per request, written from the usage event stream.
+CREATE TABLE usage_events (
+  request_id    uuid        NOT NULL,
+  tenant_id     bigint      NOT NULL,
+  model         text        NOT NULL,
+  version       text        NOT NULL,
+  input_tokens  int         NOT NULL,
+  cached_tokens int         NOT NULL DEFAULT 0, -- prompt tokens served from the prefix cache
+  output_tokens int         NOT NULL,
+  status        text        NOT NULL,           -- 'ok', 'cancelled', 'failed'
+  finished_at   timestamptz NOT NULL,
+  PRIMARY KEY (request_id, finished_at)         -- a replayed event is the same row
+) PARTITION BY RANGE (finished_at);
+
+-- Idempotent ingest: replaying the stream after a crash cannot double-bill.
+INSERT INTO usage_events VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT DO NOTHING;
+```
+
+- **Keys, limits and model versions** are small, read on every request and change rarely: a relational database, cached in each gateway's memory for a few seconds.
+- **Bucket levels** change on every request: they live in Redis, one hash per tenant and model, never in the database.
+- **The ledger** is append-only and huge. The primary key includes the request ID, so a replayed event inserts nothing. The table is partitioned by day, so old partitions can be exported and dropped. Invoices come from an hourly rollup that is recomputed from each closed hour's rows, so it is idempotent too.
+
+## 5. Architecture
+
+```arch title="LLM platform: admission, scheduling, serving and metering"
+direction down
+c: Customer apps [server]
+gw: API gateway × N [gateway] (auth, token limits)
+rl: Limit buckets [cache] (Redis)
+sch: Scheduler [queue] (fair queues + router)
+small: Small-model pool [ai] (1 GPU per replica)
+large: Large-model pool [ai] (8 GPUs per replica)
+led: Usage ledger [db] (via Kafka)
+c => gw {main}
+gw -> rl: reserve, settle
+gw -> sch: enqueue {main}
+sch -> small, large
+small, large ~> led: usage events
+```
+
+The gateway authenticates, reserves tokens and enqueues. The scheduler's queues absorb bursts and enforce fairness, and its router picks a replica. Replicas run continuous batching, stream tokens back through the gateway, and emit one usage event per request. Only the gateway talks to customers; only replicas know the real token counts.
+
+Press Play to follow one request:
+
+<Viz kind="flow" spec={{"nodes":[["c","Customer app",70,190,"client"],["gw","API gateway (auth, quotas)",270,190,"lb"],["q","Priority queues per model",470,190,"queue"],["sch","Scheduler / router",470,50,"svc"],["g1","Replica pool: small model",700,110,"svc"],["g2","Replica pool: large model",700,270,"svc"],["m","Usage metering",270,340,"db"]],"scenarios":[{"name":"Serve a request","steps":[["c","gw","chat completion (stream)","Authenticate key, check token budget (estimated from prompt + max_tokens)."],["gw","q","enqueue (tier priority)","Queues absorb bursts; paid tiers get priority; requests past their deadline are dropped."],["sch","q","pull for free replica slots","Route to a replica that already holds this prompt prefix in its KV cache."],["q","g2","join continuous batch",""],["g2","c","tokens via SSE","","ok"],["g2","m","actual tokens used","Reconcile the estimate with real usage for billing.","async"]]}]}} />
+
+### One request, step by step
+
+```sequence title="Reserve the worst case, refund the rest"
+C: Customer app [server]
+G: Gateway [gateway]
+L: Limit buckets [cache]
+P: GPU pool [ai]
+C -> G: POST …/completions
+note over G: Count prompt: 20 tokens
+G -> L: reserve 20 + 300
+alt enough tokens
+L --> G: ok, 1,999,680 left
+G -> P: enqueue (tenant, weight)
+P --> G: tokens
+G --> C: 200 + event stream {ok}
+P --> G: done: 20 in, 9 out
+G -> L: settle: refund 291
+note over G: Emit usage event
+else bucket too low
+L --> G: short by 4 s
+G --> C: 429, Retry-After: 4 {err}
+end
+```
+
+## 6. Token-based rate limiting
+
+Requests per minute alone cannot protect a GPU pool: one request with a 100,000-token prompt costs more than a thousand short ones. So each tenant gets two limits per model, **requests per minute** and **tokens per minute**, and the token limit is the one that matters.
+
+The problem is that output tokens are unknown at admission time. The two serious options:
+
+<Compare left="Charge only the prompt" right="Reserve prompt + max_tokens, then refund">
+<div>
+
+- Simple, and never blocks a request that might be small.
+- But a tenant can send many short prompts with huge replies and blow far past its limit before any bill arrives.
+- The limit stops being a limit.
+
+</div>
+<div>
+
+- Admission charges the **worst case**: prompt tokens (counted exactly with the model's tokenizer) plus `max_tokens`.
+- When the reply ends, refund `estimate − actual`.
+- Never overshoots. The cost: a tenant that sets `max_tokens` far too high gets fewer concurrent requests, so document it and show it in the headers.
+
+</div>
+</Compare>
+
+Charging nothing up front and billing afterwards is fine for invoices but cannot protect capacity. Reserve-and-refund is the usual choice, built on a token bucket counted in LLM tokens:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="token-budget.js"
+// One bucket per (tenant, model), counted in LLM tokens. It refills continuously and never
+// holds more than one minute's worth. Times are in milliseconds.
+export class TokenBudget {
+  constructor(tokensPerMinute, now = 0) {
+    this.capacity = tokensPerMinute;
+    this.level = tokensPerMinute;
+    this.perMs = tokensPerMinute / 60_000;
+    this.at = now; // time of the last refill
+  }
+
+  refill(now) {
+    this.level = Math.min(this.capacity, this.level + (now - this.at) * this.perMs);
+    this.at = now;
+  }
+
+  // Admission: the reply length is unknown, so reserve the worst case, prompt + max_tokens.
+  reserve(estimate, now) {
+    if (estimate > this.capacity) return { ok: false, status: 400 }; // can never fit this limit
+    this.refill(now);
+    if (estimate > this.level) {
+      return { ok: false, status: 429, retryAfterMs: Math.ceil((estimate - this.level) / this.perMs) };
+    }
+    this.level -= estimate;
+    return { ok: true, remaining: Math.floor(this.level) };
+  }
+
+  // Completion: give back what was reserved but not used. If the estimate was too low,
+  // the level drops below zero and later requests wait until the debt is repaid.
+  settle(estimate, actual, now) {
+    this.refill(now);
+    this.level = Math.min(this.capacity, this.level + estimate - actual);
+  }
+}
+
+const b = new TokenBudget(60_000);                     // 1,000 tokens per second
+for (let i = 0; i < 10; i++) b.reserve(1_500 + 4_000, 0); // prompt 1,500, max_tokens 4,000
+b.reserve(5_500, 0);         // { ok: false, status: 429, retryAfterMs: 500 }
+b.settle(5_500, 1_800, 200); // the first reply used 1,500 + 300: refund 3,700
+b.reserve(5_500, 200);       // { ok: true, remaining: 3400 }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="token_budget.py"
+import math
+
+class TokenBudget:
+    """One bucket per (tenant, model), counted in LLM tokens. Times are in milliseconds."""
+
+    def __init__(self, tokens_per_minute, now=0):
+        self.capacity = tokens_per_minute
+        self.level = float(tokens_per_minute)
+        self.per_ms = tokens_per_minute / 60_000
+        self.at = now  # time of the last refill
+
+    def _refill(self, now):
+        self.level = min(self.capacity, self.level + (now - self.at) * self.per_ms)
+        self.at = now
+
+    def reserve(self, estimate, now):
+        """Admission: reserve the worst case, prompt + max_tokens."""
+        if estimate > self.capacity:
+            return {"ok": False, "status": 400}  # can never fit this limit
+        self._refill(now)
+        if estimate > self.level:
+            wait = math.ceil((estimate - self.level) / self.per_ms)
+            return {"ok": False, "status": 429, "retry_after_ms": wait}
+        self.level -= estimate
+        return {"ok": True, "remaining": math.floor(self.level)}
+
+    def settle(self, estimate, actual, now):
+        """Completion: refund the unused part; a low estimate leaves the bucket in debt."""
+        self._refill(now)
+        self.level = min(self.capacity, self.level + estimate - actual)
+
+b = TokenBudget(60_000)  # 1,000 tokens per second
+for _ in range(10):
+    b.reserve(1_500 + 4_000, 0)  # prompt 1,500, max_tokens 4,000
+b.reserve(5_500, 0)          # {'ok': False, 'status': 429, 'retry_after_ms': 500}
+b.settle(5_500, 1_800, 200)  # the first reply used 1,500 + 300: refund 3,700
+b.reserve(5_500, 200)        # {'ok': True, 'remaining': 3400}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="token_budget.go"
+package limits
+
+import (
+	"math"
+	"time"
+)
+
+// TokenBudget is one bucket per (tenant, model), counted in LLM tokens.
+// Not safe for concurrent use: in production its state lives in Redis (see below).
+type TokenBudget struct {
+	capacity, level, perSec float64
+	at                      time.Time // time of the last refill
+}
+
+func NewTokenBudget(tokensPerMinute int, now time.Time) *TokenBudget {
+	c := float64(tokensPerMinute)
+	return &TokenBudget{capacity: c, level: c, perSec: c / 60, at: now}
+}
+
+func (b *TokenBudget) refill(now time.Time) {
+	b.level = math.Min(b.capacity, b.level+now.Sub(b.at).Seconds()*b.perSec)
+	b.at = now
+}
+
+// Reserve charges the worst case, prompt + max_tokens. When it fails it says how long to
+// wait; a negative wait means the request can never fit under this limit (answer 400).
+func (b *TokenBudget) Reserve(estimate int, now time.Time) (ok bool, retryAfter time.Duration) {
+	e := float64(estimate)
+	if e > b.capacity {
+		return false, -1
+	}
+	b.refill(now)
+	if e > b.level {
+		return false, time.Duration((e - b.level) / b.perSec * float64(time.Second))
+	}
+	b.level -= e
+	return true, 0
+}
+
+// Settle refunds the unused part of a reservation; a low estimate leaves the bucket in debt.
+func (b *TokenBudget) Settle(estimate, actual int, now time.Time) {
+	b.refill(now)
+	b.level = math.Min(b.capacity, b.level+float64(estimate-actual))
+}
+```
+
+</Tab>
+</Tabs>
+
+The example tenant has 60,000 tokens a minute. Ten requests that each reserve 5,500 tokens leave 5,000, so the eleventh is told to retry in 500 ms. When the first reply finishes having used only 1,800 tokens, the 3,700-token refund lets the eleventh in at once. Without refunds, `max_tokens` would silently become the price of every request.
+
+Three details matter in production:
+
+- **Atomicity across gateways.** Many gateways share each bucket, so the level and timestamp live in one Redis hash, and reserve and settle each run as a single Lua script. Two gateways can never both spend the last tokens.
+- **Every reservation must be settled**, including errors, cancellations and timeouts, or the tenant leaks capacity. The gateway settles in a `finally`, and reservations carry a lease: a sweeper refunds any reservation whose request has been silent for several minutes.
+- **Limits are per model family.** A tenant's large-model limit protects the scarce pool; spending it does not block their small-model traffic. The same pattern, at other scales, is in the [rate limiter case](/system-design/cases/rate-limiter-service/).
+
+## 7. Fair queueing between tenants
+
+Rate limits cap each tenant's average. They do not stop a tenant that is within its limit from sending a thousand requests in one second, and with a single FIFO queue everyone behind that burst waits:
+
+```timeline title="Tenant A sends 8 requests at once, tenant B sends 1 (one slot, 1 s each)" unit="s"
+FIFO queue | 0-8 cpu "A: 8 requests", 8-9 ok "B"
+Fair queueing | 0-1 cpu "A", 1-2 ok "B", 2-9 cpu "A: the other 7"
+```
+
+With FIFO, B waits 8 seconds for a 1-second request. With fair queueing, each tenant with waiting work gets its turn, and B is done after 2 seconds; A finishes at the same time either way.
+
+The scheduler keeps **one sub-queue per tenant** for each model and serves them by **deficit round robin**. Each round, every tenant with waiting work earns a quantum of tokens proportional to its `weight` (paid tiers get bigger weights); a tenant's next request is dispatched once its accumulated credit covers the request's reserved tokens. Counting cost in tokens rather than requests matters: otherwise a tenant with huge prompts gets the same share as one with tiny ones. When the pool is idle, a single tenant can use all of it; weights only bite under contention.
+
+Each request also carries a **deadline**. Requests still queued after their deadline are dropped and their reservation refunded, because the client has already given up, and serving it would only waste a batch slot.
+
+```state title="A request's life inside the platform"
+s: start [start]
+queued: Queued
+running: Running {accent}
+done: Done {ok}
+expired: Expired {warn}
+cancelled: Cancelled {warn}
+failed: Failed {err}
+s -> queued: reserved
+queued -> running: slot free
+queued -> expired: deadline
+running -> done: finished
+running -> cancelled: client left
+running -> failed: replica lost
+```
+
+Every terminal state settles the reservation. `Expired` refunds everything; the others refund whatever was not generated.
+
+## 8. Routing to replicas
+
+Each replica holds a KV cache of recent prompts, so a request whose prompt starts with a cached prefix (a tenant's long system prompt, or earlier turns of the same conversation) skips most of its prefill. The router has to balance two goals that pull apart.
+
+<Compare left="Least loaded" right="Prefix affinity">
+<div>
+
+- Send each request to the replica with the shortest queue or the most free KV-cache memory.
+- Balances load well.
+- Ignores the cache: a popular 4,000-token system prompt is prefilled again on every replica.
+
+</div>
+<div>
+
+- Hash the prompt's prefix (for example the system prompt) and send it to the same replica every time.
+- High cache hit rate: prefill shrinks to the new tokens only.
+- One tenant with a hot prefix overloads one replica while others sit idle.
+
+</div>
+</Compare>
+
+The standard compromise is **consistent hashing with bounded loads**: hash the prefix onto a ring of replicas, take the first replica on the ring unless its load is above `(1 + ε)` times the pool average, and otherwise walk on to the next one. Hot prefixes spill onto a few neighbours, which then cache them too; cold ones stay put. Replicas report queue depth and free KV-cache blocks every few hundred milliseconds, which is fresh enough for routing.
+
+Utilisation comes from the replicas themselves: continuous batching, a paged KV cache and quantised weights (see the [LLM chat case](/system-design/cases/llm-chat/) for how they work). The platform adds two levers on top:
+
+- **Autoscale on queue wait and tokens per second, not CPU**, with a buffer of warm replicas whose weights are already loaded, because a cold start takes minutes.
+- **Fill troughs with batch work.** The batch API's jobs wait in a lowest-priority queue and run only when interactive traffic leaves slots free, which is why they can be priced lower.
+
+## 9. Metering and billing
+
+The replica is the only component that knows the real counts: prompt tokens, how many of those came from the prefix cache, and output tokens. When a request ends, it emits one usage event keyed by `request_id`. The stream (Kafka) is durable, the ledger insert is idempotent, so the pipeline can replay freely after any crash.
+
+```wire label="Usage event" title="What a replica emits when a request ends"
+{"request_id":"req_5d1e9a","tenant":4182,"model":"small","version":"2026-06",  # Who and what
+ "input":20,"cached":0,"output":9,"status":"ok",  # The billable counts
+ "finished_at":"2026-12-12T09:41:07.312Z"}  # Picks the ledger partition
+```
+
+Two rules keep bills honest:
+
+- **Bill what was generated, even when the client leaves.** If a client disconnects mid-stream, the gateway cancels the generation (an API caller who has gone cannot read the rest) and the event records the tokens produced up to that point with status `cancelled`.
+- **Reconcile two independent counts.** Gateways know what they settled per tenant; the ledger knows what replicas reported. An hourly job compares the two per tenant and model and alerts on any gap, which catches lost events and bugs in either path.
+
+### Model rollout
+
+New versions go through stages recorded in `model_versions`: **shadow** (copies of live requests run on the new version, outputs compared and discarded), **canary** (a small share of traffic on the alias, watched for errors, latency and evaluation scores), then **live**. Pinned versions never change underneath a tenant; aliases move. A retirement date is announced well ahead, and a deprecated version keeps serving until that date.
+
+## 10. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Redis bucket shard down | Limits cannot be checked | Fail open with a local per-gateway bucket (limit ÷ number of gateways) for a short time; alert |
+| One tenant bursts within its limit | Others' latency rises | Per-tenant sub-queues with weighted fair queueing |
+| Pool saturated | Queue wait exceeds deadlines | Admission control: `503` with `Retry-After` when predicted wait is too long; drop expired requests |
+| Replica dies mid-stream | Stream ends with an error event | Bill tokens delivered, settle the rest; client retries as a new request |
+| Usage consumer down | Billing lags | Kafka retains events; idempotent inserts make the catch-up replay safe |
+| New model version regresses | Errors or worse answers | Canary metrics gate promotion; move the alias back; pinned tenants are unaffected |
+| Hot shared prefix | One replica overloaded | Bounded-load hashing spills it to neighbours |
+| Reservation never settled | Tenant slowly loses capacity | `finally` settle plus a lease sweeper that refunds stale reservations |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Lead with the unit problem: "We limit and bill tokens, but output tokens are unknown until the end, so admission reserves prompt plus `max_tokens` and refunds on completion." Then separate the three layers of protection: token buckets cap each tenant's average, fair queueing shares a saturated pool, admission control protects the platform. Interviewers listen for idempotent metering keyed by request ID, cache-aware routing that still balances load, and the observation that GPU utilisation, not request handling, is where the money is.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A request has a 1,000-token prompt and max_tokens of 4,000. The tenant has 3,000 tokens left in its bucket. What should the gateway do?" options={["Admit it: the prompt alone fits", "Reject with 429 and Retry-After, because the reservation is prompt + max_tokens = 5,000", "Admit it and quietly cut the reply off at 2,000 tokens", "Hold it in the queue until the next minute without telling the client"]} answer={1}>
+
+The reply could use all 4,000 output tokens, so admission must reserve 5,000. Admitting on the prompt alone lets tenants overshoot their limits; silently truncating replies breaks the contract `max_tokens` promised; holding requests without an answer hides the limit and ties up connections. A `429` with `Retry-After` tells the client exactly when the bucket will have refilled enough.
+
+</MCQ>
+
+<MCQ q="Why not simply route every request to the least-loaded replica?" options={["Load is impossible to measure on GPUs", "It ignores where prompt prefixes are cached, so a shared long system prompt is prefilled again on every replica", "It breaks streaming responses", "It makes billing inaccurate"]} answer={1}>
+
+Least-loaded routing balances queues but scatters requests that share a prefix, so every replica recomputes the same KV cache and time to first token rises. Prefix affinity fixes that but overloads replicas with hot prefixes; consistent hashing with bounded loads gets most of both.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="From 20,000 requests a second, 500 output tokens each, 80% of tokens on small models, size the fleet.">
+
+10 M output tokens per second: 8 M on small models at about 4,000 tokens per second per one-GPU replica is 2,000 GPUs; 2 M on large models at about 2,000 tokens per second per eight-GPU replica is 1,000 replicas, 8,000 GPUs. About 10,000 GPUs at peak, four-fifths of them for a fifth of the tokens.
+
+</Question>
+
+<Question q="Why limit tokens per minute and not only requests per minute?">
+
+Requests vary in cost by orders of magnitude: a 100,000-token prompt costs more GPU time than a thousand short requests. A request limit alone lets one tenant consume a pool with a few huge requests.
+
+</Question>
+
+<Question q="What happens to a reservation when the reply ends early, and when the estimate was too low?">
+
+On completion the gateway settles: it refunds the reservation minus the actual tokens. If the prompt estimate was too low and actual usage exceeds the reservation, the refund is negative, the bucket goes into debt, and the tenant's next requests wait until it refills.
+
+</Question>
+
+<Question q="A tenant is within its rate limit but sends 1,000 requests in one second. Why do other tenants not suffer?">
+
+The scheduler keeps a sub-queue per tenant and serves them by weighted deficit round robin, charging tokens. The bursting tenant's requests wait behind its own sub-queue while other tenants keep getting their turns.
+
+</Question>
+
+<Question q="The usage consumer crashes and replays the last hour of events. Why is nobody billed twice?">
+
+Every event carries the request ID, the ledger's primary key includes it, and inserts use ON CONFLICT DO NOTHING. A replayed event matches an existing row and inserts nothing. The hourly rollups are recomputed from the ledger, so they are idempotent too.
+
+</Question>
+
+<Question q="A client disconnects halfway through a streamed reply. What does the platform do?">
+
+It cancels the generation to free the batch slot, records the tokens generated so far in a usage event with status cancelled, and settles the reservation, refunding the tokens that were never produced.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Limit and bill in tokens; requests vary too much in cost to be the unit.
+- Output length is unknown at admission: reserve prompt + `max_tokens`, refund the difference, and always settle.
+- Token buckets cap averages; weighted fair queueing shares a saturated pool; admission control protects the platform.
+- Route with consistent hashing and bounded loads to get prefix-cache hits without hot spots.
+- One idempotent usage event per request, keyed by request ID, and an independent count to reconcile against.
+- Large models and idle GPUs are where the money goes; utilisation is a feature.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Orca: A Distributed Serving System for Transformer-Based Generative Models (OSDI 2022)](https://www.usenix.org/conference/osdi22/presentation/yu): iteration-level scheduling, the basis of continuous batching.
+- [Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180): the vLLM paper on paging the KV cache.
+- [Consistent Hashing with Bounded Loads](https://arxiv.org/abs/1608.01350): the routing compromise between cache affinity and balance.
+- [IETF draft: RateLimit header fields for HTTP](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/): a standard shape for telling clients about their limits.
+
+</Reading>

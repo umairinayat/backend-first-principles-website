@@ -1,0 +1,469 @@
+---
+title: "Airbnb (Booking Marketplace)"
+kind: case
+number: 48
+level: hard
+module: cases-hard
+summary: "Search millions of homes by map area and dates in a few hundred milliseconds, and book them without ever selling the same night twice: availability bitmaps, exclusion constraints, holds, payments and payouts."
+---
+
+A booking marketplace is two systems that share one fact: whether a home is free on a given night. **Search** reads that fact millions of times a minute, across millions of listings, and can be a few seconds out of date. **Booking** writes it a few times a second and must never be wrong, because two families arriving at the same cottage on the same night is the worst thing the product can do. Most of the design is about keeping those two sides apart while they agree on the calendar.
+
+<Outcomes>
+
+- Size search and booking separately, and show why their requirements are opposite.
+- Filter millions of listings by date availability with per-listing bitmaps held in memory.
+- Make double-booking impossible with a database constraint, not with application checks.
+- Model a booking's lifecycle: hold, payment, confirmation, expiry, cancellation.
+- Explain how money flows in a marketplace: charge the guest, hold, pay the host later.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Hosts list homes with a calendar, nightly prices, house rules and a minimum stay.
+- Guests search by map area or place, dates, number of guests, price and amenities.
+- Guests book and pay; hosts get paid after the stay starts.
+- Either side can cancel under the listing's cancellation policy.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Search** answers in a few hundred milliseconds; a few seconds of staleness is fine.
+- **Booking** is strongly consistent: a night is sold at most once.
+- Retrying a booking request never books or charges twice.
+- Payments are auditable and reconciled.
+
+</div>
+</Columns>
+
+Out of scope: messaging between guests and hosts, reviews, dynamic pricing suggestions, identity checks and trust and safety, and experiences. They matter, but none of them changes the core design.
+
+## 2. Estimates
+
+Two assumptions: **7 million listings** and **1 billion searches a month**, of which about **15 million become bookings**.
+
+```text title="Back of the envelope (assumptions, rounded)"
+Searches    1 B / 2.6 M s per month                 ≈ 400 /s     (peak ×5 ≈ 2,000 /s)
+Candidates  ~2,000 listings in a typical map area   → 4 M availability checks /s at peak
+Bookings    15 M / 2.6 M s                          ≈ 6 /s       (peak ×10 ≈ 60 /s)
+Look:book   1 B ÷ 15 M                              ≈ 67 searches per booking
+Bitmaps     1 bit per night × 365 nights ≈ 46 bytes per listing
+            × 7 M listings                          ≈ 320 MB     (two years ≈ 640 MB)
+Calendar    7 M × 365 rows, if stored per night     ≈ 2.6 B rows, ~130 GB at 50 B a row
+```
+
+What this tells us:
+
+1. **Search and booking are different systems.** Search is read-heavy, latency-sensitive and tolerant of staleness. Booking is a trickle of writes that must be exact. They should not share a database.
+2. **Availability fits in memory.** 320 MB of bitmaps can sit in every search node, so checking millions of candidate nights a second is a few million bitwise ANDs, not database queries.
+3. **Booking throughput is trivial.** 60 bookings a second fits on one database. The challenge is contention on a single popular listing, not volume.
+
+## 3. API
+
+Creating a booking is the call that must be exactly right. It carries an `Idempotency-Key` so a retry after a timeout cannot book twice:
+
+```wire http label="POST https://api.stays.example/v1/bookings" dir="client → server" title="Book two nights"
+POST /v1/bookings HTTP/1.1  # Creates a new booking
+Host: api.stays.example  # The API host
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # The guest
+Idempotency-Key: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d  # A retry returns the first result
+Content-Type: application/json  # How to read the body
+Content-Length: 99  # ^
+  # Empty line: headers end
+{"listingId":9,"checkin":"2026-12-20","checkout":"2026-12-22","guests":4,"paymentMethod":"pm_7Hq2"}  # Exactly 99 bytes
+```
+
+```wire http label="Response" dir="server → client" title="201 when the nights were free and the payment was authorised"
+HTTP/1.1 201 Created  # Nights reserved, payment authorised
+Location: /v1/bookings/bk_51x9  # The new booking
+Content-Type: application/json  # How to read the body
+Content-Length: 84  # ^
+  # Empty line: headers end
+{"id":"bk_51x9","status":"confirmed","nights":2,"total":"42000.00","currency":"PKR"}  # Exactly 84 bytes
+```
+
+Dates are **nights**, not timestamps: `checkin` 20 December and `checkout` 22 December means the nights of the 20th and the 21st, in the listing's own time zone. The check-out day is free for the next guest.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/search?ne=&sw=&checkin=&checkout=&guests=` | Listings in a map box, free on those nights | `200` | `400` checkout not after checkin |
+| `GET /v1/listings/{id}/calendar?from=&to=` | Nightly availability and prices | `200` | `404` |
+| `PUT /v1/listings/{id}/calendar` | Host blocks nights or changes prices | `204` | `409` a night is already booked |
+| `POST /v1/bookings` | Book and pay | `201` | `409` nights taken, `402` payment declined, `422` breaks a rule (minimum stay, guest count) |
+| `GET /v1/bookings/{id}` | Read a booking | `200` | `404` |
+| `POST /v1/bookings/{id}/cancel` | Cancel under the policy | `200` | `409` already completed |
+
+A `409` from `POST /v1/bookings` is normal, not a bug: search can be a few seconds stale, so a listing can be booked by someone else between the search and the click.
+
+## 4. Data model
+
+Listings live in a relational database and are copied into a search index. The booking side is where the schema does real work. Guest bookings and host blocks share one table, so **one constraint** protects every night:
+
+```sql title="reservations.sql (PostgreSQL)"
+CREATE EXTENSION IF NOT EXISTS btree_gist;     -- lets a GiST index compare bigint with =
+
+CREATE TABLE reservations (
+  id          bigserial PRIMARY KEY,
+  listing_id  bigint    NOT NULL,
+  kind        text      NOT NULL CHECK (kind IN ('booking', 'host_block')),
+  guest_id    bigint,                          -- NULL for host blocks
+  stay        daterange NOT NULL,              -- [checkin, checkout): the checkout day is not included
+  status      text      NOT NULL DEFAULT 'held'
+              CHECK (status IN ('held', 'confirmed', 'cancelled', 'expired', 'completed')),
+  hold_until  timestamptz,                     -- held bookings expire if payment never completes
+  total       numeric(12,2),
+  currency    char(3),
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  -- No two live reservations of one listing may overlap by even one night.
+  EXCLUDE USING gist (listing_id WITH =, stay WITH &&)
+    WHERE (status IN ('held', 'confirmed', 'completed'))
+);
+
+CREATE INDEX reservations_guest ON reservations (guest_id, created_at DESC);  -- "my trips"
+
+CREATE TABLE nightly_prices (
+  listing_id bigint        NOT NULL,
+  night      date          NOT NULL,
+  price      numeric(10,2) NOT NULL,
+  PRIMARY KEY (listing_id, night)
+);
+```
+
+The exclusion constraint says: for rows with equal `listing_id`, the `stay` ranges must not overlap (`&&`). Cancelled and expired rows are excluded from the check, so their nights become free again without deleting history. Because ranges are half-open, a stay ending on the 22nd and one starting on the 22nd do not overlap.
+
+**Partition by `listing_id`.** Every row a booking needs (the listing's reservations and prices) lives on one shard, so the overlap check is a local constraint inside one transaction. The guest's "my trips" view is the only query that crosses listings; it reads a small per-guest copy kept up to date from the change stream.
+
+## 5. Architecture
+
+```arch title="Search reads a copy; booking owns the truth"
+direction down
+guest: Guest app [mobile]
+gw: API gateway [gateway] (auth, rate limits)
+search: Search service × N [server]
+booking: Booking service × N [server]
+index: Listing index [search] (geo, amenities)
+avail: Availability [memory] (bitmap per listing)
+db: Reservations DB [db] (sharded by listing)
+pay: Payment provider [payment]
+cdc: Change stream [stream] (CDC)
+guest => gw {main}
+gw -> search
+gw -> booking {main}
+search -> index
+search -> avail
+booking -> db {main}
+booking -> pay
+db ~> cdc
+cdc ~> avail
+cdc ~> index
+```
+
+The reservations database is the only source of truth. Every committed change flows out through change data capture (for example Debezium reading the Postgres write-ahead log) to update the in-memory availability bitmaps and the search index within seconds. Search never touches the reservations database. Press Play for both paths:
+
+<Viz kind="flow" spec={{"nodes":[["g","Guest",70,190,"client"],["s","Search service",280,70,"svc"],["es","Search index",500,70,"db"],["av","Availability service",500,190,"svc"],["b","Booking service",280,310,"svc"],["db","Bookings DB",500,310,"db"],["pay","Payments (escrow)",720,310,"ext"]],"scenarios":[{"name":"Search","steps":[["g","s","Murree, 20–22 Dec, 4 guests",""],["s","es","geo + filters","Find listings in the map area."],["s","av","free on those nights?","Filter by availability (often an availability bitmap per listing)."],["s","g","ranked results","Ranked by price, quality and conversion likelihood.","ok"]]},{"name":"Book","steps":[["g","b","book listing 9, 2 nights",""],["b","db","INSERT nights (unique listing, night)","The unique constraint makes double-booking impossible: a second booking for the same night fails."],["b","pay","charge + hold","Money is held until 24 h after check-in."],["pay","b","ok","","ok"],["b","g","confirmed","","ok"]]}]}} />
+
+### Booking, step by step
+
+```sequence title="Hold the nights first, then take the money"
+G: Guest [mobile]
+B: Bookings [server]
+D: Postgres [db] (listing 9)
+P: Payments [payment]
+G -> B: POST /v1/bookings
+    Idempotency-Key: 9b1d…
+B -> D: INSERT, status held
+alt nights free
+D --> B: 1 row {ok}
+B -> P: authorise PKR 42,000
+P --> B: authorised {ok}
+B -> D: UPDATE to confirmed
+B --> G: 201 Created {ok}
+else overlap
+D --> B: exclusion violation {err}
+B --> G: 409 Conflict {err}
+end
+```
+
+The order matters. **Reserve the nights before touching money**: if the insert fails, no card was ever charged. If the payment then fails, the booking moves to `cancelled` and the nights free up. And the payment call happens **outside** the database transaction: holding a row lock open while waiting a second or two for a card network would serialise every booking attempt on that listing behind a slow network call.
+
+## 6. Deep dives
+
+### Never selling a night twice
+
+Two guests click "Book" for listing 9 on the same nights within the same millisecond. Any design that reads first ("are these nights free?") and writes second has a window where both reads succeed. The fix is to let the database make the decision atomically.
+
+```sql title="The booking write: the constraint decides"
+INSERT INTO reservations (listing_id, kind, guest_id, stay, status, hold_until, total, currency)
+VALUES (9, 'booking', 42, daterange('2026-12-20', '2026-12-22'), 'held',
+        now() + interval '15 minutes', 42000.00, 'PKR')
+RETURNING id;
+-- The second, overlapping insert fails with SQLSTATE 23P01 (exclusion_violation): answer 409.
+```
+
+Postgres checks the exclusion constraint against an index, and concurrent inserts that would conflict wait for each other, so exactly one wins. There are other correct designs; what they share is that the check and the write are one atomic step:
+
+<Compare left="One row per night" right="Range + exclusion constraint">
+<div>
+
+`listing_nights (listing_id, night)` as the primary key. A booking inserts one row per night in one transaction; any existing night raises a unique violation and the whole transaction rolls back.
+
+- Works in any database with unique keys, including key-value stores with conditional writes.
+- Per-night rows also carry price and host blocks.
+- Many rows: 2.6 billion for a year of calendars.
+
+</div>
+<div>
+
+One row per reservation with a `daterange`, and `EXCLUDE … WITH &&`.
+
+- One row per booking, however long the stay.
+- Cancellation is a status change; history stays.
+- PostgreSQL-specific, and the constraint only works when a listing's rows live on one node.
+
+</div>
+</Compare>
+
+Two designs that look tempting are wrong. A **distributed lock** per listing (say in Redis) can expire while its holder is paused, and then two writers proceed; it can reduce contention but cannot be the guarantee. **Checking the search cache** before writing is a read-then-write race against a copy that is seconds old.
+
+### The booking lifecycle
+
+A held booking is a promise with a deadline. If the guest abandons a 3-D Secure payment screen, the nights must not stay locked forever.
+
+```state title="A booking's lifecycle"
+direction down
+s: start [start]
+held: Held {warn}
+confirmed: Confirmed {ok}
+expired: Expired
+cancelled: Cancelled
+completed: Completed {ok}
+s -> held: nights reserved
+held -> confirmed: payment authorised
+held -> expired: hold_until passed
+held -> cancelled: payment declined
+confirmed -> cancelled: guest or host cancels
+confirmed -> completed: check-in passed
+```
+
+A sweeper marks held rows past `hold_until` as `expired` every few seconds, which removes them from the exclusion constraint. The booking transaction also expires lapsed holds that overlap the requested stay (`UPDATE … SET status = 'expired' WHERE … AND hold_until < now()`) right before its insert, so a late sweeper can delay what search shows but never blocks a real booking.
+
+### Searching by place and dates
+
+A search runs as a funnel, cheapest filter first:
+
+1. **Geo and static filters in the search index.** Listings are indexed by location (a geo point in Elasticsearch or OpenSearch, or S2 / geohash cells), guest capacity, amenities and price band. A map box returns a few thousand candidates.
+2. **Availability in memory.** For each candidate, one bitwise AND against its calendar bitmap answers "free on all these nights?".
+3. **Stay price.** Nightly prices differ (weekends, holidays), so the total is a sum over the stay from a price array kept alongside the bitmap. Minimum-stay rules are checked here too.
+4. **Ranking.** The survivors are scored, typically by a learned model of how likely the guest is to book (Airbnb has published papers on applying deep learning to search ranking), and the top results are returned.
+
+The availability step is the interesting algorithm. Each listing's calendar is a bitmap with one bit per night; a stay is a mask with ones for its nights:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="availability.js"
+// One bit per night from 1 January 2026; a set bit means booked or blocked.
+const DAY = 86_400_000;
+const BASE = Date.UTC(2026, 0, 1);
+const night = (iso) => BigInt((Date.parse(iso) - BASE) / DAY);
+
+// Nights from check-in up to, not including, check-out.
+function stayMask(checkin, checkout) {
+  const a = night(checkin), b = night(checkout);
+  return ((1n << (b - a)) - 1n) << a;
+}
+export const isFree = (cal, checkin, checkout) => (cal & stayMask(checkin, checkout)) === 0n;
+export const reserve = (cal, checkin, checkout) => cal | stayMask(checkin, checkout);
+
+// The search step: candidates come from the geo index, the bitmap filters them.
+const calendars = new Map([[9, 0n], [12, 0n], [31, 0n]]);
+calendars.set(9, reserve(calendars.get(9), '2026-12-20', '2026-12-22'));
+calendars.set(31, reserve(calendars.get(31), '2026-12-24', '2026-12-31'));
+
+const search = (ids, checkin, checkout) => ids.filter((id) => isFree(calendars.get(id), checkin, checkout));
+search([9, 12, 31], '2026-12-21', '2026-12-23'); // [ 12, 31 ]
+search([9, 12, 31], '2026-12-22', '2026-12-25'); // [ 9, 12 ]  (9's check-out day is free)
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="availability.py"
+from datetime import date
+
+BASE = date(2026, 1, 1)                     # bit 0 = the night of 1 January 2026
+
+def stay_mask(checkin: date, checkout: date) -> int:
+    a, b = (checkin - BASE).days, (checkout - BASE).days
+    return ((1 << (b - a)) - 1) << a        # nights checkin … checkout - 1
+
+def is_free(cal: int, checkin: date, checkout: date) -> bool:
+    return cal & stay_mask(checkin, checkout) == 0
+
+def reserve(cal: int, checkin: date, checkout: date) -> int:
+    return cal | stay_mask(checkin, checkout)
+
+calendars = {9: 0, 12: 0, 31: 0}
+calendars[9] = reserve(calendars[9], date(2026, 12, 20), date(2026, 12, 22))
+calendars[31] = reserve(calendars[31], date(2026, 12, 24), date(2026, 12, 31))
+
+def search(ids, checkin, checkout):
+    return [i for i in ids if is_free(calendars[i], checkin, checkout)]
+
+search([9, 12, 31], date(2026, 12, 21), date(2026, 12, 23))  # [12, 31]
+search([9, 12, 31], date(2026, 12, 22), date(2026, 12, 25))  # [9, 12]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="availability.go"
+package availability
+
+import "time"
+
+var base = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+// Calendar has one bit per night from 1 January 2026 (6 × 64 = 384 nights).
+// A set bit means booked or blocked.
+type Calendar [6]uint64
+
+func night(d time.Time) int { return int(d.Sub(base).Hours() / 24) }
+
+// IsFree reports whether every night from checkin up to, not including, checkout is free.
+func (c *Calendar) IsFree(checkin, checkout time.Time) bool {
+	for n := night(checkin); n < night(checkout); n++ {
+		if c[n/64]&(1<<(n%64)) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Calendar) Reserve(checkin, checkout time.Time) {
+	for n := night(checkin); n < night(checkout); n++ {
+		c[n/64] |= 1 << (n % 64)
+	}
+}
+
+// d := func(m time.Month, day int) time.Time { return time.Date(2026, m, day, 0, 0, 0, 0, time.UTC) }
+// var cal Calendar
+// cal.Reserve(d(12, 20), d(12, 22))
+// cal.IsFree(d(12, 21), d(12, 23)) == false
+// cal.IsFree(d(12, 22), d(12, 25)) == true
+```
+
+</Tab>
+</Tabs>
+
+The bitmaps are a **cache**, updated from the change stream. They can be a few seconds behind, which only means search occasionally shows a listing that was just booked; the exclusion constraint still refuses the second booking. Flexible-date searches ("any weekend in March") are the same AND, repeated for each candidate stay.
+
+### Money in a marketplace
+
+The guest pays the platform, not the host. A common flow:
+
+- **At booking:** authorise (or charge) the guest's full amount. The card network holds the funds; nothing moves to the host.
+- **After check-in:** once the guest has arrived (a day after check-in is a common choice), release a payout to the host minus the platform fee. Holding until then lets the platform refund a guest who arrives at a home that does not match its listing.
+- **On cancellation:** refund according to the listing's policy, as a new ledger entry, never an edit.
+
+Each of those is a ledger movement between accounts (guest, platform clearing, host payable, fees), and payouts run as an idempotent scheduled job. The [payments case](/system-design/cases/payments/) and the [digital wallet case](/system-design/cases/digital-wallet/) cover that ledger in depth.
+
+### Calendars that live elsewhere
+
+Many hosts list the same home on several sites and sync calendars through iCal feeds, which are polled periodically. That sync is outside any one platform's transaction, so a cross-platform double booking is possible. A marketplace can shrink the window (poll often, offer direct API integrations to property managers) but cannot close it. Saying this in an interview shows you know where your consistency guarantee ends.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Change stream lags | Search shows recently booked listings | Booking still refuses them with `409`; alert on lag; suggest similar listings on the error page |
+| Payment provider slow | Bookings stay `held` longer | Payment call outside the transaction; hold expires; the guest can retry with the same idempotency key |
+| Client retries after a timeout | Possible duplicate booking | Idempotency key: the retry returns the stored result |
+| Reservations shard primary down | Bookings for its listings fail | Synchronous replica and automatic failover; search keeps working |
+| New Year's Eve rush on one listing | Many inserts collide | Exactly one wins; the rest get a fast `409`, no locks held across network calls |
+| Sweeper stops | Search keeps hiding nights with lapsed holds | Bookings expire overlapping lapsed holds themselves; alert on the oldest lapsed hold |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Split the problem early: "Search is read-heavy and can be stale; booking is a trickle of writes that must be exact." For search, describe the funnel (geo index, in-memory availability bitmaps, price, ranking) and size the bitmaps: a few hundred megabytes. For booking, say plainly that a read-then-write check races, and let the database decide: an exclusion constraint on a date range, or a primary key per night. Then cover holds with expiry, payment outside the transaction, idempotency keys, and paying the host after check-in.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Two guests submit overlapping bookings for listing 9 at the same moment. Which design guarantees that only one succeeds?" options={["Each booking service checks the availability bitmap, then inserts", "A Redis lock per listing with a 10-second TTL", "An exclusion constraint on (listing_id, stay) so the database rejects the overlapping insert", "Search filters out listings that were booked in the last minute"]} answer={2}>
+
+The constraint is checked atomically with the insert, so concurrent overlapping inserts cannot both commit. The bitmap is a stale copy, so check-then-insert races. A lock with a TTL can expire while its holder is paused, letting two writers through. Search filtering is a user-experience improvement, not a guarantee.
+
+</MCQ>
+
+<MCQ q="Why does the booking service insert a 'held' reservation before calling the payment provider?" options={["Payment providers require a booking ID", "So no card is charged for nights that cannot be reserved, and the slow payment call happens outside the database transaction", "Because the exclusion constraint only applies to held rows", "To make search results more accurate"]} answer={1}>
+
+Reserving first means a conflict is detected before any money moves. Committing the hold and then calling the provider keeps the transaction short, so a slow card network never holds locks on the listing. If payment fails, the hold is cancelled and the nights free up.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="How much memory do availability bitmaps for 7 million listings need, for one year?">
+
+One bit per night: 365 bits is about 46 bytes per listing, so 7 million listings need about 320 MB. Two years is about 640 MB. That fits comfortably in every search node, so availability filtering never touches the database.
+
+</Question>
+
+<Question q="A guest searches, sees listing 9, and books it 30 seconds later, but someone else booked it in between. What happens?">
+
+The insert violates the exclusion constraint and the API answers `409 Conflict`. The search side was not wrong to show it; it was 30 seconds older than the truth. The product shows a friendly message and similar listings.
+
+</Question>
+
+<Question q="Why store stays as half-open ranges, [checkin, checkout)?">
+
+Because a guest checking out on the 22nd and another checking in on the 22nd do not conflict: the night of the 22nd belongs only to the second guest. Half-open ranges make adjacent stays non-overlapping, so the `&&` test is exactly right.
+
+</Question>
+
+<Question q="Why partition the reservations database by listing rather than by guest?">
+
+The invariant that must hold atomically, no overlapping stays, is per listing. If all of a listing's rows are on one shard, the constraint is local and the booking is a single-shard transaction. Per-guest views are served from a copy.
+
+</Question>
+
+<Question q="What stops abandoned checkouts from blocking a calendar forever?">
+
+Held reservations carry a `hold_until` deadline. A sweeper expires them, which removes them from the exclusion constraint, and the booking transaction expires any lapsed overlapping hold itself before inserting, so a late sweeper never blocks a booking.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Search and booking have opposite needs: separate them and connect them with a change stream.
+- Availability is a bitmap per listing: a few hundred megabytes for all of them, checked with one AND.
+- Double-booking is prevented by an atomic database decision (exclusion constraint or per-night primary key), never by read-then-write.
+- Hold first, pay outside the transaction, confirm after; holds expire.
+- Idempotency keys make booking retries safe.
+- The guest pays the platform; the host is paid after check-in, through a ledger.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [PostgreSQL: exclusion constraints](https://www.postgresql.org/docs/current/ddl-constraints.html#DDL-CONSTRAINTS-EXCLUSION): the `EXCLUDE` clause and how it is enforced.
+- [PostgreSQL: range types](https://www.postgresql.org/docs/current/rangetypes.html): `daterange`, half-open bounds and the `&&` operator.
+- [Applying Deep Learning to Airbnb Search (KDD 2019)](https://arxiv.org/abs/1810.09591): how Airbnb's search ranking evolved.
+- [Elasticsearch: geo-bounding box query](https://www.elastic.co/guide/en/elasticsearch/reference/current/query-dsl-geo-bounding-box-query.html): filtering listings to the map area.
+- [Debezium PostgreSQL connector](https://debezium.io/documentation/reference/stable/connectors/postgresql.html): change data capture from the write-ahead log.
+
+</Reading>

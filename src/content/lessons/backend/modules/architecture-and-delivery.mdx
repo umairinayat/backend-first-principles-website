@@ -1,0 +1,187 @@
+---
+title: "Contracts and Delivery"
+kind: module
+module: architecture-and-delivery
+summary: "Twelve factors, OpenAPI, webhooks and DevOps"
+---
+
+## Overview
+
+The final module connects your application to the rest of the world. The twelve factors define the contract between app and platform. OpenAPI defines the contract between clients and servers. Webhooks let other systems call you, and let you call them. DevOps takes everything from a commit to a running, observable, recoverable service. The epilogue ties the whole course together.
+
+## How the chapters fit together
+
+Every chapter here describes one edge of your running service: how it gets built and deployed, what it promises to the platform it runs on, what it promises to its clients, and how it talks to other servers that are not clients at all.
+
+```arch title="A running service and its contracts, labelled by chapter"
+direction down
+dev: git push [code] (Ch 30: every commit)
+spec: openapi.yaml [file] (Ch 28: the API contract)
+ci: CI pipeline [worker] (Ch 30: test, build, scan)
+clients: Clients [browser] (Ch 28: generated SDKs)
+reg: Image registry [container] (Ch 27: build, release, run)
+psp: Payment provider [payment] (Ch 29: signed webhooks in)
+app: Your service [server] (Ch 27: config in env, logs to stdout)
+partner: Partner systems [webhook] (Ch 29: your webhooks out)
+dev -> ci {main}
+spec --> ci
+spec --> clients
+ci -> reg {main}
+reg -> app {main}
+clients -> app
+psp -> app
+app ~> partner
+```
+
+[The Twelve-Factor App: The Contract Behind Every Platform](/backend/twelve-factor-app/) is the agreement between your code and wherever it runs: one immutable build, configuration from the environment, logs to stdout, processes that start fast and stop cleanly. [OpenAPI: The Contract Between Clients and Servers](/backend/openapi/) is the agreement with the code that calls you, written once in `openapi.yaml` and used to lint, mock, generate clients and test the server. [Webhooks: How the Server Calls You](/backend/webhooks/) covers servers that are neither platform nor client: providers that call you with signed events, and partners you call with events of your own. [DevOps: From Commit to a Running Service](/backend/devops/) is the pipeline that turns a commit into a tested image and that image into a running, observable service, without downtime. [The epilogue](/backend/epilogue/) steps back from this last module and draws the threads through the whole course.
+
+## What you will be able to do
+
+<Outcomes>
+
+- Audit an app against the twelve factors and fix violations.
+- Write an OpenAPI description design-first, generate clients and servers, and contract-test.
+- Receive webhooks securely (HMAC, raw bytes, replay protection, idempotency) and send them with an outbox.
+- Containerise an app with a small, non-root, pinned, multi-stage image.
+- Deploy with zero downtime, define infrastructure as code, and set SLOs with error budgets.
+
+</Outcomes>
+
+## Key concepts
+
+<Definitions>
+  <Term name="Build, release, run">Immutable releases combine a build with config; rollback re-runs an old release.</Term>
+  <Term name="Design-first">Write the API contract before the code.</Term>
+  <Term name="HMAC signature">A keyed hash, computed with a secret shared with the provider, proving a webhook came from them and was not altered.</Term>
+  <Term name="Outbox pattern">Record events in the same transaction, deliver asynchronously.</Term>
+  <Term name="Container">A process isolated by namespaces, limited by cgroups, built from layers.</Term>
+  <Term name="GitOps">Desired state in Git, reconciled by an in-cluster agent.</Term>
+  <Term name="Error budget">The failure an SLO allows, spent deliberately.</Term>
+</Definitions>
+
+## Cheat sheet
+
+| Goal | Tool or practice |
+| --- | --- |
+| One source of API truth | OpenAPI 3.1 + Spectral + generators |
+| Safe webhook receipt | Verify the raw bytes, constant-time compare, reject old timestamps, store the event ID, answer 2xx fast |
+| Reliable webhook sending | Outbox table + dispatcher with backoff and jitter |
+| Reproducible builds | Lock files, pinned base images, commit-stamped artifacts |
+| Zero-downtime deploys | Rolling updates gated by readiness, or blue-green |
+| Reproducible infrastructure | Terraform/OpenTofu with remote, locked, encrypted state |
+| CI access to the cloud | OIDC federation instead of long-lived keys stored as secrets |
+
+## Hands-on project: Ship it
+
+Take your project from repository to the internet.
+
+### Project architecture
+
+```arch title="The delivery pipeline and production setup you will build"
+direction down
+dev: git push [code] (main branch)
+gha: GitHub Actions [worker] (lint spec, test, build, scan)
+stripe: Stripe test mode [payment] (signed events)
+reg: Container registry [container] (image tagged with the SHA)
+proxy: Caddy or an Ingress [gateway] (TLS)
+app: API containers [server] (non-root, config from env)
+db: Postgres [db] (data and outbox table)
+sub: Subscriber endpoint [webhook] (receives your events)
+dev -> gha {main}
+gha -> reg {main}
+reg -> app {main}
+stripe -> proxy
+proxy -> app
+app -> db {main}
+app ~> sub
+```
+
+### Steps
+
+<ProjectSteps id="backend-m7">
+  <Step>Audit the app against all twelve factors and record each fix in a checklist.</Step>
+  <Step>Write `openapi.yaml` for the API; lint with Spectral, mock with Prism, generate a typed client, and run Schemathesis against the server.</Step>
+  <Step>Add a webhook receiver for a payment sandbox (Stripe test mode) with signature verification and idempotency; add an outbox-based webhook sender for your own events.</Step>
+  <Step>Write a multi-stage Dockerfile; scan the image; run as non-root.</Step>
+  <Step>Create a GitHub Actions pipeline: test, build, and push the image tagged with the commit SHA, authenticating to the registry with OIDC (or the built-in `GITHUB_TOKEN` for GitHub’s registry) rather than a stored password.</Step>
+  <Step>Deploy to one VM with Caddy and systemd (or Kamal), then optionally to a small Kubernetes cluster with readiness probes and a rolling update.</Step>
+  <Step>Define an SLO (for example 99.5% of requests succeed within 500 ms over 30 days), build its dashboard, and write a short incident runbook.</Step>
+</ProjectSteps>
+
+### Definition of done
+
+- `spectral lint openapi.yaml` exits with code 0, and Schemathesis run against the deployed server reports no failures.
+- `docker inspect --format '{{.Config.User}}' <image>` prints a non-root user, and the final image contains no compiler or package-manager cache.
+- The image tag CI pushed equals the commit SHA, and the running service reports the same SHA (in a `/version` endpoint or its startup log).
+- The workflow file contains no long-lived registry or cloud password.
+- With `stripe listen --forward-to` pointing at your receiver, `stripe trigger payment_intent.succeeded` arrives, passes signature verification and is stored once; paying for one of your orders in test mode marks that order as paid.
+- A webhook with a changed body or a wrong signature gets 400 and changes nothing; delivering the same event twice gets 2xx both times and is processed once.
+- With the subscriber endpoint down, your outbox rows stay pending and are retried with growing delays; once it is back, every event arrives with a valid signature header.
+- A deploy during a steady `k6` run produces 0 failed requests.
+- The SLO dashboard shows the success rate over the last 30 days and how much error budget is left, and the runbook says what to do when it is burning fast.
+
+## Practice exercises
+
+1. Find three twelve-factor violations in a project you have worked on.
+2. Explain why parsing JSON before verifying a webhook signature breaks verification.
+3. Reorder a Dockerfile so that dependency installation is cached across code changes.
+4. Compute the monthly downtime allowed by 99.9% and by 99.95% availability.
+5. Write a blameless postmortem for an imaginary outage caused by a bad config change.
+
+## Interview questions
+
+<QA q="What is the outbox pattern?">
+
+Writing the event to an outbox table in the same transaction as the business change, then publishing it asynchronously from that table. The event is recorded if and only if the change commits, so events are never lost or invented. The publisher may send an event more than once (it can crash after sending and before marking the row sent), so consumers must deduplicate by event ID.
+
+</QA>
+
+<QA q="Containers vs virtual machines?">
+
+VMs virtualise hardware and run their own kernels; containers are host-kernel processes isolated with namespaces and limited with cgroups, so they are lighter and start faster.
+
+</QA>
+
+<QA q="Readiness vs liveness probes?">
+
+A failing readiness probe removes the pod from the Service’s endpoints, so it gets no traffic, but it keeps running. A failing liveness probe makes the kubelet restart the container. Liveness should check only the process itself: if it checks the database, a database outage restarts every pod at once and makes things worse. Slow starters get a startup probe, so liveness does not kill them while they boot.
+
+</QA>
+
+<QA q="Continuous delivery vs continuous deployment?">
+
+Delivery keeps every commit deployable; deployment automatically ships every passing commit.
+
+</QA>
+
+<QA q="How do you verify a webhook signature correctly?">
+
+Read the raw request body as bytes, before any JSON parsing. Compute the HMAC (usually HMAC-SHA256) with the shared secret over exactly what the provider signs, often a timestamp plus the body, and compare it with the received signature in constant time. Reject the request if the timestamp is older than a few minutes, to limit replays. Then store the event ID with a unique constraint so a redelivered event is acknowledged but not processed twice, answer 2xx quickly, and do the real work in a background job.
+
+</QA>
+
+<QA q="What is an error budget, and how do teams use it?">
+
+It is 100% minus the SLO. A 99.9% monthly availability SLO allows 0.1% failure: about 43 minutes of downtime in 30 days, or one failed request in a thousand. While budget remains, the team can ship quickly and take risks. When it is spent, risky releases pause and reliability work comes first. It turns “how reliable is reliable enough?” into a number both product and operations agree on.
+
+</QA>
+
+<QA q="Why tag images with the commit SHA rather than latest?">
+
+A SHA tag names exactly one build, so you always know what is running, a rollback redeploys the same bytes, and two machines can never pull different images for the same tag. `latest` is a moving pointer: it changes under you, and depending on the pull policy, different nodes can end up running different images under the same name. For full certainty, deploy by image digest (`@sha256:…`), which is immutable.
+
+</QA>
+
+## Further reading
+
+<Reading>
+
+- [The Twelve-Factor App](https://12factor.net/) — 12factor.net
+- [OpenAPI Specification](https://spec.openapis.org/oas/latest.html) — spec.openapis.org
+- [Standard Webhooks](https://www.standardwebhooks.com/) — standardwebhooks.com
+- [Kubernetes documentation](https://kubernetes.io/docs/home/) — kubernetes.io
+- [Kubernetes: Liveness, readiness and startup probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) — kubernetes.io
+- [DORA research](https://dora.dev/) — dora.dev
+- [Google SRE books](https://sre.google/books/) — sre.google
+
+</Reading>

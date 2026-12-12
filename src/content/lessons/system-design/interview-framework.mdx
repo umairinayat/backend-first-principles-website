@@ -1,0 +1,225 @@
+---
+title: "Start Here: The Interview Framework"
+kind: guide
+module: start
+summary: "The life of a request, and a 45-minute plan you can use for any system design interview or design document, worked through on a real prompt."
+---
+
+<Outcomes>
+
+- Follow one request from the browser to the database and back, naming every component it touches.
+- Run a 45-minute design interview in eight steps, and know what each step must leave on the board.
+- Turn requirements into numbers, and numbers into design decisions.
+- Apply the framework to a real prompt, "Design a news feed", from the first question to the wrap-up.
+- Recognise the mistakes that cost candidates the most time.
+
+</Outcomes>
+
+## Start here: the life of a request
+
+Every design in this course is an elaboration of one picture. Press **Play** and follow a single request from the browser to the database and back.
+
+<Viz kind="flow" spec={{"nodes":[["user","Browser",70,180,"client"],["dns","DNS",230,60,"svc"],["lb","Load balancer",260,220,"lb"],["app","App server",450,220,"svc"],["cache","Redis cache",650,110,"cache"],["db","Postgres",650,300,"db"]],"scenarios":[{"name":"Cache miss","steps":[["user","dns","api.shop.com?","The browser asks DNS for the IP of the domain."],["dns","user","203.0.113.7","DNS answers with the load balancer’s address (often cached for minutes)."],["user","lb","GET /products/42","HTTPS request travels to the load balancer, which terminates TLS."],["lb","app","forward","The load balancer picks a healthy, stateless app instance."],["app","cache","GET product:42","Cache-aside: check Redis first."],["cache","app","miss","Not cached yet.","err"],["app","db","SELECT …","Fall back to the database, using an index."],["db","app","row","The row comes back in a few milliseconds."],["app","cache","SET (TTL 60s)","Populate the cache for the next reader.","async"],["app","lb","200 JSON","Serialize and respond."],["lb","user","200 JSON","The browser renders the product.","ok"]]},{"name":"Cache hit","steps":[["user","lb","GET /products/42","The DNS answer is cached by the browser and OS, so we go straight to the load balancer."],["lb","app","forward","Any instance will do: state lives outside the servers."],["app","cache","GET product:42","Check the cache."],["cache","app","hit","Served from memory in under a millisecond; the database is never touched.","ok"],["app","lb","200 JSON","Respond."],["lb","user","200 JSON","Fast path complete.","ok"]]}]}} />
+
+## How to approach a system design interview
+
+<Framework>
+  <Phase title="Clarify requirements" time="5 min">Functional features, users, scale, latency and consistency needs. Ask; do not assume.</Phase>
+  <Phase title="Estimate" time="3–5 min">QPS, peak, storage, bandwidth. Decide whether it is read- or write-heavy.</Phase>
+  <Phase title="Define the API" time="3 min">The main endpoints or events, with inputs and outputs.</Phase>
+  <Phase title="Model the data" time="5 min">Entities, keys, access patterns, and which store fits.</Phase>
+  <Phase title="High-level design" time="10 min">Draw the request path: clients, load balancer, services, caches, databases, queues.</Phase>
+  <Phase title="Deep dives" time="10–15 min">Pick the hardest parts: scaling the hot path, consistency, failure handling.</Phase>
+  <Phase title="Bottlenecks and trade-offs" time="5 min">Single points of failure, hot keys, what breaks at 10× scale, and alternatives you rejected.</Phase>
+  <Phase title="Wrap up" time="2 min">Summarise, mention monitoring, security and future improvements.</Phase>
+</Framework>
+
+Timings assume a 45-minute interview. In real projects, the same steps make a good design document.
+
+The ranges add up to 43–50 minutes, so something has to give: in practice the deep dive takes whatever time is left. One way to spend the 45 minutes:
+
+```timeline title="One way to spend 45 minutes" unit="min"
+Clarify | 0-5 dns
+Estimate | 5-9 tcp
+API | 9-12 tls
+Data model | 12-17 io
+High-level design | 17-27 send
+Deep dives | 27-39 cpu
+Trade-offs | 39-43 warn
+Wrap up | 43-45 ok
+mark 27 "whole design on the board"
+```
+
+Each step produces something the next one uses. If a step leaves nothing on the board, it was not finished:
+
+| Step | What is on the board when it is done |
+| --- | --- |
+| Clarify | 3–5 functional requirements, 3–4 non-functional ones with numbers, and what is out of scope |
+| Estimate | Requests per second (average and peak), storage per day and per year, the read/write ratio |
+| API | The main endpoints with methods, inputs, outputs and status codes |
+| Data model | Tables or keys, with the access pattern each one serves |
+| High-level design | One diagram that handles every functional requirement |
+| Deep dives | Two or three components redesigned for the numbers from step 2 |
+| Trade-offs | What fails first at 10×, single points of failure, what you rejected and why |
+
+## Worked example: "Design a news feed"
+
+This is the framework applied to one common prompt. The full design, with schema, code and deep dives, is in the [news feed case study](/system-design/cases/news-feed/); here the focus is on what to say and draw, and when.
+
+### Minutes 0–5: clarify
+
+Ask until you can write numbers down. A good exchange ends with:
+
+- **Functional:** publish a post; follow and unfollow; read a home timeline of followed accounts, newest first; scroll back.
+- **Non-functional:** 300 million daily users; a feed page in under 200 ms at p99; a post may reach followers a few seconds late, but its author sees it at once; some accounts have tens of millions of followers.
+- **Out of scope:** the ranking model, ads, search, notifications.
+
+The last non-functional line is the one that shapes the whole design. Interviewers often wait to see whether you ask about it.
+
+### Minutes 5–9: estimate
+
+```text title="Estimates, said aloud and written down (each user posts about once a day and reads 10 times)"
+Posts     300 M ÷ 86,400 s              ≈ 3,500 /s     peak ≈ 10,000 /s
+Reads     300 M × 10 ÷ 86,400 s         ≈ 35,000 /s    peak ≈ 100,000 /s
+Fan-out   3,500 posts/s × 200 followers ≈ 700,000 timeline inserts /s
+Storage   300 M posts × 1 KB            ≈ 300 GB a day, about 110 TB a year
+Celebrity 1 post × 50 M followers       = 50 M inserts from a single post
+```
+
+Then say what the numbers mean: reads outnumber posts ten to one, so precompute timelines; but precomputing multiplies each post by its follower count, so the celebrity line is the problem to solve.
+
+### Minutes 9–17: API and data model
+
+```text title="On the board"
+POST /v1/posts                     → 201 Created, the new post
+GET  /v1/feed?limit=20&cursor=…    → 200 OK, 20 posts + nextCursor
+
+posts       post_id (time-ordered) · author_id · body · created_at
+followers   (followee_id, follower_id)    used by fan-out
+following   (follower_id, followee_id)    used at read time
+timeline    Redis list per user: newest 800 post IDs
+```
+
+### Minutes 17–27: high-level design
+
+Draw the simplest design that meets every functional requirement, and talk through one write and one read:
+
+```arch title="The board at minute 27"
+c: Clients [mobile] (via a load balancer)
+ps: Post service [service]
+fs: Feed service [service]
+db: Posts DB [db]
+q: Queue [queue]
+w: Fan-out workers [worker]
+tl: Timelines [cache] (Redis)
+c -> ps: POST /v1/posts
+c -> fs: GET /v1/feed
+ps -> db
+ps ~> q: post created
+q ~> w
+w -> tl: push ID to each follower
+fs -> tl: read IDs
+fs -> db: hydrate
+```
+
+### Minutes 27–39: deep dives
+
+Pick the parts your numbers flagged, and say why you picked them:
+
+1. **The celebrity problem.** Pushing to 50 million timelines takes about 50 seconds at a million inserts per second. Switch to a hybrid: accounts above about 10,000 followers are not fanned out; their recent posts are pulled and merged at read time.
+2. **Hydration.** A page of 20 IDs at 35,000 reads per second is 700,000 post lookups per second, so the posts need a cache in front of the database.
+3. **Pagination.** Time-ordered IDs make a cursor a simple "older than this ID" condition, which stays correct while new posts arrive.
+
+### Minutes 39–45: trade-offs and wrap-up
+
+Name what breaks first at 10× (fan-out workers falling behind, Redis memory for timelines), what you rejected (pure fan-out on read: every page would query hundreds of accounts), and what you would monitor: fan-out lag, feed p99 and cache hit ratio. Finish with a two-sentence summary of the design.
+
+## Common mistakes
+
+- **Drawing before asking.** Five minutes spent on requirements decides which problem you are solving. Starting with boxes usually means solving the wrong one.
+- **Estimating without concluding.** Numbers are only useful if you say what they change: "35,000 reads per second, so one database will not do; cache the timelines."
+- **Going deep too early.** If the hour ends with a perfect sharding scheme and no read path, the design is incomplete. Get a whole design on the board first.
+- **Naming products instead of mechanisms.** "Use Kafka" says less than "a durable, partitioned log, so fan-out can fall behind and catch up without losing posts".
+- **Hiding trade-offs.** Every choice costs something. Saying what you gave up shows judgement; interviewers listen for it.
+
+## Check Your Understanding
+
+<MCQ q="Fifteen minutes in, you have drawn a detailed database sharding scheme but no read path. What should you do?" options={["Finish the sharding design, since depth impresses", "Step back and get a simple design for every requirement on the board, then return to sharding as a deep dive", "Ask the interviewer to skip the read path", "Start the estimates again"]} answer={1}>
+
+A complete simple design beats an incomplete detailed one. Deep dives belong after the whole request path exists.
+
+</MCQ>
+
+<MCQ q="Your estimate shows 35,000 feed reads per second and 3,500 posts per second. What is the most useful thing to say next?" options={["That is a lot of traffic", "The system is read-heavy, ten reads per write, so precompute timelines; but fan-out multiplies writes by the follower count, so check the largest accounts", "We need 100 servers", "We should use NoSQL"]} answer={1}>
+
+Each number should lead to a decision. Read-heavy suggests precomputation; the follower count reveals its cost.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What should be on the board when the clarify step is done?">
+
+A handful of functional requirements, non-functional requirements with numbers (users, latency, consistency), and an explicit list of what is out of scope.
+
+</Question>
+
+<Question q="Why is the news feed's celebrity problem the natural first deep dive?">
+
+The estimates flagged it: one post by an account with 50 million followers means 50 million timeline inserts. The average case works; the tail breaks the push design, so it needs a hybrid.
+
+</Question>
+
+<Question q="How do you choose which components to deep-dive into?">
+
+Follow the numbers and the requirements: the component with the highest load, the strictest latency, or the hardest consistency need. Say why you chose it, and offer the interviewer a choice if two are close.
+
+</Question>
+
+<Question q="What belongs in the wrap-up?">
+
+A short summary of the design, what fails first at 10× and how you would handle it, the alternatives you rejected, and the metrics you would watch.
+
+</Question>
+
+<Question q="How do the same steps apply to a design document at work?">
+
+They become its sections: context and requirements, estimates, API, data model, architecture, detailed design, alternatives considered, and monitoring. The order and the habit of turning numbers into decisions are the same.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Clarify before you draw: requirements with numbers, and what is out of scope.
+- Every estimate should end in a decision.
+- Get a complete simple design on the board by about minute 27, then go deep where the numbers point.
+- Name mechanisms, not just products, and say what each choice costs.
+- Finish with what breaks at 10×, what you rejected, and what you would monitor.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [Google SRE Workbook: Non-Abstract Large System Design](https://sre.google/workbook/non-abstract-design/): a worked design exercise that turns requirements into machine counts.
+- [Jeff Dean: Designs, Lessons and Advice from Building Large Distributed Systems](https://www.cs.cornell.edu/projects/ladis2009/talks/dean-keynote-ladis2009.pdf): the source of the latency numbers and back-of-the-envelope habit.
+- [Design Docs at Google](https://www.industrialempathy.com/posts/design-docs-at-google/): how the same steps become a design document.
+
+</Reading>
+
+## Keep learning: open-source guides
+
+This visual guide covers the topics and interview problems found in the most popular open-source system design guides. They are excellent companions:
+
+<Reading>
+
+- [ByteByteGoHq/system-design-101](https://github.com/ByteByteGoHq/system-design-101) — Visual one-page explanations of protocols, databases, caching, DevOps and real-world architectures
+- [donnemartin/system-design-primer](https://github.com/donnemartin/system-design-primer) — The classic index of topics plus worked interview solutions
+- [ashishps1/awesome-system-design-resources](https://github.com/ashishps1/awesome-system-design-resources) — Curated free articles on every concept and a long list of interview problems
+- [karanpratapsingh/system-design](https://github.com/karanpratapsingh/system-design) — A five-chapter course from networking to case studies
+- [binhnguyennus/awesome-scalability](https://github.com/binhnguyennus/awesome-scalability) — Real engineering articles on how large companies scale
+
+</Reading>

@@ -1,0 +1,618 @@
+---
+title: "AI Image Generation Service (Midjourney)"
+kind: case
+number: 56
+level: hard
+module: cases-hard
+summary: "Turn prompts into images on a fleet of GPUs: estimates in GPU-seconds, an async job API, fast and relax queues, fair batching, live previews, safety checks and reproducible seeds."
+---
+
+An image generation service looks like a web app with a model behind it. It is really a **GPU scheduling problem** wearing a web app. Every job costs seconds of time on hardware that is expensive, scarce and slow to scale, and users arrive in bursts. The interesting decisions are all about that scarce resource: which job runs next, which jobs share a GPU, who waits when demand exceeds supply, and how to stop spending GPU time on prompts and images you will refuse to deliver.
+
+<Outcomes>
+
+- Size the fleet in GPU-seconds, and see why a "relax" tier lets you buy for the average instead of the peak.
+- Design an asynchronous job API with progress pushed to the client.
+- Write a scheduler that gives paid work priority, shares the GPU fairly between users and batches compatible jobs.
+- Model the job lifecycle, including workers that die mid-job.
+- Place safety checks where they save the most GPU time, and make results reproducible with seeds and pinned model versions.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Submit a prompt with options (aspect ratio, model version, optional seed) and receive a grid of **4 images**.
+- Upscale one image of a grid, or generate variations of it.
+- Watch progress with low-resolution previews while the job runs.
+- A personal gallery of past jobs; share an image by link.
+- Two speeds: **fast** (paid GPU time, served first) and **relax** (runs when capacity is idle).
+
+</div>
+<div>
+
+#### Non-functional
+
+- A job needs seconds to a minute of GPU time; fast jobs should finish in about **15 s at p95** when the fleet is not saturated.
+- Fair: one user with 200 queued jobs must not block everyone else.
+- Unsafe prompts are refused before they cost GPU time; unsafe images are never delivered.
+- The same seed, prompt, parameters and model version give the same image.
+
+</div>
+</Columns>
+
+Out of scope, and worth saying so: training or fine-tuning models, the prompt-writing UI, billing beyond a balance of fast GPU time, and video generation.
+
+## 2. Estimates
+
+Two assumptions drive everything: **10 million jobs a day**, and about **10 GPU-seconds per job** (four 1024×1024 images, about 30 denoising steps, on one current data-centre GPU). Both are assumptions to state out loud, not facts about any product.
+
+```text title="Back of the envelope"
+Jobs      10 M jobs / day ÷ 86,400 s                     ≈ 116 /s     (peak ×3 ≈ 350 /s)
+GPU time  116 jobs/s × 10 GPU-seconds                    ≈ 1,160 GPUs busy, on average
+Fleet     1,160 ÷ 0.8 target utilisation                 ≈ 1,450 GPUs
+          peak, if every job were fast: 350 × 10 ÷ 0.8   ≈ 4,300 GPUs
+Cost      1,450 GPUs × 24 h × $2 per GPU-hour (assumed)  ≈ $70,000 / day
+Images    10 M × 4 images × ~1 MB (PNG)                  = 40 TB / day ≈ 15 PB / year
+Previews  6 per job × 4 images × ~15 KB × 116 jobs/s     ≈ 42 MB/s of WebP out
+Metadata  10 M job rows × ~1 KB                          ≈ 10 GB / day
+```
+
+Three conclusions shape the design:
+
+1. **The GPU is the system.** The web tier, database and storage are ordinary. Every design choice that saves GPU-seconds (batching, refusing bad prompts early, fewer steps, not repeating work after a crash) saves real money.
+2. **Peak versus average is a factor of three, and GPUs cannot be bought for an afternoon.** Cloud GPU capacity is often reserved in advance and slow to obtain. The relax tier is the lever: if relax jobs soak up idle capacity and wait during peaks, the fleet can be sized near the average (about 1,450 GPUs) rather than the peak (about 4,300).
+3. **Storage grows by petabytes a year.** Images go to object storage behind a CDN, galleries show small WebP thumbnails, and old full-size images move to cheaper storage classes.
+
+## 3. API
+
+Generation takes seconds, so the API is **asynchronous**: accept the job, return its address, and push progress. Holding an HTTP request open for 15 seconds per job would tie up connections and break on every flaky mobile network.
+
+```wire http label="POST https://api.imagegen.example/v1/jobs" dir="client → server" title="Submitting a job"
+POST /v1/jobs HTTP/1.1  # Versioned, plural resource
+Host: api.imagegen.example  # The API host
+Authorization: Bearer sk_live_…  # Who pays, and which tier
+Idempotency-Key: 4f0c9e2a-61d7-4b8e-9a35-0c2f7d1e8b66  # A retried POST must not run (and bill) twice
+Content-Type: application/json  # How to read the body
+Content-Length: 87  # ^
+  # Empty line: headers end
+{"prompt":"a lighthouse on a cliff at dusk, oil painting","aspect":"3:2","mode":"fast"}  # Exactly 87 bytes
+```
+
+```wire http label="Response" dir="server → client" title="202 Accepted: queued, not done"
+HTTP/1.1 202 Accepted  # Accepted for processing; the result comes later
+Location: https://api.imagegen.example/v1/jobs/job_7Hk2Qm  # Poll here if the push channel drops
+Content-Type: application/json  # How to read the body
+Content-Length: 84  # ^
+  # Empty line: headers end
+{"id":"job_7Hk2Qm","status":"queued","mode":"fast","seed":1830411727,"model":"v6.1"}  # Exactly 84 bytes
+```
+
+The response already contains the **seed** and the **exact model version**, even though the user chose neither. The server picks them at submission time and stores them, which is what makes the job reproducible later.
+
+Progress travels over one WebSocket per signed-in client, which carries updates for all of that user's jobs (people often run several at once) and lets the client send a cancel without a new request:
+
+```wire label="wss://api.imagegen.example/v1/stream" dir="server → client" title="Progress frames on the user's WebSocket"
+{"type":"queued","job":"job_7Hk2Qm","position":14,"etaSeconds":9}  # When queued, and when the position changes
+{"type":"progress","job":"job_7Hk2Qm","step":10,"of":30,  # Every few steps
+ "preview":"https://cdn.imagegen.example/p/7Hk2Qm-10.webp"}  # ^
+{"type":"done","job":"job_7Hk2Qm",  # Only after the output safety check
+ "images":["https://cdn.imagegen.example/i/7Hk2Qm-0.png","…"]}  # ^
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/jobs` | Submit a prompt (`aspect`, `mode`, optional `seed`, `model`) | `202` | `400` bad options, `422` prompt refused by policy, `429` too many jobs in flight |
+| `GET /v1/jobs/{id}` | Status, parameters, image URLs | `200` | `404` |
+| `DELETE /v1/jobs/{id}` | Cancel a queued or running job | `202` | `409` already finished |
+| `POST /v1/jobs/{id}/upscale` | Upscale image `index` of a grid (a new job) | `202` | `404`, `409` parent not finished |
+| `POST /v1/jobs/{id}/variations` | Vary image `index` (a new job) | `202` | `404`, `409` parent not finished |
+| `GET /v1/stream` | WebSocket for progress | `101` | `401` |
+| `GET /v1/users/me/jobs?cursor=` | The gallery, newest first | `200` | `401` |
+
+When a user runs out of fast GPU time, a friendlier answer than an error is to accept the job in relax mode and say so in the response (`"mode":"relax"`).
+
+## 4. Data model
+
+The relational database holds the source of truth for jobs; the queues hold only IDs and are rebuilt from it after a crash. Image bytes never touch the database.
+
+```sql title="schema.sql"
+CREATE TABLE jobs (
+  id            text        PRIMARY KEY,        -- 'job_7Hk2Qm', time-sortable (ULID-style)
+  user_id       bigint      NOT NULL,
+  parent_id     text        REFERENCES jobs(id),-- set for upscales and variations
+  kind          text        NOT NULL CHECK (kind IN ('generate', 'upscale', 'vary')),
+  prompt        text        NOT NULL,
+  params        jsonb       NOT NULL,           -- aspect, steps, guidance, sampler, strength
+  model_version text        NOT NULL,           -- 'v6.1': never an alias such as 'latest'
+  seed          bigint      NOT NULL,           -- chosen by the server when the user gave none
+  mode          text        NOT NULL CHECK (mode IN ('fast', 'relax')),
+  status        text        NOT NULL DEFAULT 'queued',
+  attempts      smallint    NOT NULL DEFAULT 0, -- worker crashes and retries
+  gpu_ms        integer,                        -- this job's share of its batch's GPU time
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  finished_at   timestamptz
+);
+-- The gallery: one user's jobs, newest first. The scheduler never reads this index.
+CREATE INDEX jobs_user_created ON jobs (user_id, created_at DESC);
+-- Rebuild the queues after a scheduler restart.
+CREATE INDEX jobs_queued ON jobs (mode, created_at) WHERE status = 'queued';
+
+CREATE TABLE images (
+  job_id     text     NOT NULL REFERENCES jobs(id),
+  idx        smallint NOT NULL,                 -- 0–3 in the grid
+  object_key text     NOT NULL,                 -- 'i/2026/12/12/7Hk2Qm-0.png' in object storage
+  width      integer  NOT NULL,
+  height     integer  NOT NULL,
+  safety     text     NOT NULL,                 -- 'ok' or 'blocked': blocked images get no URL
+  PRIMARY KEY (job_id, idx)
+);
+
+CREATE TABLE gpu_balance (
+  user_id        bigint      PRIMARY KEY,
+  fast_ms_left   bigint      NOT NULL,          -- refilled each billing period
+  period_ends_at timestamptz NOT NULL
+);
+```
+
+Every read on the hot path is by primary key (`jobs.id`) or by one user's recent jobs, which the composite index serves directly. At 10 GB of metadata a day the jobs table outgrows one machine within a year or two; partitioning by `created_at` month keeps recent rows small and lets old months move to cheaper storage, and sharding by `user_id` works because no query spans users.
+
+Charging fast time is a conditional update, so two jobs finishing together cannot both spend the last seconds of a balance:
+
+```sql title="Charge a finished job its share of the batch"
+UPDATE gpu_balance
+SET fast_ms_left = fast_ms_left - $2          -- batch GPU time ÷ jobs in the batch
+WHERE user_id = $1 AND fast_ms_left >= $2
+RETURNING fast_ms_left;                       -- no row: balance exhausted, later jobs go to relax
+```
+
+## 5. Architecture
+
+```arch title="Image generation: the job path and the progress path"
+direction down
+user: Web or app client [browser]
+api: Job API × N [server] (stateless)
+safety: Prompt safety [firewall] (classifier + blocklist)
+db: Jobs DB [db] (source of truth)
+sched: Scheduler [service] (fast and relax queues)
+gpu: GPU workers × N [ai] (diffusion)
+hub: Progress hub [chat] (WebSocket)
+store: Object storage + CDN [storage]
+user => api: POST /v1/jobs
+api -> safety: check
+api -> db: insert
+api -> sched: enqueue {main}
+sched -> gpu: batch {main}
+gpu ~> hub: previews
+hub ~> user: progress
+gpu -> store: images
+gpu -> db: done
+```
+
+The API servers are stateless and cheap. The scheduler owns the queues and hands out **leases**: a worker that takes a batch must heartbeat, or the batch goes back into the queue. GPU workers keep one model loaded in GPU memory, pull work, stream previews to the progress hub and write finished images to object storage. Clients download images from the CDN, never from the workers.
+
+Press Play to follow one job:
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,190,"client"],["api","Job API",260,190,"svc"],["mod","Prompt safety",260,50,"svc"],["q","Queues: fast / relax",460,190,"queue"],["w","GPU workers (diffusion)",670,190,"svc"],["s3","Image storage + CDN",670,50,"cdn"],["ws","Progress (WebSocket)",460,340,"lb"]],"scenarios":[{"name":"Generate","steps":[["u","api","prompt",""],["api","mod","check prompt","Reject disallowed content before spending GPU time."],["api","q","enqueue (fast mode)","Fast mode uses paid GPU minutes; relax mode waits for idle capacity."],["q","w","job","Workers batch similar jobs (same model and size) to use the GPU fully."],["w","ws","preview every few steps","Diffusion runs ~30 denoising steps; low-res previews stream back.","async"],["ws","u","progress 40%…","","async"],["w","s3","final images + output safety check",""],["s3","u","CDN URLs","","ok"]]}]}} />
+
+### One fast job, step by step
+
+```sequence title="Submit, lease, denoise, deliver"
+C: Client [browser]
+A: Job API + hub [server]
+S: Scheduler [service]
+G: GPU worker [ai]
+C -> A: POST /v1/jobs
+note over A: prompt check, insert row
+A -> S: enqueue (fast)
+A --> C: 202 Accepted {ok}
+G -> S: lease (v6.1 loaded)
+S --> G: batch of 4 jobs, 60 s lease
+loop every 5 of 30 steps
+G ~> A: preview
+G -> S: heartbeat
+A ~> C: progress frame
+end
+note over G: decode, safety check, upload
+G -> S: complete (GPU 9.4 s)
+S ~> A: job done
+A ~> C: done + image URLs {ok}
+```
+
+Where the 15 seconds go, as an illustrative budget rather than a measurement:
+
+```timeline title="One fast job when the fleet is busy but not saturated" unit="ms"
+API + prompt check | 0-60 cpu
+Queue wait | 60-2060 idle "waiting for a free GPU"
+Denoising (GPU) | 2060-11060 cpu "30 steps × ~300 ms"
+Previews | 3560-3620 send, 5060-5120 send, 6560-6620 send, 8060-8120 send, 9560-9620 send
+Decode + safety | 11060-11760 cpu "0.7 s"
+Upload + notify | 11760-12160 io
+mark 15000 "p95 target" {warn}
+```
+
+The denoising steps dominate and are fixed by the model. The only large variable is **queue wait**, which is why scheduling is where the design effort goes.
+
+## 6. Scheduling: priority, fairness and batching
+
+Three goals pull against each other. Paid fast work should run first. No single user should hog the fleet. And the GPU should run **batches** of compatible jobs, because one forward pass over several images uses the hardware better than several passes over one image each. "Compatible" means the same model and the same resolution: a batch is one tensor, so its images must have the same shape and go through the same weights.
+
+<Compare left="One FIFO queue" right="Queues per mode, round-robin per user">
+<div>
+
+- Simple, and strictly first come, first served.
+- A user who submits 200 jobs puts everyone else behind them.
+- Paid fast work waits behind free relax work.
+- Batching only happens when neighbours in the queue happen to match.
+
+</div>
+<div>
+
+- Fast work is served first; relax work runs on what is left, with a guaranteed small share so it never starves.
+- Inside a mode, each user gets one job per round, so a big backlog only delays its owner.
+- The batch is filled by scanning all users for jobs with the head job's model and size.
+- More state, but every decision is a few list operations.
+
+</div>
+</Compare>
+
+Diffusion makes this easier than it sounds, for one reason: **a job's cost is known before it starts.** Steps times pixels decides it, and every image in a batch runs the same number of steps, so a batch finishes all at once. (Text generation is different: answers end at unpredictable lengths, which is why LLM servers use continuous batching; see the [LLM inference platform](/system-design/cases/llm-platform/) case.) Known costs also make honest ETAs possible: queue position times average batch time divided by free workers.
+
+Here is the scheduler. Each mode has a ring of per-user queues. A free worker asks for a batch; the scheduler picks the mode, takes the key (model and size) of the first user's oldest job, then makes passes over the ring taking **at most one job per user per pass** until the batch is full. Users who were served move to the back of the ring.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="scheduler.js"
+// One scheduler per GPU pool. Workers call nextBatch() when they are free.
+export class Scheduler {
+  constructor({ maxBatch = 4, relaxEvery = 10 } = {}) {
+    this.maxBatch = maxBatch;
+    this.relaxEvery = relaxEvery;           // anti-starvation: every Nth batch looks at relax first
+    this.rings = { fast: [], relax: [] };   // per mode: [{ user, jobs: [...] }] in round-robin order
+    this.batches = 0;
+  }
+
+  submit(job) {                            // job: { id, user, mode, model, size }
+    const ring = this.rings[job.mode];
+    let q = ring.find((r) => r.user === job.user);
+    if (!q) ring.push((q = { user: job.user, jobs: [] }));
+    q.jobs.push(job);
+  }
+
+  nextBatch() {
+    this.batches++;
+    const order = this.batches % this.relaxEvery === 0 ? ['relax', 'fast'] : ['fast', 'relax'];
+    for (const mode of order) {
+      let ring = this.rings[mode];
+      if (ring.length === 0) continue;
+      const head = ring[0].jobs[0];
+      const key = `${head.model}@${head.size}`;     // one batch = one model, one resolution
+      const batch = [];
+      while (batch.length < this.maxBatch) {
+        const served = [], rest = [];
+        for (const q of ring) {                     // one pass: at most one job per user
+          const i = batch.length < this.maxBatch
+            ? q.jobs.findIndex((j) => `${j.model}@${j.size}` === key) : -1;
+          if (i >= 0) { batch.push(q.jobs.splice(i, 1)[0]); served.push(q); }
+          else rest.push(q);
+        }
+        ring = [...rest, ...served.filter((q) => q.jobs.length)];  // served users go to the back
+        if (served.length === 0) break;
+      }
+      this.rings[mode] = ring;
+      return { mode, key, jobs: batch.map((j) => j.id) };
+    }
+    return null;                                    // nothing queued: the GPU idles
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="scheduler.py"
+from dataclasses import dataclass, field
+
+@dataclass
+class UserQueue:
+    user: str
+    jobs: list = field(default_factory=list)
+
+class Scheduler:
+    """One scheduler per GPU pool. Workers call next_batch() when they are free."""
+
+    def __init__(self, max_batch=4, relax_every=10):
+        self.max_batch = max_batch
+        self.relax_every = relax_every            # anti-starvation: every Nth batch looks at relax first
+        self.rings = {"fast": [], "relax": []}    # per mode: UserQueues in round-robin order
+        self.batches = 0
+
+    def submit(self, job):                        # job: dict with id, user, mode, model, size
+        ring = self.rings[job["mode"]]
+        q = next((q for q in ring if q.user == job["user"]), None)
+        if q is None:
+            q = UserQueue(job["user"])
+            ring.append(q)
+        q.jobs.append(job)
+
+    def next_batch(self):
+        self.batches += 1
+        order = ["relax", "fast"] if self.batches % self.relax_every == 0 else ["fast", "relax"]
+        for mode in order:
+            ring = self.rings[mode]
+            if not ring:
+                continue
+            head = ring[0].jobs[0]
+            key = (head["model"], head["size"])   # one batch = one model, one resolution
+            batch = []
+            while len(batch) < self.max_batch:
+                served, rest = [], []
+                for q in ring:                    # one pass: at most one job per user
+                    i = next((i for i, j in enumerate(q.jobs)
+                              if (j["model"], j["size"]) == key), None)
+                    if i is not None and len(batch) < self.max_batch:
+                        batch.append(q.jobs.pop(i))
+                        served.append(q)
+                    else:
+                        rest.append(q)
+                ring = rest + [q for q in served if q.jobs]   # served users go to the back
+                if not served:
+                    break
+            self.rings[mode] = ring
+            return mode, key, [j["id"] for j in batch]
+        return None                               # nothing queued: the GPU idles
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="scheduler.go"
+package sched
+
+type Job struct{ ID, User, Mode, Model, Size string }
+
+type userQueue struct {
+	user string
+	jobs []Job
+}
+
+type Batch struct {
+	Mode, Key string
+	Jobs      []string
+}
+
+// One Scheduler per GPU pool. Workers call NextBatch when they are free.
+// Not safe for concurrent use: guard it with a mutex or run it in one goroutine.
+type Scheduler struct {
+	MaxBatch, RelaxEvery int // RelaxEvery: every Nth batch looks at relax first
+	rings                map[string][]*userQueue
+	batches              int
+}
+
+func New(maxBatch, relaxEvery int) *Scheduler {
+	return &Scheduler{MaxBatch: maxBatch, RelaxEvery: relaxEvery,
+		rings: map[string][]*userQueue{"fast": nil, "relax": nil}}
+}
+
+func (s *Scheduler) Submit(j Job) {
+	for _, q := range s.rings[j.Mode] {
+		if q.user == j.User {
+			q.jobs = append(q.jobs, j)
+			return
+		}
+	}
+	s.rings[j.Mode] = append(s.rings[j.Mode], &userQueue{user: j.User, jobs: []Job{j}})
+}
+
+func key(j Job) string { return j.Model + "@" + j.Size } // one batch = one model, one resolution
+
+func (s *Scheduler) NextBatch() (Batch, bool) {
+	s.batches++
+	order := []string{"fast", "relax"}
+	if s.batches%s.RelaxEvery == 0 {
+		order = []string{"relax", "fast"}
+	}
+	for _, mode := range order {
+		ring := s.rings[mode]
+		if len(ring) == 0 {
+			continue
+		}
+		k := key(ring[0].jobs[0])
+		var batch []string
+		for len(batch) < s.MaxBatch {
+			var served, rest []*userQueue
+			for _, q := range ring { // one pass: at most one job per user
+				i := -1
+				if len(batch) < s.MaxBatch {
+					for n, j := range q.jobs {
+						if key(j) == k {
+							i = n
+							break
+						}
+					}
+				}
+				if i < 0 {
+					rest = append(rest, q)
+					continue
+				}
+				batch = append(batch, q.jobs[i].ID)
+				q.jobs = append(q.jobs[:i], q.jobs[i+1:]...)
+				served = append(served, q)
+			}
+			ring = rest
+			for _, q := range served { // served users go to the back
+				if len(q.jobs) > 0 {
+					ring = append(ring, q)
+				}
+			}
+			if len(served) == 0 {
+				break
+			}
+		}
+		s.rings[mode] = ring
+		return Batch{Mode: mode, Key: k, Jobs: batch}, true
+	}
+	return Batch{}, false // nothing queued: the GPU idles
+}
+```
+
+</Tab>
+</Tabs>
+
+A run with `maxBatch` 4 and `relaxEvery` 3 (so the example shows the anti-starvation rule; 10 or more is typical). Alice queues six fast jobs at 1024×1024, Bob two, Carol one at 1536×640, and Dave one relax job:
+
+```text title="Output of the Node.js version"
+fast v6@1024x1024 a1 b1 a2 b2
+fast v6@1536x640 c1
+relax v6@1024x1024 d1
+fast v6@1024x1024 a3 a4 a5 a6
+```
+
+Bob is not stuck behind Alice's backlog, Carol's odd size runs second instead of last, and Dave's relax job gets the third batch even though fast work is still waiting. The cost is visible too: Carol's batch has one job in it. Production schedulers trade a little latency for fuller batches by **waiting a few tens of milliseconds** for a compatible job before launching a small batch, and they start from the model the free worker **already has loaded**, because loading gigabytes of weights into GPU memory takes seconds or more. A heavier weighting (paid users get two turns per round) is a small change: give each queue a weight and let it be served that many times per pass, as deficit round robin does.
+
+### Preempt relax jobs, or just stop starting them?
+
+Preempting a running relax job throws away the steps already done. With jobs of about 10 seconds, the cheaper policy is usually to **stop starting** relax work when fast work is waiting; a fast job then waits at most one batch duration. Preemption pays off only for long jobs (big upscales, video), where workers can save the current latents at a step boundary and resume later.
+
+### When the queue grows
+
+Admission control beats timeouts. Show the ETA in the queue frame, cap jobs in flight per user (the `429`), pause relax mode entirely, and autoscale on **queue depth times expected GPU time**, not on GPU utilisation, which sits near 100% whether the queue holds ten jobs or ten thousand. Keep a warm pool of workers with weights already loaded: a new GPU machine is useless until its model is in memory.
+
+## 7. Deep dives
+
+### A job's lifecycle
+
+```state title="A job's life"
+direction down
+s: start [start]
+queued: Queued
+running: Running {accent}
+check: Safety check
+done: Succeeded {ok}
+blocked: Blocked {err}
+failed: Failed {err}
+cancelled: Cancelled
+s -> queued
+queued -> running: leased
+running -> queued: lease expired
+running -> check: decoded
+check -> done: safe
+check -> blocked: unsafe
+running -> failed: 3rd error
+queued -> cancelled: cancel
+running -> cancelled: cancel
+```
+
+A worker that crashes or loses its network stops heartbeating; when the lease expires the scheduler puts the batch back in the queue and increments `attempts`. Re-running is safe because generation is a function of the stored inputs: the second run produces the same images (or near-identical ones on a different GPU type), and storage keys are derived from the job ID, so a late upload from the "dead" worker overwrites the same objects instead of adding new ones. After three attempts the job fails, the user is not charged, and the job is flagged, because a job that kills workers repeatedly is often a bug or an attack.
+
+### Progress previews
+
+A diffusion model refines a noisy latent over about 30 steps. Every few steps the worker decodes the current latent at low resolution (cheap compared with a step), encodes a small WebP and sends it to the progress hub, which forwards it on the user's WebSocket. Previews are **fire-and-forget**: if the hub is slow, the worker drops the preview rather than waiting, and nothing is stored durably. One subtlety: a preview is an image too. Either keep previews small and blurred, or run the output classifier on them, or a preview can show what the final check would have blocked.
+
+### Safety on both sides of the GPU
+
+- **Before the queue:** a text classifier and blocklist on the prompt. It runs on CPUs in milliseconds and saves about 10 GPU-seconds per refused job. Refuse with `422` and a policy category, never the classifier's internals.
+- **After decoding, before any URL exists:** an image classifier on each output. Blocked images are kept for audit but never get a public URL.
+- **Fail closed.** If the image classifier is down, finished images wait in "pending review" instead of being delivered unchecked.
+- **Rate-limit and watch accounts** that keep hitting the filters; see the [rate limiter](/system-design/cases/rate-limiter-service/) case.
+
+### Reproducibility
+
+The image is a function of prompt, parameters, seed and model weights. Store all of them, and store the **exact model version**, never an alias: if `latest` moves, last month's seed gives a different picture. Inside a batch, give **each job its own random generator** seeded with its own seed; a single generator for the whole batch would make a job's image depend on which other jobs shared its batch. Even then, results are reproducible on the same hardware and software stack, not bit-for-bit across different GPU types or library versions, because floating-point kernels can differ. Say so in the product: "same seed, same model version, same result" is the promise you can keep.
+
+Variations and upscales are new jobs that point at their parent with `parent_id`. A variation reuses the prompt with a perturbed seed or starts from the parent image with a strength setting; an upscale runs a separate upscaling model on one image of the grid. Both inherit the parent's model version unless the user picks another.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| GPU worker dies mid-batch | Up to 4 jobs stall | Lease with heartbeats; on expiry re-queue with `attempts + 1`; deterministic re-run |
+| New worker cannot load the model | Capacity looks available but is not | Readiness check before taking leases; weights pre-staged on local NVMe |
+| Peak demand exceeds the fleet | Fast-mode waits grow | ETA in the queue frame, pause relax, per-user caps, autoscale on GPU-seconds queued |
+| Scheduler restarts | Queues lost from memory | Rebuild from `status = 'queued'` rows; in-flight leases are re-issued on expiry |
+| Output classifier down | Images cannot be released | Fail closed: hold as pending review, alert |
+| Progress hub or WebSocket drops | Spinner without previews | Client reconnects and reads `GET /v1/jobs/{id}`; previews are best effort |
+| Object storage slow | Jobs finish late | Hand uploads to a separate uploader so the GPU takes the next batch; retries with the same key |
+| One user floods the queue | Others wait | Round-robin per user, per-user in-flight cap, rate limits |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Convert the load into GPU-seconds first: "116 jobs a second at 10 GPU-seconds each is about 1,200 busy GPUs, so this is a scheduling problem on an expensive fleet." Then go deep on the scheduler: separate fast and relax queues, round-robin per user for fairness, batches keyed by model and resolution, leases with heartbeats for crashes. Interviewers listen for the async API (no 15-second HTTP requests), safety checks placed before the GPU, and the seed plus pinned model version for reproducibility.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A free user has queued 200 relax jobs. A paying user submits one fast job. All jobs sit in a single FIFO queue. What happens, and what is the fix?" options={["The fast job runs first because it is smaller", "The fast job waits behind all 200 relax jobs; fix it with separate queues per mode and round-robin per user", "The GPU batches all 201 jobs together, so nobody waits", "Nothing: FIFO is already fair"]} answer={1}>
+
+A FIFO queue knows nothing about tiers or users, so the fast job waits for everything ahead of it. Separate queues give fast work priority (with a small guaranteed share for relax so it never starves), and round-robin per user inside each mode means a big backlog only delays its owner.
+
+</MCQ>
+
+<MCQ q="A user reruns last month's prompt with the same seed and gets a noticeably different image. What is the most likely cause?" options={["The seed was stored as a 32-bit integer", "The job ran on a different worker in the same pool", "The job stored a model alias such as latest, which now points to a newer model", "The CDN cached an old image"]} answer={2}>
+
+The weights are part of the function that turns a seed into an image. Storing an alias instead of the exact version means the same seed now runs through different weights. Workers of the same type with the same software produce the same result; across GPU types small numerical differences are possible, but nothing like a different model.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the fleet size from &quot;10 million jobs a day at about 10 GPU-seconds each&quot;.">
+
+10 M ÷ 86,400 s ≈ 116 jobs per second. Each needs 10 GPU-seconds, so about 1,160 GPUs are busy on average. At 80% target utilisation that is about 1,450 GPUs. Serving a 3× peak entirely in fast mode would need about 4,300, which is why relax mode, which waits for idle capacity, is worth so much.
+
+</Question>
+
+<Question q="Why can a batch only contain jobs with the same model and resolution?">
+
+A batch is one forward pass over one tensor through one set of weights. Images of different sizes have different tensor shapes, and different models have different weights, so they cannot share the pass.
+
+</Question>
+
+<Question q="Why is the API asynchronous instead of one long POST that returns the images?">
+
+A job takes seconds to a minute and may wait in a queue first. Holding an HTTP request open that long ties up connections, breaks on flaky networks, and gives no way to show progress or cancel. `202 Accepted` plus a push channel (and polling as a fallback) handles all of that.
+
+</Question>
+
+<Question q="A worker crashes halfway through a batch. How does the system recover without double-charging or losing jobs?">
+
+The worker's lease expires because heartbeats stop. The scheduler re-queues the batch and increments `attempts`. Generation is repeatable from the stored inputs and storage keys come from the job ID, so a re-run overwrites the same objects instead of creating duplicates. Charging happens only when a job completes, so the failed attempt is not billed.
+
+</Question>
+
+<Question q="Where should safety checks run, and why both places?">
+
+On the prompt before the job is queued, because it is cheap and saves the GPU-seconds of a job you would refuse anyway. On every output image before it gets a URL, because a harmless-looking prompt can still produce an unsafe image. Previews need the same care, or they leak what the final check would block.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Size the system in GPU-seconds: jobs per second times seconds per job is the fleet.
+- Relax mode lets you buy GPUs for the average and absorb the peak with waiting instead of hardware.
+- Async API: `202` plus a push channel, with `GET /v1/jobs/{id}` as the fallback.
+- Schedule with queues per mode, round-robin per user, and batches keyed by model and resolution.
+- Leases with heartbeats make worker crashes a re-queue, and determinism makes the re-run safe.
+- Check prompts before the GPU and images before any URL exists; fail closed.
+- Store the seed and the exact model version, and seed each job's generator separately inside a batch.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Ho, Jain and Abbeel: Denoising Diffusion Probabilistic Models (2020)](https://arxiv.org/abs/2006.11239): the step-by-step denoising process this service schedules.
+- [Rombach et al.: High-Resolution Image Synthesis with Latent Diffusion Models (2022)](https://arxiv.org/abs/2112.10752): running diffusion in a compressed latent space, then decoding, which is why previews are cheap.
+- [PyTorch: Reproducibility](https://pytorch.org/docs/stable/notes/randomness.html): seeds, deterministic algorithms, and why results can differ across platforms and releases.
+- [Deficit round robin](https://en.wikipedia.org/wiki/Deficit_round_robin): weighted fair sharing between queues, the next step beyond plain round-robin.
+
+</Reading>

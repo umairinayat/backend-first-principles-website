@@ -1,0 +1,585 @@
+---
+title: "AI Code Completion (GitHub Copilot)"
+kind: case
+number: 55
+level: hard
+module: cases-hard
+summary: "Suggest code as developers type, in about 300 milliseconds: a latency budget, fill-in-the-middle prompts built from open files, cancellation, GPU serving with prefix caching, output filters and privacy by default."
+---
+
+Inline code completion is a strange workload. Every pause in typing is a request; most of those requests are thrown away because the developer kept typing; and a suggestion that arrives half a second late is worse than none, because the developer has already moved on. The model matters, but the system around it decides whether the product feels like magic or like lag: how the prompt is built from what the editor knows, how stale requests are killed, how GPUs are kept busy with requests that still matter, and how customer code is kept out of places it should not go.
+
+<Outcomes>
+
+- Size the request rate, token volume and GPU fleet from a few stated assumptions.
+- Write a latency budget for one suggestion and name the technique that buys each millisecond.
+- Build a fill-in-the-middle prompt from the cursor position and the most relevant snippets of other open files, under a token budget.
+- Cancel stale requests end to end, from the editor to the GPU.
+- Keep customer code private: no retention by default, content exclusions, secret and public-code filters.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Show a grey "ghost text" suggestion at the cursor; Tab accepts it.
+- Single-line and multi-line suggestions (finish a statement, a block, a function).
+- Use context: the code before and after the cursor, other open files, imports.
+- Organisation admins can turn features off and exclude paths from ever being sent.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Latency:** a suggestion within about 300 ms of the last keystroke, or it is useless.
+- **Volume:** a request at nearly every pause in typing, from every active developer.
+- **Privacy:** one customer's code never reaches another; by default, prompts are not stored.
+- **Cost:** GPU time is the bill, so wasted generations must be cut short.
+
+</div>
+</Columns>
+
+Out of scope: training the model, chat and agent features (they reuse much of this, with looser latency; see the [RAG assistant case](/system-design/cases/rag-assistant/)), and code review.
+
+## 2. Estimates
+
+Assumptions, all to be replaced by measurements: **1 million developers online at the peak hour**, **half of them typing** at any moment, **one request per 5 seconds of typing** after debouncing. Prompts are about **2,000 tokens**; suggestions about **50 tokens**.
+
+```text title="Back of the envelope (assumptions, rounded)"
+Requests    1 M devs × 50% typing ÷ 5 s             = 100,000 /s at peak
+Prefill     100 k/s × 2,000 prompt tokens            = 200 M tokens /s to read
+Decode      100 k/s × 50 output tokens               = 5 M tokens /s to generate (before cancellations)
+Ingress     2,000 tokens × ~4 bytes ≈ 8 KB per request → 800 MB/s ≈ 6.4 Gbit/s
+GPUs        if one replica serves ~200 completions/s (measure it!) → ~500 replicas at peak
+Telemetry   100 k/s × ~200 B events                  = 20 MB/s, and no code in it
+```
+
+What the numbers say:
+
+1. **Reading the prompt dominates.** 200 million prompt tokens a second against 5 million generated: prefill, not decode, is most of the GPU work. Anything that avoids re-reading the same prompt (prefix caching) or shortens it pays off directly.
+2. **Consecutive prompts are nearly identical.** Between two pauses a developer adds a few characters; the other 1,990 tokens are the same. Routing a developer's requests to the same replica lets it reuse the attention state it already computed.
+3. **Waste is the enemy.** Many requests are overtaken by more typing before they finish. If they are not cancelled on the GPU, the fleet spends a large share of its time generating text nobody will see.
+
+## 3. API
+
+The editor plugin talks to a regional edge over one long-lived HTTP/2 connection: no TCP or TLS handshake per request, and each request is a cheap new stream on the connection. The plugin builds the prompt itself, because only the editor knows which files are open:
+
+```wire http label="HTTP/2 stream 3 on a warm connection" dir="IDE → edge" title="A completion request"
+:method: POST  # HTTP/2 has pseudo-headers instead of a request line
+:path: /v1/completions  # ^
+:authority: api.complete.example  # ^
+authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Short-lived token: user and organisation
+content-type: application/json  # How to read the body
+content-length: 201  # ^
+  # Empty line: in HTTP/2 the body travels in DATA frames
+{"lang":"typescript","path":"src/checkout.ts","maxTokens":64,  # Language and path pick filters and limits
+ "prefix":"function checkout(cart: Cart, taxRate: number) {\n  const total = c",  # Code before the cursor (truncated from the top)
+ "suffix":";\n  return charge(total);\n}","stop":["\n\n"]}  # Code after the cursor; stop at a blank line. 201 bytes in all
+```
+
+```wire http label="Response" dir="edge → IDE" title="One suggestion, already filtered"
+:status: 200  # A suggestion survived the filters
+content-type: application/json  # How to read the body
+content-length: 67  # ^
+  # Empty line: headers end
+{"id":"cmpl_8f2a","text":"artTotal(cart, taxRate)","finish":"stop"}  # Exactly 67 bytes; the id ties later telemetry to it
+```
+
+The real prompt also carries snippets from other files (section 6); they are left out here to keep the example readable. Longer, multi-line suggestions can stream as server-sent events so the first line shows sooner.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/completions` | One suggestion for the cursor | `200` | `204` nothing worth showing, `403` disabled by organisation policy, `413` prompt over the limit, `429` |
+| `GET /v1/policy` | Organisation settings: excluded paths, filters | `200` | `401` |
+| `POST /v1/telemetry` | Batched shown / accepted / rejected events | `202` | `400` |
+
+Cancellation has no endpoint: the plugin resets the HTTP/2 stream (an `RST_STREAM` frame with the `CANCEL` code), and the edge propagates that to the model server.
+
+## 4. Data model
+
+The most important storage decision is what **not** to store. By default the system keeps neither prompts nor suggestions; they live in memory for the length of one request. What does get stored is small:
+
+```sql title="policy.sql (PostgreSQL), read through a per-region cache"
+CREATE TABLE org_policy (
+  org_id             bigint  PRIMARY KEY,
+  completions_on     boolean NOT NULL DEFAULT true,
+  block_public_code  boolean NOT NULL DEFAULT true,   -- suppress suggestions that match public code
+  retain_prompts     boolean NOT NULL DEFAULT false,  -- off: prompts are discarded after the request
+  excluded_paths     text[]  NOT NULL DEFAULT '{}',   -- globs such as 'secrets/**', never sent as context
+  updated_at         timestamptz NOT NULL DEFAULT now()
+);
+```
+
+```sql title="completion_events (ClickHouse): telemetry without code"
+CREATE TABLE completion_events
+(
+    ts          DateTime64(3),
+    org_id      UInt64,
+    user_hash   FixedString(16),         -- pseudonymous
+    request_id  UUID,
+    event       Enum8('shown' = 1, 'accepted' = 2, 'rejected' = 3, 'cancelled' = 4),
+    lang        LowCardinality(String),
+    model       LowCardinality(String),  -- for A/B comparisons between model versions
+    latency_ms  UInt32,
+    chars       UInt32                   -- the suggestion's length, never its text
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (org_id, ts);
+```
+
+Policy is read on every request but changes rarely, so the edge caches it per organisation for a minute; the key is simply `org_id`. Telemetry is append-only and queried as "acceptance rate per organisation, language and model over time", hence the sort key. The third store is invisible but essential: the **attention (KV) cache** in GPU memory, keyed by prompt prefix, which section 6 relies on.
+
+## 5. Architecture
+
+```arch title="Code completion: from keystroke to ghost text"
+direction down
+ide: IDE plugin [code] (context, debounce, cancel)
+edge: Edge proxy [gateway] (auth, policy, region)
+policy: Policy cache [cache] (per organisation)
+router: Router [lb] (same user → same replica)
+gpu: Model servers × N [ai] (small code model)
+filter: Output filters [firewall] (secrets, public code)
+tele: Telemetry [stream] (no code)
+ide => edge {main}
+edge -> policy
+edge -> router {main}
+router -> gpu {main}
+gpu -> filter {main}
+ide ~> tele
+```
+
+The edge terminates the connection close to the developer and authenticates. The router keeps a developer's requests on the same model replica so the prefix cache hits. Model servers batch many requests together on each GPU. Filters inspect each candidate before it leaves the region. Press Play to watch a request, including the cancellation that most requests end in:
+
+<Viz kind="flow" spec={{"nodes":[["ide","IDE plugin",80,190,"client"],["ctx","Local context builder",80,50,"svc"],["gw","Edge proxy (nearest region)",300,190,"lb"],["m","Small fast code model",530,110,"svc"],["f","Filters (secrets, licence)",530,280,"svc"],["t","Telemetry",300,340,"queue"]],"scenarios":[{"name":"Complete a line","steps":[["ide","ctx","pause after typing","Debounce ~75 ms; build the prompt locally: code before and after the cursor (fill-in-the-middle) plus snippets from similar open files."],["ide","gw","completion request","HTTP/2 connection kept warm; requests go to the closest region."],["gw","m","generate ~50 tokens","A small model is used for speed; stop at the end of the block."],["m","f","candidate","Block likely secrets and long verbatim matches with public code."],["f","ide","ghost text","","ok"],["ide","gw","cancel (user kept typing)","Stale requests are cancelled to free GPU time."],["ide","t","accepted / rejected","Acceptance rate is the key quality metric.","async"]]}]}} />
+
+### Typing faster than the model
+
+```sequence title="A stale request is cancelled all the way to the GPU"
+I: IDE plugin [code]
+E: Edge proxy [gateway]
+M: Model server [ai]
+note over I: Pause, build prompt
+I -> E: POST (stream 1)
+E -> M: generate
+note over I: Developer types "c"
+I -> E: RST_STREAM 1 {err}
+E -> M: abort, free the slot {err}
+note over I: Pause again
+I -> E: POST (stream 3)
+E -> M: generate
+note over M: Prefix cache hit
+M --> E: "artTotal(cart, taxRate)"
+E --> I: 200 OK {ok}
+note over I: Show ghost text
+```
+
+Two details. If the developer types characters that match the start of the suggestion already on screen, the plugin trims the suggestion locally and sends nothing. And the abort must reach the GPU: a cancelled stream whose generation keeps running still costs its full price.
+
+## 6. Deep dives
+
+### The latency budget
+
+Perceived latency starts at the developer's last keystroke. One plausible split of 300 ms, for illustration, not measurement:
+
+```timeline title="An illustrative budget for one suggestion" unit="ms"
+Debounce in the IDE | 0-75 idle "wait for a pause"
+Build the prompt | 75-90 cpu
+Network to the region | 90-120 send
+Queue + prefill | 120-170 wait "2,000 tokens"
+Decode ~40 tokens | 170-270 cpu "generate"
+Network back, render | 270-300 recv
+mark 300 "budget" {warn}
+```
+
+Every row has a technique attached:
+
+- **Debounce** (tens of milliseconds) avoids requests mid-word, at the price of that much latency.
+- **Warm connections and regional GPUs** keep the network at one short round trip. A developer in Karachi should not wait on a GPU in Oregon.
+- **Prefix caching** skips most of prefill: if the replica still holds the attention state for the first 1,990 tokens, only the new ones are computed.
+- **A small model** for inline completion; larger models are kept for chat, where a second is acceptable.
+- **Speculative decoding** lets a tiny draft model propose several tokens that the main model verifies in one pass, producing the same output faster.
+- **Continuous batching** on the server adds new requests to a running batch at every step instead of waiting for a batch to finish, which keeps queueing time low at high load.
+- **Early stopping**: stop sequences and a short `maxTokens` keep decode from running past the end of the block.
+
+### Building the prompt
+
+The model sees one string. Fill-in-the-middle (FIM) training lets it see both sides of the cursor: the prompt is the prefix, a sentinel token, the suffix, another sentinel, and the model writes what belongs in between. Without the suffix, the model would happily write `;` and a closing brace that already exist below the cursor. The sentinel tokens differ between model families, so they are configuration, not code.
+
+The prefix and suffix rarely fill the budget on their own, and the best extra context is usually in **other open files**: the function being called, the type being built. GitHub has written that Copilot uses code from neighbouring editor tabs this way. A simple and effective way to choose what to include: cut the other files into windows of ten lines, score each window by the overlap of its identifiers with the code just above the cursor (Jaccard similarity: shared identifiers ÷ all identifiers), and take the best windows until the snippet budget is spent. Then fill the rest of the budget with the prefix, keeping the lines nearest the cursor, and the start of the suffix.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="prompt.js"
+// Sentinel tokens are model-specific: use the ones your model was trained with.
+const FIM = { pre: '<PRE>', suf: '<SUF>', mid: '<MID>' };
+const tokens = (s) => Math.ceil(s.length / 4);            // rough; use the model's tokenizer in production
+const idents = (s) => new Set(s.match(/[A-Za-z_]\w*/g) ?? []);
+
+function jaccard(a, b) {
+  let shared = 0;
+  for (const x of a) if (b.has(x)) shared++;
+  return shared / (a.size + b.size - shared || 1);
+}
+
+// Cut other open files into 10-line windows; keep those that share the most identifiers
+// with the code above the cursor (Jaccard ≥ 0.2), until the snippet budget is spent.
+function pickSnippets(openFiles, nearCursor, budget) {
+  const target = idents(nearCursor);
+  const windows = [];
+  for (const { path, text } of openFiles) {
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i += 10) {
+      const body = lines.slice(i, i + 10).join('\n');
+      windows.push({ path, body, score: jaccard(target, idents(body)) });
+    }
+  }
+  windows.sort((a, b) => b.score - a.score);
+  const picked = [];
+  for (const w of windows) {
+    if (w.score >= 0.2 && tokens(w.body) <= budget) { picked.push(w); budget -= tokens(w.body); }
+  }
+  return picked;
+}
+
+// Budget split: up to 1/4 for snippets, up to 1/4 for the suffix, the rest for the prefix.
+export function buildPrompt({ path, prefix, suffix, openFiles }, budget = 2000) {
+  const pre = prefix.split('\n'), suf = suffix.split('\n');
+  const snippets = pickSnippets(openFiles, pre.slice(-15).join('\n'), budget / 4);
+  const header = [`// Path: ${path}`, ...snippets.map((s) => `// From ${s.path}:\n${s.body}`)].join('\n');
+  let room = budget - tokens(header);
+  let sufRoom = Math.min(room, budget / 4);
+  const keptSuf = [];                                   // the suffix keeps its first lines
+  for (const line of suf) {
+    const t = tokens(line) + 1;
+    if (t > sufRoom) break;
+    keptSuf.push(line); sufRoom -= t; room -= t;
+  }
+  const keptPre = [];                                   // the prefix keeps its last lines
+  for (const line of [...pre].reverse()) {
+    const t = tokens(line) + 1;
+    if (t > room) break;
+    keptPre.unshift(line); room -= t;
+  }
+  return `${FIM.pre}${header}\n${keptPre.join('\n')}${FIM.suf}${keptSuf.join('\n')}${FIM.mid}`;
+}
+
+const prompt = buildPrompt({
+  path: 'src/checkout.ts',
+  prefix: 'import { Cart } from "./cart";\n\nexport function checkout(cart: Cart, taxRate: number) {\n  const total = ',
+  suffix: ';\n  return charge(total);\n}\n',
+  openFiles: [
+    { path: 'src/logger.ts', text: 'export function log(msg: string) {\n  console.log(new Date(), msg);\n}' },
+    { path: 'src/pricing.ts', text: 'export function cartTotal(cart: Cart, taxRate: number): number {\n  const net = cart.items.reduce((s, i) => s + i.price * i.qty, 0);\n  return net * (1 + taxRate);\n}' },
+  ],
+});
+// pricing.ts scores 0.35 and is included; logger.ts scores 0.12 and is not. About 90 tokens in all.
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="prompt.py"
+import math, re
+
+FIM = {"pre": "<PRE>", "suf": "<SUF>", "mid": "<MID>"}   # model-specific sentinel tokens
+
+def tokens(s: str) -> int:
+    return math.ceil(len(s) / 4)          # rough; use the model's tokenizer in production
+
+def idents(s: str) -> set:
+    return set(re.findall(r"[A-Za-z_]\w*", s))
+
+def jaccard(a: set, b: set) -> float:
+    return len(a & b) / (len(a | b) or 1)
+
+def pick_snippets(open_files, near_cursor, budget):
+    """10-line windows of other open files, most similar to the code above the cursor first."""
+    target = idents(near_cursor)
+    windows = []
+    for f in open_files:
+        lines = f["text"].split("\n")
+        for i in range(0, len(lines), 10):
+            body = "\n".join(lines[i:i + 10])
+            windows.append({"path": f["path"], "body": body, "score": jaccard(target, idents(body))})
+    windows.sort(key=lambda w: w["score"], reverse=True)
+    picked = []
+    for w in windows:
+        if w["score"] >= 0.2 and tokens(w["body"]) <= budget:
+            picked.append(w)
+            budget -= tokens(w["body"])
+    return picked
+
+def build_prompt(path, prefix, suffix, open_files, budget=2000):
+    """Up to 1/4 of the budget for snippets, up to 1/4 for the suffix, the rest for the prefix."""
+    pre, suf = prefix.split("\n"), suffix.split("\n")
+    snippets = pick_snippets(open_files, "\n".join(pre[-15:]), budget / 4)
+    header = "\n".join([f"// Path: {path}"] + [f"// From {s['path']}:\n{s['body']}" for s in snippets])
+    room = budget - tokens(header)
+    suf_room = min(room, budget / 4)
+    kept_suf = []                          # the suffix keeps its first lines
+    for line in suf:
+        t = tokens(line) + 1
+        if t > suf_room:
+            break
+        kept_suf.append(line)
+        suf_room -= t
+        room -= t
+    kept_pre = []                          # the prefix keeps its last lines
+    for line in reversed(pre):
+        t = tokens(line) + 1
+        if t > room:
+            break
+        kept_pre.insert(0, line)
+        room -= t
+    return f"{FIM['pre']}{header}\n" + "\n".join(kept_pre) + FIM["suf"] + "\n".join(kept_suf) + FIM["mid"]
+
+prompt = build_prompt(
+    path="src/checkout.ts",
+    prefix='import { Cart } from "./cart";\n\nexport function checkout(cart: Cart, taxRate: number) {\n  const total = ',
+    suffix=";\n  return charge(total);\n}\n",
+    open_files=[
+        {"path": "src/logger.ts", "text": "export function log(msg: string) {\n  console.log(new Date(), msg);\n}"},
+        {"path": "src/pricing.ts", "text": "export function cartTotal(cart: Cart, taxRate: number): number {\n  const net = cart.items.reduce((s, i) => s + i.price * i.qty, 0);\n  return net * (1 + taxRate);\n}"},
+    ],
+)
+# Same result as the Node.js tab: pricing.ts is included, logger.ts is not; about 90 tokens.
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="prompt.go"
+package completion
+
+import (
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Sentinel tokens are model-specific: use the ones your model was trained with.
+const fimPre, fimSuf, fimMid = "<PRE>", "<SUF>", "<MID>"
+
+var identRe = regexp.MustCompile(`[A-Za-z_]\w*`)
+
+func tokens(s string) int { return int(math.Ceil(float64(len(s)) / 4)) } // rough estimate
+
+func idents(s string) map[string]bool {
+	set := map[string]bool{}
+	for _, w := range identRe.FindAllString(s, -1) {
+		set[w] = true
+	}
+	return set
+}
+
+func jaccard(a, b map[string]bool) float64 {
+	shared := 0
+	for x := range a {
+		if b[x] {
+			shared++
+		}
+	}
+	if union := len(a) + len(b) - shared; union > 0 {
+		return float64(shared) / float64(union)
+	}
+	return 0
+}
+
+type File struct{ Path, Text string }
+
+type snippet struct {
+	path, body string
+	score      float64
+}
+
+func pickSnippets(files []File, nearCursor string, budget int) []snippet {
+	target := idents(nearCursor)
+	var windows []snippet
+	for _, f := range files {
+		lines := strings.Split(f.Text, "\n")
+		for i := 0; i < len(lines); i += 10 {
+			body := strings.Join(lines[i:min(i+10, len(lines))], "\n")
+			windows = append(windows, snippet{f.Path, body, jaccard(target, idents(body))})
+		}
+	}
+	sort.SliceStable(windows, func(i, j int) bool { return windows[i].score > windows[j].score })
+	var picked []snippet
+	for _, w := range windows {
+		if w.score >= 0.2 && tokens(w.body) <= budget {
+			picked = append(picked, w)
+			budget -= tokens(w.body)
+		}
+	}
+	return picked
+}
+
+// BuildPrompt: up to 1/4 of the budget for snippets, up to 1/4 for the suffix, the rest for the prefix.
+func BuildPrompt(path, prefix, suffix string, files []File, budget int) string {
+	pre, suf := strings.Split(prefix, "\n"), strings.Split(suffix, "\n")
+	near := strings.Join(pre[max(0, len(pre)-15):], "\n")
+	parts := []string{"// Path: " + path}
+	for _, s := range pickSnippets(files, near, budget/4) {
+		parts = append(parts, fmt.Sprintf("// From %s:\n%s", s.path, s.body))
+	}
+	header := strings.Join(parts, "\n")
+	room := budget - tokens(header)
+	sufRoom := min(room, budget/4)
+	var keptSuf []string // the suffix keeps its first lines
+	for _, line := range suf {
+		t := tokens(line) + 1
+		if t > sufRoom {
+			break
+		}
+		keptSuf = append(keptSuf, line)
+		sufRoom -= t
+		room -= t
+	}
+	var keptPre []string // the prefix keeps its last lines
+	for i := len(pre) - 1; i >= 0; i-- {
+		t := tokens(pre[i]) + 1
+		if t > room {
+			break
+		}
+		keptPre = append([]string{pre[i]}, keptPre...)
+		room -= t
+	}
+	return fimPre + header + "\n" + strings.Join(keptPre, "\n") + fimSuf + strings.Join(keptSuf, "\n") + fimMid
+}
+```
+
+</Tab>
+</Tabs>
+
+Path exclusions apply here, in the plugin: a file matching the organisation's `excluded_paths` is never read as a snippet, and if the current file is excluded, no request is sent at all. Production systems refine every step (real tokenizers, language-aware windows, embeddings for files that are not open), but the shape stays: rank candidate context, fit it into a budget, put the most relevant text nearest the cursor.
+
+### Cleaning up what comes back
+
+Models do not know when to stop. The server and the plugin trim each candidate:
+
+- **Stop sequences** such as a blank line for single-line mode; for multi-line mode, stop when indentation returns to the level of the enclosing block.
+- **Do not repeat the suffix.** If the suggestion ends with text that already follows the cursor, cut the overlap.
+- **Balance brackets** so accepting a suggestion never leaves the file unparseable.
+- **Drop** suggestions that are empty, whitespace only, or identical to a line just above (a common failure: repeating the previous line).
+
+### Privacy and safety
+
+<Compare left="Retain prompts" right="Zero retention (the business default)">
+<div>
+
+- Prompts and suggestions are logged for debugging and model improvement.
+- Better data for evaluation and training.
+- Customer code now sits in your logs, with access controls, retention rules and breach risk to match.
+
+</div>
+<div>
+
+- Prompts live in memory for one request; logs hold metadata only.
+- Debugging relies on telemetry and on reproductions customers send deliberately.
+- Many companies will only allow the product on these terms.
+
+</div>
+</Compare>
+
+Before a suggestion leaves the region, **output filters** run on it: patterns that look like secrets (API keys, private keys) are blocked, and when an organisation enables it, suggestions that closely match public code are suppressed, usually by checking long token sequences against an index of public repositories. Repository indexes built for chat are **per organisation**, stored and encrypted separately, and never used to answer another tenant's query.
+
+### Knowing whether it works
+
+The headline metric is **acceptance rate**: accepted suggestions ÷ shown suggestions, by language, model version and latency bucket. Acceptance alone can be gamed by short, safe suggestions, so teams also track **retained characters**: how much of an accepted suggestion is still in the file some seconds or minutes later. New model versions roll out as A/B experiments on these metrics. Offline, a set of held-out tasks with unit tests (HumanEval-style pass rates) catches regressions before anyone sees them.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A region's GPUs saturate | Queueing pushes latency past the budget | Shed load early: return `204` rather than a late suggestion; spill to the next-nearest region only if it is still within budget |
+| Cancellations do not reach the GPU | Fleet does work nobody sees | Propagate `RST_STREAM` to an abort; alert on the generated-but-discarded token ratio |
+| Router loses affinity (replica restarts) | Prefix cache misses, prefill cost jumps | Consistent hashing by user, so only that replica's users move |
+| A model version regresses | Acceptance rate drops | Gradual rollout by percentage, automatic rollback on the A/B metric |
+| A suggestion contains a secret | Leak of credentials into code | Output filter blocks it; secrets in context also count as a reason to exclude a path |
+| Edge in one region down | Developers there get no suggestions | DNS or anycast steer them to the next region; the editor works fine without suggestions |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start from the latency budget, not the model: "300 ms from the last keystroke, and most requests get cancelled." Then show where each millisecond goes and what buys it back: debounce, warm HTTP/2 connections, regional GPUs, prefix caching with user affinity, a small model, continuous batching, early stopping. Explain fill-in-the-middle and how context is chosen under a token budget. Close with cancellation all the way to the GPU and privacy by default. Interviewers listen for whether you know that prefill dominates and that a late answer is worse than no answer.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Prompts average 2,000 tokens and suggestions 50 tokens. Which optimisation saves the most GPU work for inline completion?" options={["A larger model with better accuracy", "Reusing the attention state for the unchanged prefix by routing each developer to the same replica", "Raising maxTokens so fewer requests are needed", "Retrying every request twice and keeping the faster answer"]} answer={1}>
+
+Prefill of 2,000 tokens is most of the work, and consecutive prompts from one developer share almost all of it. Prefix caching with user affinity skips recomputing that shared part. A larger model makes everything slower, more tokens make decode longer, and hedged requests double the load.
+
+</MCQ>
+
+<MCQ q="A developer keeps typing while a completion is being generated. What should happen to the in-flight request?" options={["Let it finish and cache the result in case it is useful", "Cancel the HTTP/2 stream, and have the edge abort the generation on the GPU", "Close the whole connection and open a new one", "Nothing: the plugin simply ignores the response"]} answer={1}>
+
+Cancelling the stream and propagating the abort frees the GPU slot immediately for a request that still matters. Ignoring the response, or letting it finish, wastes the GPU time anyway. Closing the connection would cost a new TCP and TLS handshake for the next request.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why is the suffix part of the prompt?">
+
+Fill-in-the-middle prompts give the model the code after the cursor, so it writes only what belongs in between. Without it the model tends to regenerate a closing bracket, semicolon or return statement that already exists below the cursor.
+
+</Question>
+
+<Question q="Why does the plugin, not the server, build the prompt?">
+
+The plugin knows which files are open, where the cursor is and which paths are excluded, and it can send a compact prompt instead of whole files. Excluded paths never leave the machine. The server still enforces limits and policy.
+
+</Question>
+
+<Question q="Derive the request rate from &quot;1 million developers online, half typing, one request per 5 seconds of typing&quot;.">
+
+1,000,000 × 0.5 ÷ 5 = 100,000 requests per second. At 2,000 prompt tokens each, that is 200 million prompt tokens a second to process, which is why prefill dominates the GPU budget.
+
+</Question>
+
+<Question q="What is acceptance rate, and why is it not enough on its own?">
+
+Accepted ÷ shown suggestions. A model can raise it by making short, obvious suggestions that save little typing. Pair it with how much accepted code is still there later (retained characters) and with latency.
+
+</Question>
+
+<Question q="An organisation forbids storing its code. Which parts of the design change?">
+
+Prompts and suggestions stay in memory only; logs and telemetry carry metadata such as lengths and latencies, never text. Debugging uses reproductions the customer shares on purpose. Any repository index for chat is per organisation, isolated and deletable.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- About 300 ms from the last keystroke; a late suggestion is worse than none.
+- Prefill dominates: prefix caching with user affinity and short prompts pay off directly.
+- Fill-in-the-middle: prefix, suffix, and the best snippets of other open files, under a token budget.
+- Cancel stale requests all the way to the GPU.
+- Small model, regional GPUs, warm HTTP/2, continuous batching, early stopping.
+- Privacy by default: no retention, path exclusions in the plugin, secret and public-code filters.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [How GitHub Copilot is getting better at understanding your code](https://github.blog/2023-05-17-how-github-copilot-is-getting-better-at-understanding-your-code/): GitHub on neighbouring tabs and fill-in-the-middle.
+- [Efficient Training of Language Models to Fill in the Middle (Bavarian et al., 2022)](https://arxiv.org/abs/2207.14255): the FIM training method and prompt format.
+- [Fast Inference from Transformers via Speculative Decoding (Leviathan et al., 2023)](https://arxiv.org/abs/2211.17192): draft-and-verify decoding.
+- [Efficient Memory Management for LLM Serving with PagedAttention (Kwon et al., 2023)](https://arxiv.org/abs/2309.06180): the vLLM paper on KV-cache management and batching.
+- [RFC 9113: HTTP/2, RST_STREAM](https://www.rfc-editor.org/rfc/rfc9113#name-rst_stream): cancelling one stream without closing the connection.
+- [Evaluating Large Language Models Trained on Code (Chen et al., 2021)](https://arxiv.org/abs/2107.03374): the HumanEval benchmark.
+
+</Reading>

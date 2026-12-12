@@ -1,0 +1,94 @@
+---
+import { render } from 'astro:content';
+import Base from '../../layouts/Base.astro';
+import Sidebar from '../../components/site/Sidebar.astro';
+import Toc from '../../components/site/Toc.astro';
+import Pager from '../../components/site/Pager.astro';
+import { mdxComponents } from '../../components/mdx';
+import {
+  getTrees, nameOf, pathOf, lessonUrl, courseUrl, moduleOf, readingMinutes, eyebrowOf, withBase, type Lesson,
+} from '../../lib/courses';
+
+export async function getStaticPaths() {
+  const trees = await getTrees();
+  return [...trees.entries()].flatMap(([course, tree]) =>
+    tree.sequence.map((l) => ({ params: { course, slug: pathOf(l) }, props: { id: l.id } }))
+  );
+}
+
+const { course: courseId } = Astro.params;
+const trees = await getTrees();
+const tree = trees.get(courseId!)!;
+const lesson = tree.sequence.find((l) => l.id === Astro.props.id)!;
+const { Content, headings } = await render(lesson);
+const d = lesson.data;
+const mod = moduleOf(tree, lesson);
+const idx = tree.sequence.indexOf(lesson);
+const prev = tree.sequence[idx - 1], next = tree.sequence[idx + 1];
+const minutes = readingMinutes(lesson);
+const sections = headings.filter((h) => h.depth === 2).length;
+const isSD = ['concepts', 'case', 'guide'].includes(d.kind) && courseId === 'system-design';
+const viz = (lesson.body || '').includes('<Viz');
+const eyebrow = eyebrowOf(lesson, tree);
+const title = d.kind === 'case' ? `Design ${d.title}` : d.title;
+const course = tree.course.data;
+const modLessons: Lesson[] = d.kind === 'module' && mod ? mod.lessons : [];
+const name = d.kind === 'case' ? title : nameOf(lesson);
+const pageTitle = d.kind === 'chapter' && d.number ? `Chapter ${d.number}: ${name}` : name;
+const diagrams = ((lesson.body || '').match(/^```(sequence|arch|flow|state|stack|wire|timeline|chart|packet)\b/gm) || []).length + ((lesson.body || '').match(/<Viz /g) || []).length;
+---
+<Base title={pageTitle} description={d.summary} bodyClass={`lesson kind-${d.kind}${isSD ? ' sd-page' : ''}`} courseId={courseId} viz={viz}>
+  <div class="layout">
+    <Sidebar tree={tree} current={lesson} />
+    <main class="content" id="content" data-pagefind-body data-pagefind-filter={`course:${course.title}`} data-pagefind-meta={`kind:${d.kind}`}>
+      <nav class="crumbs" aria-label="Breadcrumb" data-pagefind-ignore>
+        <a href={withBase('/')}>Home</a> / <a href={courseUrl(courseId!)}>{course.title}</a>
+        {mod && d.kind !== 'module' && mod.overview ? (<Fragment> / <a href={lessonUrl(mod.overview)}>{mod.title}</a></Fragment>) : mod && d.kind !== 'module' ? <Fragment> / <span>{mod.title}</span></Fragment> : null}
+      </nav>
+      <header class:list={[d.kind === 'chapter' ? 'chapter-head' : 'module-head']}>
+        <div class="eyebrow">{eyebrow}{d.level && <span class:list={['lvl', 'lvl-' + d.level]}>{d.level}</span>}</div>
+        <span data-pagefind-meta="title[data-title]" data-title={pageTitle}></span>
+        <h1>{title}{d.subtitle && <span>{d.subtitle}</span>}</h1>
+        {d.epigraph && (
+          <blockquote class="epigraph"><p>“{d.epigraph.quote}”</p>{d.epigraph.cite && <cite>— {d.epigraph.cite}</cite>}</blockquote>
+        )}
+        {d.summary && <p class={d.kind === 'chapter' ? 'blurb' : 'tagline'}>{d.summary}</p>}
+        {d.concepts && (
+          <div class="chips" data-pagefind-ignore>
+            {d.concepts.map((c) => <a href={'#' + c.id}><span class:list={['badge', c.type === 'interactive' ? 'b-sim' : c.type === 'reference' ? 'b-ref' : 'b-flow']}>{c.type === 'interactive' ? 'sim' : c.type === 'reference' ? 'ref' : 'flow'}</span>{c.title}</a>)}
+          </div>
+        )}
+        <div class="meta" data-pagefind-ignore>
+          {d.kind === 'module' ? <span>{modLessons.length} chapters</span> : null}
+          <span>⏱ {d.kind === 'module' ? `about ${(modLessons.reduce((a, l) => a + readingMinutes(l), 0) / 60).toFixed(1)} hours of reading` : `${minutes} min read`}</span>
+          {d.kind !== 'module' && sections > 0 && <span>▤ {sections} sections</span>}
+          {diagrams > 0 && <span>◈ {diagrams} diagram{diagrams > 1 ? 's' : ''}</span>}
+          {d.kind !== 'module' && <button class="mark-done" data-lesson={lesson.id} type="button">Mark as complete</button>}
+          {d.kind === 'module' && <span class="mod-progress" data-progress={modLessons.map((l) => l.id).join(',')} />}
+        </div>
+      </header>
+      {d.kind === 'module' && (
+        <section class="mod-chapters" data-pagefind-ignore>
+          <h2 class="mini-title">Chapters in this module</h2>
+          <div class="ch-cards">
+            {modLessons.map((l) => (
+              <a class="ch-card" href={lessonUrl(l)} data-lesson={l.id}>
+                <div class="ch-num">{l.data.kind === 'chapter' && l.data.number ? `Chapter ${l.data.number}` : 'Epilogue'}</div>
+                <h3>{nameOf(l)}</h3>
+                <p>{l.data.summary}</p>
+                <div class="ch-foot"><span>⏱ {readingMinutes(l)} min</span><span class="tick">✓ Completed</span></div>
+              </a>
+            ))}
+          </div>
+        </section>
+      )}
+      <article class:list={['prose', { 'sd-prose': isSD, 'sd-concepts': d.kind === 'concepts' }]} style={d.kind === 'chapter' && d.number ? `--chapter:${d.number}` : undefined}>
+        <Content components={mdxComponents} />
+      </article>
+      <div data-pagefind-ignore>
+        <Pager prev={prev} next={next} lessonId={lesson.id} markable={d.kind !== 'module'} />
+      </div>
+    </main>
+    <Toc headings={headings} title={d.kind === 'concepts' ? 'Concepts' : 'On this page'} />
+  </div>
+</Base>

@@ -1,0 +1,550 @@
+---
+title: "Pastebin"
+kind: case
+number: 4
+level: easy
+module: cases-easy
+summary: "Store text snippets and share them by link: metadata in a database, bytes in object storage, keys long enough to resist scanning, CDN caching for immutable content, expiry by lifecycle rules, and safe serving of untrusted text."
+---
+
+Pastebin looks like the [URL shortener](/system-design/cases/url-shortener/) with bigger values, and the comparison is useful because of where it breaks. The values are now kilobytes to megabytes, so where you put the bytes matters. Links to unlisted pastes are the only thing protecting their contents, so keys must be unguessable, not merely non-sequential. And every paste is untrusted text that you serve from your own domain, which is an attack waiting to happen if you get the headers wrong.
+
+<Outcomes>
+
+- Derive throughput and storage from one assumption, and see why the database should not hold the bytes.
+- Choose a key length from the enumeration math, not by habit.
+- Order the writes (bytes first, row second) so a failure never leaves a link pointing at nothing.
+- Cache immutable pastes at the CDN and expire them with object-storage lifecycle rules.
+- Serve user-supplied text without opening a cross-site scripting hole.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Create a paste: text, optional language for highlighting, expiry, visibility (public or unlisted).
+- Read a paste by its link, as a highlighted page or as raw text.
+- Delete a paste: owners, or anonymous creators with a delete token.
+- Expired pastes disappear automatically.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Read-heavy: about **10 reads per paste**.
+- Pastes up to 10 MB; reads in tens of milliseconds.
+- Unlisted links must not be discoverable by scanning.
+- Durable: an unexpired paste is never lost.
+
+</div>
+</Columns>
+
+Out of scope: editing (a new version is a new paste), full-text search over public pastes, and "burn after reading" (a short extension: delete the row in the same statement that reads it, `DELETE … RETURNING`).
+
+## 2. Estimates
+
+One assumption, **1 million new pastes a day averaging 10 KB**, plus the read ratio above:
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Writes    1 M / day ÷ 86,400 s                       ≈ 12 /s     (peak ×5 ≈ 60 /s)
+Reads     10 reads per paste                         ≈ 120 /s    (peak ≈ 580 /s)
+Bytes     1 M × 10 KB                                = 10 GB a day
+          × 365 × 5 years                            ≈ 18 TB if nothing expired
+Rows      1 M × 365 × 5                              ≈ 1.8 billion
+Metadata  1.8 B × ~300 bytes (with indexes)          ≈ 550 GB
+Egress    580 /s × 10 KB                             ≈ 6 MB/s ≈ 46 Mbit/s at peak
+Keys      62⁸  ≈ 2.2 × 10¹⁴   one live paste per 121,000 random guesses
+          62¹² ≈ 3.2 × 10²¹   one live paste per 1.8 × 10¹² random guesses
+```
+
+Three conclusions:
+
+1. **Traffic is tiny; bytes are not.** 60 writes and 580 reads per second need two or three small servers. 18 TB of text is the real design problem, and it belongs in object storage at a fraction of database cost.
+2. **The metadata is an ordinary table.** 550 GB of small rows fits one Postgres primary with replicas.
+3. **Eight characters are not secret.** With 1.8 billion pastes, a scanner finds a live paste once every 121,000 guesses: at 1,000 guesses a second spread across many IP addresses, that is one paste every two minutes. Public pastes can use 8 characters; unlisted ones use 12.
+
+## 3. API
+
+Creating a paste is an ordinary `POST`. Anonymous creates are allowed but rate-limited harder:
+
+```wire http label="POST https://paste.example/v1/pastes" dir="client → server" title="Creating an unlisted paste"
+POST /v1/pastes HTTP/1.1  # Versioned, plural resource
+Host: paste.example  # The app and API domain
+Content-Type: application/json  # Small pastes inline; large ones use an upload URL (section 7)
+Content-Length: 85  # ^
+  # Empty line: headers end
+{"content":"SELECT now();","language":"sql","expiresIn":"1d","visibility":"unlisted"}  # Exactly 85 bytes
+```
+
+```wire http label="Response" dir="server → client" title="201 Created"
+HTTP/1.1 201 Created  # A new resource exists
+Location: https://paste.example/yzWvkZRtpOBM  # 12 characters: unlisted
+Content-Type: application/json  # How to read the body
+Content-Length: 57  # ^
+  # Empty line: headers end
+{"key":"yzWvkZRtpOBM","expiresAt":"2026-12-13T09:41:07Z"}  # Exactly 57 bytes
+```
+
+Raw content is served from a **separate, cookieless domain**, with headers that stop the browser from treating it as anything but text:
+
+```wire http label="GET https://raw.pasteusercontent.example/yzWvkZRtpOBM" dir="server → browser" title="Serving untrusted text safely"
+HTTP/1.1 200 OK  # Usually answered by the CDN
+Content-Type: text/plain; charset=utf-8  # Text, whatever it looks like
+X-Content-Type-Options: nosniff  # Never guess another type
+Content-Security-Policy: sandbox  # Even if rendered, no scripts and a unique origin
+Cache-Control: public, max-age=86400, immutable  # Never longer than the time left before expiry
+ETag: "8158752202e31a47"  # From the SHA-256 of the bytes
+Content-Length: 13  # ^
+  # Empty line: headers end
+SELECT now();  # Exactly 13 bytes
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/pastes` | Create (`content`, `language`, `expiresIn`, `visibility`) | `201` | `400` bad expiry, `413` over 10 MB, `429` too many |
+| `GET /{key}` | Highlighted HTML page | `200` | `404` unknown, `410` expired or deleted |
+| `GET raw…/{key}` | Raw bytes from the content domain | `200` | `404`, `410` |
+| `POST /v1/uploads` | Presigned upload URL for large pastes | `201` | `413`, `429` |
+| `DELETE /v1/pastes/{key}` | Delete (owner, or `X-Delete-Token`) | `204` | `403` wrong token, `404` |
+
+Anonymous creators receive a one-time delete token in the response. The server stores only its SHA-256 hash, the same way it would store a password reset token.
+
+## 4. Data model
+
+Metadata goes in Postgres; the bytes go in object storage under a key derived from the paste key. The access pattern is "fetch one row by key", plus two background scans (expired rows, an owner's pastes), each with its own index.
+
+```sql title="schema.sql"
+CREATE TYPE visibility AS ENUM ('public', 'unlisted');
+
+CREATE TABLE pastes (
+  key          varchar(12) PRIMARY KEY,          -- 8 chars public, 12 chars unlisted
+  owner_id     bigint,                           -- NULL for anonymous pastes
+  delete_hash  bytea,                            -- SHA-256 of the anonymous delete token
+  object_key   text        NOT NULL,             -- e.g. 'ttl-1d/yzWvkZRtpOBM'
+  size_bytes   integer     NOT NULL CHECK (size_bytes <= 10485760),
+  sha256       bytea       NOT NULL,             -- ETag, integrity check, abuse matching
+  language     text,
+  visibility   visibility  NOT NULL DEFAULT 'unlisted',
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at   timestamptz,                      -- NULL means never
+  deleted_at   timestamptz
+);
+
+-- The sweeper's work list: only rows that can expire and still exist.
+CREATE INDEX pastes_expiry ON pastes (expires_at)
+  WHERE expires_at IS NOT NULL AND deleted_at IS NULL;
+
+-- "My pastes" for signed-in users.
+CREATE INDEX pastes_owner ON pastes (owner_id, created_at DESC) WHERE owner_id IS NOT NULL;
+```
+
+The object key starts with a **prefix per expiry class**: `ttl-1d/`, `ttl-7d/`, `ttl-30d/` and `keep/`. Object storage lifecycle rules can expire everything under a prefix after a number of days, so one rule per prefix deletes the bytes with no job of ours (section 7).
+
+## 5. Architecture
+
+```arch title="Pastebin: small rows in Postgres, bytes in object storage, the CDN in front"
+direction down
+user: Browser or CLI [browser]
+cdn: CDN [cdn] (caches pastes until expiry)
+api: Paste API × N [server] (stateless)
+db: Metadata DB [db] (Postgres + replica)
+s3: Object storage [storage] (bytes, lifecycle rules)
+gc: Expiry sweeper [cron] (every few minutes)
+user -> cdn {main}
+cdn -> api: miss {main}
+api -> db: 1. metadata
+api -> s3: 2. bytes
+gc -> db: mark expired
+gc ~> cdn: purge
+```
+
+There is no Redis in this picture, on purpose. At 580 reads per second the metadata database is barely working, and the CDN absorbs the popular pastes. A cache would add a second place to invalidate on delete for no measurable gain. Add one when the numbers say so.
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,180,"client"],["cdn","CDN",230,300,"cdn"],["api","Paste service",400,180,"svc"],["db","Metadata DB",620,80,"db"],["s3","Object storage",620,280,"db"],["gc","Expiry cleaner",400,40,"queue"]],"scenarios":[{"name":"Create","steps":[["u","api","POST /pastes","Generate a random 8-character base62 key (62⁸ ≈ 218 trillion values, so collisions are rare and keys are unguessable)."],["api","s3","PUT blob","Large text goes to cheap, durable object storage."],["api","db","insert metadata","Small row: key, object URL, expiry."],["api","u","201 { key }","","ok"]]},{"name":"Read","steps":[["u","cdn","GET /p/x7Kq2mZa","Public pastes are immutable, so the CDN can cache them for their whole lifetime."],["cdn","api","miss",""],["api","db","lookup key","Check it exists and has not expired."],["api","s3","GET blob",""],["api","cdn","content (Cache-Control)","","ok"],["cdn","u","paste","","ok"]]},{"name":"Expire","steps":[["gc","db","find expires_at < now","A periodic job (or the DB’s TTL feature) finds expired pastes."],["gc","s3","delete blobs","Or use an object-storage lifecycle rule."],["gc","db","delete rows","","ok"]]}]}} />
+
+### Creating a paste, step by step
+
+```sequence title="Bytes first, then the row: a link never points at nothing"
+C: Client [browser]
+A: Paste API [server]
+S: Object storage [storage]
+D: Metadata DB [db]
+C -> A: POST /v1/pastes
+note over A: Check size, pick 12-char key
+A -> S: PUT ttl-1d/yzWvkZRtpOBM
+S --> A: 200 OK {ok}
+A -> D: INSERT … ON CONFLICT DO NOTHING
+alt key was free
+D --> A: 1 row {ok}
+else collision (8 in a million)
+D --> A: 0 rows
+note over A: New key, PUT again
+end
+A --> C: 201 Created {ok}
+```
+
+The order matters. If the API crashed after inserting the row but before writing the bytes, a link would exist that leads to an error. Writing the bytes first means a crash leaves only an **orphaned object**, which nobody can reach and which the lifecycle rule (or the sweeper, for `keep/`) deletes later. Failures should leave garbage, not broken promises.
+
+## 6. Generating keys
+
+The URL shortener could use a counter with a scramble, because its codes only had to be non-sequential. Here the key **is** the access control for unlisted pastes, so it must come from a cryptographically secure random generator, and every character must be uniformly likely. Taking a random byte modulo 62 would not be: 256 is not a multiple of 62, so the first eight characters of the alphabet would come up slightly more often. The standard library functions below draw uniformly.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="paste.js"
+import { randomInt, createHash } from 'node:crypto';
+
+const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const MAX_BYTES = 10 * 1024 * 1024;
+const HOUR = 3_600_000, DAY = 24 * HOUR;
+// Expiry choice → lifetime and the object-storage prefix whose lifecycle rule deletes it.
+const TTL = {
+  '1h': [HOUR, 'ttl-1d'], '1d': [DAY, 'ttl-1d'], '7d': [7 * DAY, 'ttl-7d'],
+  '30d': [30 * DAY, 'ttl-30d'], never: [null, 'keep'],
+};
+
+// randomInt uses the OS CSPRNG and rejects out-of-range draws, so there is no modulo bias.
+export function newKey(length) {
+  let key = '';
+  for (let i = 0; i < length; i++) key += ALPHABET[randomInt(ALPHABET.length)];
+  return key;
+}
+
+// blobs.put(objectKey, bytes) and meta.insertIfAbsent(row) → true if the key was free.
+export async function createPaste({ content, expiresIn = '1d', visibility = 'unlisted' }, blobs, meta, now = Date.now()) {
+  const bytes = Buffer.from(content, 'utf8');
+  if (bytes.length > MAX_BYTES) throw Object.assign(new Error('too large'), { status: 413 });
+  if (!(expiresIn in TTL)) throw Object.assign(new Error('bad expiry'), { status: 400 });
+  const [lifetime, prefix] = TTL[expiresIn];
+  const expiresAt = lifetime ? new Date(now + lifetime) : null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const key = newKey(visibility === 'public' ? 8 : 12);        // unlisted links must resist scanning
+    const objectKey = `${prefix}/${key}`;
+    await blobs.put(objectKey, bytes);                            // bytes first: no row ever points at nothing
+    const row = { key, objectKey, size: bytes.length, visibility, expiresAt,
+                  sha256: createHash('sha256').update(bytes).digest('hex') };
+    if (await meta.insertIfAbsent(row)) return { key, expiresAt };
+    // Collision: try a new key. The orphaned object is cleaned up later.
+  }
+  throw Object.assign(new Error('no free key'), { status: 503 });
+}
+
+// newKey(12) → 'yzWvkZRtpOBM' (different every call)
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="paste.py"
+import hashlib
+import secrets
+from datetime import datetime, timedelta, timezone
+
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+MAX_BYTES = 10 * 1024 * 1024
+# Expiry choice → lifetime and the object-storage prefix whose lifecycle rule deletes it.
+TTL = {
+    "1h": (timedelta(hours=1), "ttl-1d"), "1d": (timedelta(days=1), "ttl-1d"),
+    "7d": (timedelta(days=7), "ttl-7d"), "30d": (timedelta(days=30), "ttl-30d"),
+    "never": (None, "keep"),
+}
+
+class HttpError(Exception):
+    def __init__(self, status: int, msg: str):
+        super().__init__(msg)
+        self.status = status
+
+def new_key(length: int) -> str:
+    # secrets uses the OS CSPRNG; choice() picks uniformly, with no modulo bias.
+    return "".join(secrets.choice(ALPHABET) for _ in range(length))
+
+def create_paste(content: str, blobs, meta, expires_in="1d", visibility="unlisted", now=None):
+    """blobs.put(object_key, data); meta.insert_if_absent(row) -> True if the key was free."""
+    data = content.encode("utf-8")
+    if len(data) > MAX_BYTES:
+        raise HttpError(413, "too large")
+    if expires_in not in TTL:
+        raise HttpError(400, "bad expiry")
+    lifetime, prefix = TTL[expires_in]
+    now = now or datetime.now(timezone.utc)
+    expires_at = now + lifetime if lifetime else None
+    for _ in range(3):
+        key = new_key(8 if visibility == "public" else 12)   # unlisted links must resist scanning
+        object_key = f"{prefix}/{key}"
+        blobs.put(object_key, data)                          # bytes first: no row ever points at nothing
+        row = {"key": key, "object_key": object_key, "size": len(data), "visibility": visibility,
+               "expires_at": expires_at, "sha256": hashlib.sha256(data).hexdigest()}
+        if meta.insert_if_absent(row):
+            return {"key": key, "expires_at": expires_at}
+        # Collision: try a new key. The orphaned object is cleaned up later.
+    raise HttpError(503, "no free key")
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="paste.go"
+package paste
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"math/big"
+	"time"
+)
+
+const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const maxBytes = 10 << 20
+
+type ttl struct {
+	life   time.Duration // 0: never expires
+	prefix string        // object-storage prefix with a matching lifecycle rule
+}
+
+var ttls = map[string]ttl{
+	"1h": {time.Hour, "ttl-1d"}, "1d": {24 * time.Hour, "ttl-1d"},
+	"7d": {7 * 24 * time.Hour, "ttl-7d"}, "30d": {30 * 24 * time.Hour, "ttl-30d"},
+	"never": {0, "keep"},
+}
+
+type Row struct {
+	Key, ObjectKey, Visibility, SHA256 string
+	Size                               int
+	ExpiresAt                          *time.Time
+}
+
+type Blobs interface {
+	Put(ctx context.Context, objectKey string, data []byte) error
+}
+
+type Meta interface {
+	InsertIfAbsent(ctx context.Context, r Row) (bool, error) // false: key already taken
+}
+
+var (
+	ErrTooLarge  = errors.New("paste too large") // 413
+	ErrBadExpiry = errors.New("unknown expiry")  // 400
+	ErrNoKey     = errors.New("no free key")     // 503
+)
+
+// NewKey draws each character uniformly from the OS CSPRNG (rand.Int has no modulo bias).
+func NewKey(length int) (string, error) {
+	b := make([]byte, length)
+	for i := range b {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+		if err != nil {
+			return "", err
+		}
+		b[i] = alphabet[n.Int64()]
+	}
+	return string(b), nil
+}
+
+func Create(ctx context.Context, blobs Blobs, meta Meta, content []byte, expiresIn, visibility string, now time.Time) (Row, error) {
+	if len(content) > maxBytes {
+		return Row{}, ErrTooLarge
+	}
+	t, ok := ttls[expiresIn]
+	if !ok {
+		return Row{}, ErrBadExpiry
+	}
+	var expiresAt *time.Time
+	if t.life > 0 {
+		e := now.Add(t.life)
+		expiresAt = &e
+	}
+	length := 12 // unlisted links must resist scanning
+	if visibility == "public" {
+		length = 8
+	}
+	sum := sha256.Sum256(content)
+	for range 3 {
+		key, err := NewKey(length)
+		if err != nil {
+			return Row{}, err
+		}
+		r := Row{Key: key, ObjectKey: t.prefix + "/" + key, Visibility: visibility,
+			SHA256: hex.EncodeToString(sum[:]), Size: len(content), ExpiresAt: expiresAt}
+		if err := blobs.Put(ctx, r.ObjectKey, content); err != nil { // bytes first
+			return Row{}, err
+		}
+		inserted, err := meta.InsertIfAbsent(ctx, r)
+		if err != nil {
+			return Row{}, err
+		}
+		if inserted {
+			return r, nil
+		}
+		// Collision: try a new key. The orphaned object is cleaned up later.
+	}
+	return Row{}, ErrNoKey
+}
+```
+
+</Tab>
+</Tabs>
+
+`insertIfAbsent` is the same conditional insert as the URL shortener's custom aliases: `INSERT … ON CONFLICT (key) DO NOTHING RETURNING key`. Never check for the key first and insert second.
+
+<Compare left="Random key + conditional insert" right="Pre-generated key pool">
+<div>
+
+- No extra service. Collisions are rare (about 8 per million inserts at 1.8 billion pastes) and cost one retry.
+- The database's primary key is the only arbiter, so two servers can never hand out the same key.
+
+</div>
+<div>
+
+- A key generation service fills a table with unused random keys; API servers claim batches.
+- No retries on the hot path, but one more service, and claimed keys lost in a crash are wasted.
+- Worth it only when collisions become frequent, which they do not at this scale.
+
+</div>
+</Compare>
+
+## 7. Deep dives
+
+### Why split metadata and bytes?
+
+<Compare left="Text in the database" right="Bytes in object storage">
+<div>
+
+- One write, one read, one transaction; simplest to build.
+- Postgres compresses and moves large values out of line automatically (TOAST, above about 2 kB), so it works for a while.
+- But 18 TB of mostly cold text on database disks, replicated, backed up and vacuumed, is the most expensive storage you have.
+
+</div>
+<div>
+
+- Cheap per gigabyte, built for very high durability, and serves large objects without tying up database connections.
+- The CDN can pull from it directly.
+- Costs a second write and a second place to clean up, which the write ordering and lifecycle rules handle.
+
+</div>
+</Compare>
+
+A reasonable middle ground is to inline tiny pastes (under a few kilobytes) in the row and send everything else to object storage. It saves a round trip on the most common reads at the cost of two code paths.
+
+### Caching immutable content
+
+A paste never changes, which is the best possible property for caching. The raw response carries an `ETag` from the content hash and `Cache-Control: public, max-age=…, immutable`, where `max-age` is **never longer than the time left before expiry**, so a CDN cannot serve a paste past its deadline. Deletes and takedowns cannot wait for `max-age`, so they also call the CDN's purge API; the sweeper does the same for pastes it expires early.
+
+### Expiry in three layers
+
+1. **On read** (authoritative): the API checks `expires_at` and answers `410 Gone`. Correct to the second.
+2. **The sweeper** runs every few minutes, takes a batch of rows from the partial index (`WHERE expires_at < now()`), sets `deleted_at`, purges the CDN, and deletes old rows later in bulk.
+3. **Lifecycle rules** on the bucket delete bytes by prefix: everything under `ttl-1d/` after 1 day, `ttl-7d/` after 7, and so on. Rules work in whole days and run asynchronously, which is fine because layer 1 already hides expired pastes. This is why a 1-hour paste can live under `ttl-1d/`.
+
+### Large pastes
+
+A 10 MB body through the API ties up a server connection for the whole upload. For large pastes, the API returns a **presigned upload URL**: a short-lived, signed URL that lets the client `PUT` the bytes directly to object storage. The client then confirms, and the API checks the object's size and hash before inserting the row.
+
+### Serving untrusted text
+
+A paste can contain anything, including `<script>` tags. If the HTML view or the raw endpoint ever let the browser interpret it as HTML on your main domain, a paste could read your users' cookies. The defences, all cheap:
+
+- **Escape** content in the HTML view; highlight it as text, never by inserting it as markup.
+- **Serve raw content from a separate domain** that has no cookies and no session. GitHub, for example, serves raw file contents from `raw.githubusercontent.com`.
+- Send `Content-Type: text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff`, so browsers do not guess, and `Content-Security-Policy: sandbox` as a last line.
+
+### Abuse
+
+Rate-limit creation per IP and per account, much harder for anonymous users (see the [rate limiter case](/system-design/cases/rate-limiter-service/)). Rate-limit **404s** per IP too: a client collecting thousands of misses is scanning. Scan new pastes for leaked credentials (cloud keys, private keys have recognisable formats) and known malware hashes, and keep a takedown path that sets `deleted_at`, purges the CDN and answers `410`.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Object storage slow or unavailable | Creates fail; uncached reads fail | CDN keeps serving cached pastes; retries with backoff; cross-region replication for durability |
+| Metadata primary down | Creates fail; reads continue from the replica | Automatic failover |
+| API crashes between `PUT` and `INSERT` | Orphaned object, no broken link | Lifecycle rule or sweeper deletes it |
+| A paste goes viral | Thousands of requests per second for one key | CDN caching with `immutable`; origin shielding |
+| Paste deleted while cached | CDN keeps serving it | Purge on delete; `max-age` capped at remaining lifetime |
+| Scanner tries random keys | Finds unlisted pastes if keys are short | 12-character unlisted keys; rate-limit 404s per IP |
+| Paste contains HTML or script | Cross-site scripting on your domain | Escape in the viewer; raw on a cookieless domain with `nosniff` and `sandbox` |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start from the bytes: "18 TB of text over five years, at only a few hundred requests a second, so this is a storage design, not a throughput design: metadata in Postgres, bytes in object storage, CDN in front." Then show you thought about keys as security ("8 characters with 1.8 billion pastes means one hit per 121,000 guesses, so unlisted pastes get 12") and about failure ordering (bytes first, row second). Mentioning the separate content domain for untrusted text is a strong signal.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Users can paste arbitrary text, including HTML. Which choice best prevents a paste from running scripts with access to your users' session cookies?" options={["Strip the word script from every paste", "Serve raw pastes from a separate cookieless domain as text/plain with X-Content-Type-Options: nosniff", "Store pastes encrypted in object storage", "Use a 12-character key"]} answer={1}>
+
+Filtering keywords is easy to bypass, and encryption at rest or key length do nothing in the browser. A separate domain has no cookies to steal, `text/plain` with `nosniff` stops the browser from reinterpreting the bytes as HTML, and a `sandbox` CSP adds a last barrier.
+
+</MCQ>
+
+<MCQ q="The service holds 1.8 billion pastes with random 8-character base62 keys. About how many random guesses does a scanner need, on average, to find some live paste?" options={["About 120", "About 121,000", "About 218 trillion", "It is impossible because keys are random"]} answer={1}>
+
+62⁸ ≈ 2.2 × 10¹⁴ possible keys, of which 1.8 × 10⁹ are in use, so one guess in about 121,000 hits. Randomness stops anyone guessing a **specific** paste, but not finding **some** paste. Twelve characters push it to one hit per 1.8 × 10¹² guesses.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the storage and peak read rate from &quot;1 million pastes a day, 10 KB each, 10 reads per paste&quot;.">
+
+1 M × 10 KB = 10 GB a day, about 18 TB over five years if nothing expired. Reads are 10 M a day ÷ 86,400 ≈ 120 per second, about 580 at a 5× peak, which is roughly 46 Mbit/s of egress: small, and mostly absorbed by the CDN.
+
+</Question>
+
+<Question q="Why write the bytes to object storage before inserting the metadata row?">
+
+If the process dies between the two writes, bytes-first leaves an unreachable orphan object that a lifecycle rule or sweeper deletes. Row-first would leave a live link that returns an error. Order the writes so that failures produce garbage, not broken promises.
+
+</Question>
+
+<Question q="Why can the URL shortener use a scrambled counter for codes, but Pastebin cannot?">
+
+The shortener only needs codes to look non-sequential; anyone can follow any short link anyway. For unlisted pastes the key is the only access control, and a multiply-mod scramble can be reversed from a few samples. Keys must come from a cryptographically secure random generator.
+
+</Question>
+
+<Question q="How do lifecycle rules delete bytes per paste when they work by prefix and in whole days?">
+
+Put each paste's bytes under a prefix for its expiry class (`ttl-1d/`, `ttl-7d/`, `ttl-30d/`, `keep/`) with one rule per prefix. A 1-hour paste goes under `ttl-1d/`: the API already answers `410` after an hour, and the bytes disappear within a day or so.
+
+</Question>
+
+<Question q="What Cache-Control should a paste that expires in 3 hours get?">
+
+`public, max-age` of at most 10,800 seconds (the time left), plus `immutable` because the content never changes. A longer `max-age` would let the CDN serve it after it expired. Deletes still need an explicit CDN purge.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Small rows in a database, large bytes in object storage, the CDN in front.
+- Choose key length from the enumeration math: random is not the same as unguessable at scale.
+- Write bytes first, row second, so failures leave garbage instead of broken links.
+- Expire in three layers: check on read, sweep the index, lifecycle rules by prefix.
+- Untrusted text is served as `text/plain` with `nosniff` from a separate cookieless domain.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [RFC 9111: HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111): `max-age`, `public`, validators such as `ETag`.
+- [RFC 8246: HTTP Immutable Responses](https://www.rfc-editor.org/rfc/rfc8246): the `immutable` cache directive.
+- [Amazon S3: managing the lifecycle of objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html): expiration rules by prefix and how they are applied.
+- [Amazon S3: uploading objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/PresignedUrlUploadObject.html): direct client uploads.
+- [MDN: X-Content-Type-Options](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Content-Type-Options): what `nosniff` stops.
+- [PostgreSQL: TOAST](https://www.postgresql.org/docs/current/storage-toast.html): how large values are compressed and stored out of line.
+
+</Reading>

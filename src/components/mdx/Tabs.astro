@@ -1,0 +1,12 @@
+---
+/**
+ * Tabbed content, usually the same example in several languages.
+ * Tabs that share a `group` stay in sync across the page and remember the reader's choice.
+ */
+interface Props { group?: string }
+const { group = 'lang' } = Astro.props;
+---
+<div class="tabs" data-tabs={group}>
+  <div class="tab-list" role="tablist"></div>
+  <div class="tab-panels"><slot /></div>
+</div>

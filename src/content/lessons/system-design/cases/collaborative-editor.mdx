@@ -1,0 +1,501 @@
+---
+title: "Collaborative Editor (Google Docs / Figma)"
+kind: case
+number: 37
+level: hard
+module: cases-hard
+summary: "Many people edit one document at once, see each other's cursors, and never lose a keystroke, even offline: operational transformation versus CRDTs, one owner per document, an append-only op log with snapshots, and presence."
+---
+
+In a collaborative editor, every keystroke is applied locally at once, so typing never waits for the network, and is then sent to everyone else. Two people will edit the same sentence at the same moment, and each of them has already applied their own change before they hear about the other's. The system's whole job is to make every copy end up identical, and identical to what each person meant, without locking anyone out. There are two families of algorithms for that, operational transformation and CRDTs, and the architecture around them is shaped by which one you pick.
+
+<Outcomes>
+
+- Explain why concurrent edits break naive replication, using positions in a string.
+- Implement operational transformation for inserts and deletes, and show that both orders converge.
+- Compare OT and CRDTs on server requirements, offline editing, memory and complexity.
+- Route every editor of a document to one owning server, and fence a stale owner with the op log's primary key.
+- Store history as an append-only op log plus snapshots, and keep presence out of storage.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Several people edit one text document at the same time.
+- Everyone sees everyone else's cursor and selection, live.
+- Edits made offline merge when the device reconnects.
+- Version history: see and restore earlier versions.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Local edits appear instantly; others see them within about 100 ms.
+- **Convergence:** once everyone has every edit, all copies are identical.
+- **Intention:** a word inserted inside a sentence stays inside that sentence.
+- **No lost edits**, even across disconnects and server failover.
+
+</div>
+</Columns>
+
+Out of scope: comments and suggestions (they are anchored ranges, built on the same machinery), rich-text formatting beyond a mention in the deep dives, permissions and sharing, and spreadsheets or drawings, which use the same ideas on different data types.
+
+## 2. Estimates
+
+Assumptions: **1 million documents open at the peak hour**, **2.5 editors per open document** on average, **10% of connected editors typing** at any moment, **5 operations a second** per typist (one per character).
+
+```text title="Back of the envelope (assumptions, rounded)"
+Connections   1 M docs × 2.5 editors                  = 2.5 M WebSockets
+Servers       at ~50,000 sockets per server            ≈ 50 collaboration servers
+Ops in        2.5 M × 10% typing × 5 ops/s             = 1.25 M ops/s
+Fan-out       each op to the other 1.5 editors         ≈ 1.9 M deliveries/s
+Op log        1.25 M ops/s × ~40 bytes                 = 50 MB/s ≈ 4.3 TB/day
+A busy doc    100 editors, 20 typing: 100 ops/s in, 9,900 deliveries/s out
+Its cursors   100 editors × 10 moves/s × 99 viewers    = 99,000 messages/s, unless batched
+```
+
+What the numbers say:
+
+1. **The average document is tiny.** Two or three editors and a handful of operations a second. One server can own tens of thousands of documents.
+2. **The big document is a fan-out problem.** 100 editors means every message is copied 99 times. Sending each viewer one combined frame every 50 ms (20 frames a second) instead of one message per event turns 99,000 cursor messages a second into 2,000 frames.
+3. **History is the big storage item.** 4.3 TB of operations a day must be compacted: keep fine-grained operations for a while, then only snapshots.
+
+## 3. API
+
+A client loads a snapshot over plain HTTP, then opens a WebSocket and asks for everything after the snapshot's revision:
+
+```wire http label="GET /v1/docs/d42" dir="server → client" title="The starting point: text plus the revision it reflects"
+HTTP/1.1 200 OK  # A snapshot, maybe a few seconds old
+Content-Type: application/json  # How to read the body
+ETag: "d42-r120"  # The revision, for caching
+Content-Length: 39  # ^
+  # Empty line: headers end
+{"doc":"d42","rev":120,"text":"abcdef"}  # Exactly 39 bytes
+```
+
+After the WebSocket upgrade, everything is small JSON messages. Each client numbers its own operations (`seq`) and says which revision it was looking at when it made them (`base`):
+
+```wire label="Messages on the WebSocket" title="Alice inserts X; the server orders it, acknowledges it and rebroadcasts it"
+→ {"type":"op","doc":"d42","base":120,"client":"c7","seq":15,"op":{"ins":"X","pos":5}}  # Alice: made against rev 120 (84 bytes)
+← {"type":"ack","seq":15,"rev":122}  # Server to Alice: your op is rev 122 (Bob's delete took rev 121)
+← {"type":"op","rev":122,"client":"c7","op":{"ins":"X","pos":4}}  # Server to Bob: transformed, position 5 became 4
+→ {"type":"cursor","client":"c7","pos":6}  # Presence: never stored, never acknowledged
+```
+
+| Call | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/docs/{id}` | Latest snapshot and its revision | `200` | `403` no access, `404` |
+| `GET /v1/docs/{id}/live` (WebSocket upgrade) | Join the live session | `101` | `403`, `409` wrong server (redirect to the owner) |
+| `op` message | Submit an operation | `ack` with its revision | `resync` if `base` is older than the server still keeps |
+| `GET /v1/docs/{id}/ops?from=&to=` | Operations in a range (catch-up, history) | `200` | `410` range compacted away |
+| `GET /v1/docs/{id}/versions` | Named and automatic versions | `200` | `404` |
+
+The `(client, seq)` pair makes resending safe: after a reconnect, a client resends unacknowledged operations, and the server drops any it has already applied.
+
+## 4. Data model
+
+The document is not stored as text that is overwritten. It is stored as the **ordered list of operations** that produced it, plus periodic snapshots so nobody replays the whole list:
+
+```sql title="docs.sql (PostgreSQL)"
+CREATE TABLE documents (
+  doc_id      text   PRIMARY KEY,
+  owner_id    bigint NOT NULL,
+  title       text   NOT NULL,
+  head_rev    bigint NOT NULL DEFAULT 0,          -- last revision in the log
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE doc_ops (
+  doc_id      text   NOT NULL,
+  rev         bigint NOT NULL,                    -- total order, assigned by the document's owner
+  client_id   text   NOT NULL,
+  client_seq  bigint NOT NULL,
+  author_id   bigint NOT NULL,
+  op          jsonb  NOT NULL,                    -- the op as applied at this revision (already transformed)
+  ts          timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (doc_id, rev),                      -- two servers can never both write rev 121
+  UNIQUE (doc_id, client_id, client_seq)          -- a resent op is detected, not applied twice
+);
+
+CREATE TABLE doc_snapshots (
+  doc_id   text   NOT NULL,
+  rev      bigint NOT NULL,
+  body_url text   NOT NULL,                       -- the text (or CRDT state) in object storage
+  PRIMARY KEY (doc_id, rev)
+);
+```
+
+Every access is "this document, revisions from X to Y", so the key is `(doc_id, rev)` and a document's history is one contiguous range. At larger scale the same shape fits a wide-column store, partitioned by `doc_id` and clustered by `rev`, as long as the store supports insert-if-absent. That conditional insert matters more than it looks: section 6 uses it to stop a server that has lost ownership of a document from corrupting it.
+
+**Presence** (cursors, selections, who is here) is deliberately not in this schema. It lives in the owning server's memory, with a short time-to-live, and is rebuilt from scratch whenever a client reconnects.
+
+## 5. Architecture
+
+```arch title="One owner per document"
+direction down
+clients: Editors [browser] (Alice, Bob, …)
+router: Router [lb] (doc ID → owning server)
+collab: Collab server × N [server] (owns many documents)
+lease: Ownership leases [lock] (etcd)
+log: Op log [db] (doc_id, rev)
+snap: Snapshots [storage] (object storage)
+clients => router {main}
+router -> collab {main}
+collab -> lease
+collab -> log: append {main}
+log ~> snap: compact
+```
+
+Every editor of document `d42` is routed to the **same** collaboration server, its owner, which holds the document in memory, assigns revision numbers, transforms operations, appends them to the log and broadcasts them. Ownership is a lease in a coordination service such as etcd or ZooKeeper; the router looks it up (or uses consistent hashing on the document ID) and sends the WebSocket there. Press Play to watch concurrent edits and an offline reconnect:
+
+<Viz kind="flow" spec={{"nodes":[["a","Alice",70,90,"client"],["b","Bob",70,300,"client"],["ws","Collab server (doc room)",330,190,"lb"],["log","Op log",600,90,"db"],["snap","Snapshots",600,300,"db"]],"scenarios":[{"name":"Concurrent edits","steps":[["a","ws","insert \"X\" at 5","Alice types; her editor applies it locally at once (optimistic)."],["b","ws","delete at 2","Bob edits concurrently."],["ws","log","append both ops","The server orders and persists operations."],["ws","b","Alice’s op","With OT, the server transforms Alice’s position (5 → 4) because Bob deleted earlier text. With CRDTs, unique character IDs make positions unambiguous.","async"],["ws","a","Bob’s op","","async"],["!","ws","ok","Both documents converge to the same text."],["log","snap","compact","Periodically fold the log into a snapshot so new clients load quickly.","async"]]},{"name":"Offline then reconnect","steps":[["!","b","hot","Bob goes offline and keeps editing locally."],["a","ws","many edits","Alice keeps editing online."],["b","ws","reconnect: my ops since v120","Bob reconnects and sends his queued operations."],["ws","b","ops since v120","He receives what he missed."],["!","b","ok","CRDT merge is automatic and deterministic: both see the same result."]]}]}} />
+
+### Two edits at once, step by step
+
+```sequence title="The server orders, transforms and rebroadcasts"
+A: Alice [browser]
+S: Collab server [server] (owns d42)
+B: Bob [browser]
+L: Op log [db]
+note over A,B: Both at rev 120: "abcdef"
+B -> S: del pos 2, base 120
+A -> S: ins X pos 5, base 120
+S -> L: rev 121 = Bob's delete
+S --> B: ack rev 121 {ok}
+S --> A: rev 121: del pos 2
+note over S: Alice's op saw 120, not 121: pos 5 → 4
+S -> L: rev 122 = ins X pos 4
+S --> A: ack rev 122 {ok}
+S --> B: rev 122: ins X pos 4
+note over A,B: Both: "abdeXf" {ok}
+```
+
+Alice had already applied her own insert, so her screen showed `abcdeXf` before she heard about Bob. When Bob's delete reaches her, her editor transforms it against her own pending insert (position 2 is before 5, so it is unchanged) and gets `abdeXf`. Bob receives Alice's insert already transformed by the server and also gets `abdeXf`.
+
+## 6. Deep dives
+
+### Why positions break
+
+Operations name positions, and positions are relative to a particular version of the document. Bob's "delete position 2" removes `c`, which shifts every later character one place left. Alice's "insert X at position 5" was meant to go between `e` and `f`; applied naively after Bob's delete, position 5 is now after `f`, and the two copies diverge: `abdefX` on one side, `abdeXf` on the other. Both families of algorithms fix this, in opposite ways.
+
+<Compare left="Operational transformation (OT)" right="CRDTs">
+<div>
+
+Keep integer positions; when an operation arrives that was made against an older version, **transform** it against everything it has not seen.
+
+- Google Docs uses OT, coordinated by a central server; Google described this when it launched the new editor in 2010.
+- Simple data: the document is just text.
+- A central server is the practical requirement: it picks one order, so clients only transform against that order.
+- Long offline sessions mean transforming against many operations on reconnect.
+
+</div>
+<div>
+
+Give every character a **unique, permanent identifier**, and express operations relative to identifiers ("insert after character `a·7`"), which never shift.
+
+- Yjs and Automerge are widely used CRDT libraries.
+- Merges are deterministic in any order, with no central server: good for offline and peer-to-peer.
+- Every character carries metadata, and deleted characters often stay as tombstones, so memory grows.
+- Figma's engineering blog describes a central server with CRDT-inspired structures rather than OT or pure CRDTs.
+
+</div>
+</Compare>
+
+With a server in the middle anyway (for permissions, storage and history), both work. OT keeps the stored state smaller; CRDTs make offline editing and server failover simpler.
+
+### The transformation functions
+
+For plain text with single-character inserts and deletes there are four cases. `transform(a, b)` rewrites `a` so it can be applied after `b`, where both were made against the same document. Inserts at the same position need a tie-break that every replica agrees on, such as comparing site IDs. The demo checks Alice and Bob's case, and the Node tab also checks every pair of operations on a four-character document.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="ot.js"
+// { type: 'ins', pos, ch, site } | { type: 'del', pos }   (site breaks ties between inserts)
+
+export function apply(doc, op) {
+  if (!op) return doc;                                   // null: transformed away
+  return op.type === 'ins'
+    ? doc.slice(0, op.pos) + op.ch + doc.slice(op.pos)
+    : doc.slice(0, op.pos) + doc.slice(op.pos + 1);
+}
+
+// Rewrite `a` so it can be applied after `b`, when both were made against the same document.
+export function transform(a, b) {
+  if (!a || !b) return a;
+  if (a.type === 'ins' && b.type === 'ins') {
+    const aFirst = a.pos < b.pos || (a.pos === b.pos && a.site < b.site);
+    return aFirst ? a : { ...a, pos: a.pos + 1 };
+  }
+  if (a.type === 'ins' && b.type === 'del') return a.pos <= b.pos ? a : { ...a, pos: a.pos - 1 };
+  if (a.type === 'del' && b.type === 'ins') return a.pos < b.pos ? a : { ...a, pos: a.pos + 1 };
+  if (a.pos === b.pos) return null;                      // both deleted the same character
+  return a.pos < b.pos ? a : { ...a, pos: a.pos - 1 };
+}
+
+const alice = { type: 'ins', pos: 5, ch: 'X', site: 'alice' };
+const bob = { type: 'del', pos: 2 };
+apply(apply('abcdef', alice), transform(bob, alice));   // 'abdeXf'
+apply(apply('abcdef', bob), transform(alice, bob));     // 'abdeXf'
+
+// Every pair of single-character ops on 'wxyz' converges, in either order.
+const ops = [];
+for (let p = 0; p <= 4; p++) ops.push({ type: 'ins', pos: p, ch: 'X', site: 'a' }, { type: 'ins', pos: p, ch: 'Y', site: 'b' });
+for (let p = 0; p < 4; p++) ops.push({ type: 'del', pos: p });
+let pairs = 0, ok = 0;
+for (const a of ops) for (const b of ops) {
+  if (a.type === 'ins' && b.type === 'ins' && a.site === b.site) continue;   // one site never races itself
+  pairs++;
+  if (apply(apply('wxyz', a), transform(b, a)) === apply(apply('wxyz', b), transform(a, b))) ok++;
+}
+// ok === pairs === 146
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="ot.py"
+from dataclasses import dataclass, replace
+from typing import Optional
+
+@dataclass(frozen=True)
+class Op:
+    type: str          # "ins" or "del"
+    pos: int
+    ch: str = ""
+    site: str = ""     # breaks ties between two inserts at the same position
+
+def apply(doc: str, op: Optional[Op]) -> str:
+    if op is None:                         # transformed away
+        return doc
+    if op.type == "ins":
+        return doc[:op.pos] + op.ch + doc[op.pos:]
+    return doc[:op.pos] + doc[op.pos + 1:]
+
+def transform(a: Optional[Op], b: Optional[Op]) -> Optional[Op]:
+    """Rewrite a so it can be applied after b; both were made against the same document."""
+    if a is None or b is None:
+        return a
+    if a.type == "ins" and b.type == "ins":
+        a_first = a.pos < b.pos or (a.pos == b.pos and a.site < b.site)
+        return a if a_first else replace(a, pos=a.pos + 1)
+    if a.type == "ins" and b.type == "del":
+        return a if a.pos <= b.pos else replace(a, pos=a.pos - 1)
+    if a.type == "del" and b.type == "ins":
+        return a if a.pos < b.pos else replace(a, pos=a.pos + 1)
+    if a.pos == b.pos:
+        return None                        # both deleted the same character
+    return a if a.pos < b.pos else replace(a, pos=a.pos - 1)
+
+alice = Op("ins", 5, "X", "alice")
+bob = Op("del", 2)
+apply(apply("abcdef", alice), transform(bob, alice))   # 'abdeXf'
+apply(apply("abcdef", bob), transform(alice, bob))     # 'abdeXf'
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="ot.go"
+package ot
+
+type Op struct {
+	Ins  bool   // true: insert Ch at Pos; false: delete the character at Pos
+	Pos  int
+	Ch   string
+	Site string // breaks ties between two inserts at the same position
+}
+
+// Apply returns doc with op applied; a nil op (transformed away) changes nothing.
+func Apply(doc string, op *Op) string {
+	if op == nil {
+		return doc
+	}
+	r := []rune(doc)
+	if op.Ins {
+		return string(r[:op.Pos]) + op.Ch + string(r[op.Pos:])
+	}
+	return string(r[:op.Pos]) + string(r[op.Pos+1:])
+}
+
+// Transform rewrites a so it can be applied after b; both were made against the same document.
+func Transform(a, b *Op) *Op {
+	if a == nil || b == nil {
+		return a
+	}
+	moved := func(d int) *Op { c := *a; c.Pos += d; return &c }
+	switch {
+	case a.Ins && b.Ins:
+		if a.Pos < b.Pos || (a.Pos == b.Pos && a.Site < b.Site) {
+			return a
+		}
+		return moved(1)
+	case a.Ins:
+		if a.Pos <= b.Pos {
+			return a
+		}
+		return moved(-1)
+	case b.Ins:
+		if a.Pos < b.Pos {
+			return a
+		}
+		return moved(1)
+	case a.Pos == b.Pos:
+		return nil // both deleted the same character
+	case a.Pos < b.Pos:
+		return a
+	default:
+		return moved(-1)
+	}
+}
+
+// alice := &Op{Ins: true, Pos: 5, Ch: "X", Site: "alice"}; bob := &Op{Pos: 2}
+// Apply(Apply("abcdef", alice), Transform(bob, alice)) == "abdeXf"
+// Apply(Apply("abcdef", bob), Transform(alice, bob)) == "abdeXf"
+```
+
+</Tab>
+</Tabs>
+
+This pairwise property (apply `a` then `b'`, or `b` then `a'`, and get the same text) is enough when a central server imposes one order, which is why server-based OT is manageable. Peer-to-peer OT also needs a much harder property about transforming against concurrent sequences, and several published algorithms were later shown to violate it. That history is a large part of why CRDTs became popular. Real editors transform richer operations (runs of retained, inserted and deleted text, formatting attributes) with the same idea.
+
+### The client's side of OT
+
+A client may have one operation **in flight** (sent, not yet acknowledged) and more typed since. Sending one at a time keeps the server's job simple: every operation it receives is based on a revision it knows.
+
+```state title="An OT client: at most one operation in flight"
+direction down
+s: start [start]
+synced: Synchronised {ok}
+waiting: Awaiting ack {warn}
+buffer: Awaiting ack, with buffer {warn}
+s -> synced
+synced -> waiting: local edit: send it
+waiting -> synced: ack
+waiting -> buffer: more local edits
+buffer -> waiting: ack: send the buffer
+```
+
+When a remote operation arrives in a waiting state, the client transforms it against its in-flight and buffered operations before applying it, and transforms those against it in turn. That is all the client needs, and the open-source ot.js library is a compact reference for it.
+
+### How a CRDT avoids transforming
+
+A sequence CRDT gives each character an ID such as `(site, counter)` and inserts relative to the ID on its left:
+
+```text title="Two concurrent inserts in a sequence CRDT"
+Start:  "ab"            IDs  a·1  a·2
+Alice:  insert "X" after a·2  → new ID alice·1
+Bob:    insert "Y" after a·2  → new ID bob·1
+Merge:  both new characters follow a·2; ties are ordered by ID, the same way on every replica
+Result: "abYX" everywhere (bob·1 sorts before alice·1 in this scheme), in whatever order the edits arrive
+Delete: mark the character's ID as deleted (a tombstone), so later inserts can still refer to it
+```
+
+No server has to pick an order, which is why CRDTs suit offline-first apps. The costs are an ID per character and tombstones; modern libraries such as Yjs compress runs of characters typed by one person into single items, which keeps typical documents small.
+
+### One owner per document, and fencing
+
+Routing a document's editors to one server makes ordering trivial: the owner is the only process that assigns revisions. The danger is **two owners**: after a network partition, a server that has lost its lease may not know it yet and keep accepting edits, while a new owner has started elsewhere. The `(doc_id, rev)` primary key settles it. Both try to append revision 121; one insert succeeds, and the other gets a duplicate-key error, learns it is no longer the owner, closes its sockets and lets clients reconnect to the real owner. Clients then resend unacknowledged operations, deduplicated by `(client, seq)`. No edit is lost and none is applied twice.
+
+### Persistence and history
+
+The owner appends each operation to the log before acknowledging it, in small batches every few milliseconds so a busy document costs one write per batch. A background job folds operations into a new snapshot every few hundred revisions, so opening a document means loading one snapshot and replaying at most a few hundred operations. Version history is the list of snapshots plus named versions; after 30 days, fine-grained operations can be dropped and only coarser snapshots kept, which is how 4.3 TB a day stays affordable.
+
+### Presence
+
+Cursors and selections change constantly and are worthless a second later. They are broadcast through the owner but never logged; each client sends at most about ten updates a second, and the owner batches everything for one viewer into one frame per tick. A cursor position is itself relative to the text, so it is transformed like an insert of length zero when remote edits arrive (or, with a CRDT, stored as a character ID).
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Owner server crashes | Its documents' editors disconnect | Lease expires; a new owner loads snapshot plus log; clients reconnect and resend unacknowledged ops |
+| Split brain: two owners | Two orders for one document | The `(doc_id, rev)` primary key lets only one append; the other steps down |
+| Client offline for a day | Many ops to reconcile | OT: transform against everything since its base (or ask for a resync if history was compacted); CRDT: merge |
+| 100 editors in one document | Fan-out of every keystroke and cursor | Batch per viewer per tick; cap cursor rate; read-only viewers get a cheaper stream |
+| Op log slow | Acks slow, editing still feels instant locally | Batch appends; alert on ack latency; clients keep buffering |
+| A client sends a malformed op | The document could diverge or break | Validate every op against the current text on the server; reject and resync that client |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the problem: positions shift under concurrent edits, so naive replication diverges. Show one concrete example and fix it with a transform. Compare OT (central order, small state) with CRDTs (unique IDs, offline-friendly, more metadata), and pick one with a reason. Then the architecture: one owning server per document, an append-only log keyed by `(doc_id, rev)` that also fences a stale owner, snapshots for fast loading, and presence that is broadcast but never stored. Interviewers listen for convergence, intention preservation, and what happens on reconnect.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="The document is &quot;abcdef&quot;. Bob deletes position 2 and the server makes it revision 121. Alice's insert of X at position 5 arrives, made against revision 120. What should the server apply?" options={["Insert X at position 5", "Insert X at position 4", "Insert X at position 6", "Reject Alice's operation"]} answer={1}>
+
+Bob removed a character before Alice's position, so everything after it shifted one place left. Transformed against the delete, Alice's insert goes to position 4, and both copies become "abdeXf".
+
+</MCQ>
+
+<MCQ q="Why route every editor of one document to the same server?" options={["WebSockets cannot cross servers", "One process can then assign a single total order of revisions, which keeps OT simple and makes the log easy to append", "To save memory on clients", "Because CRDTs require it"]} answer={1}>
+
+A single owner turns ordering into a counter. Without it, servers would need to agree on an order for every keystroke, which costs a consensus round per operation. CRDTs do not need a single order, but a single owner still simplifies persistence and permission checks.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What two properties must a collaborative editor guarantee?">
+
+Convergence: once all replicas have all operations, they are identical. Intention preservation: each edit's effect matches what its author meant, for example an inserted word stays where it was typed even if text before it was deleted concurrently.
+
+</Question>
+
+<Question q="Why does a client keep only one operation in flight in server-based OT?">
+
+Every operation the server receives is then based on a revision the server knows, so it transforms it against a simple list of later revisions. Local edits typed meanwhile wait in a buffer and are sent, combined, when the ack arrives.
+
+</Question>
+
+<Question q="What does the (doc_id, rev) primary key protect against, apart from duplicates?">
+
+Two servers both believing they own a document after a partition. Both try to append the same next revision; only one insert succeeds, so the other learns it has lost ownership and stops accepting edits.
+
+</Question>
+
+<Question q="Why are cursors never written to the op log?">
+
+They change many times a second and are meaningless moments later. Storing them would multiply write volume for no lasting value. They are broadcast through the owner with a short time-to-live and rebuilt on reconnect.
+
+</Question>
+
+<Question q="What do CRDTs pay for not needing a central order?">
+
+Metadata: every character carries a unique ID, and deleted characters often remain as tombstones so later operations can still reference them. Libraries compress runs of characters to keep the cost reasonable.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Apply locally first; send operations; converge later.
+- Positions shift under concurrent edits: OT transforms positions, CRDTs replace them with permanent IDs.
+- Server-based OT needs one order per document: one owning server, revisions as a counter, one op in flight per client.
+- The op log keyed by `(doc_id, rev)` is history, recovery and a fence against two owners.
+- Snapshots make loading fast; compaction makes history affordable.
+- Presence is broadcast, batched and never stored.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [What's different about the new Google Docs: making collaboration fast](https://drive.googleblog.com/2010/09/whats-different-about-new-google-docs_22.html): Google on operational transformation in Docs.
+- [How Figma's multiplayer technology works](https://www.figma.com/blog/how-figmas-multiplayer-technology-works/): a central server with CRDT-inspired data structures.
+- [Conflict-free Replicated Data Types (Shapiro et al., 2011)](https://inria.hal.science/inria-00609399): the paper that defined CRDTs.
+- [ot.js](https://github.com/Operational-Transformation/ot.js): a small, readable OT client and server, including the client state machine.
+- [Yjs documentation](https://docs.yjs.dev/): a production CRDT library for collaborative editing.
+- [Peritext](https://www.inkandswitch.com/peritext/): a CRDT for rich-text formatting, and why formatting is hard.
+
+</Reading>

@@ -1,0 +1,466 @@
+---
+title: "Search Autocomplete"
+kind: case
+number: 10
+level: medium
+module: cases-medium
+summary: "Suggest the top completions for a prefix on every keystroke, within tens of milliseconds: a trie with the top-k precomputed at every node, built offline from search logs with time decay, served from memory behind the CDN, freshened by a trending layer and filtered before anyone sees it."
+---
+
+Autocomplete runs on every keystroke, so it is one of the highest-traffic endpoints a search product has and one of the most latency-sensitive: a suggestion that arrives after the user typed the next letter is useless. The good news is that the problem is mostly read-only. Which completions to show for "sys" barely changes from one minute to the next, so the expensive work (counting, ranking, filtering) can happen offline, and the online path becomes a memory lookup. The design is about making that lookup O(prefix length), keeping it fresh enough, and making sure nothing offensive or private ever reaches the dropdown.
+
+<Outcomes>
+
+- Estimate request rate from users, searches and keystrokes, and see why debouncing and caching matter.
+- Build a trie that stores the top-k completions at every node, and explain why computing them at query time is too slow.
+- Rank with time-decayed counts, and add a small real-time layer for trending queries.
+- Serve from memory, swap new versions atomically, and decide when to shard.
+- Filter suggestions for safety and privacy before they are published.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Return the top 5 to 10 completions for a prefix.
+- Rank by popularity, updated at least hourly; trending queries appear within minutes.
+- Per-language suggestions.
+- Never suggest offensive, dangerous or personal queries.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Under about 100 ms from keystroke to suggestions on screen, so the server gets a few milliseconds.
+- Highly available: if suggestions fail, search still works.
+- Slightly stale results are fine.
+
+</div>
+</Columns>
+
+Out of scope: spelling correction and fuzzy matching ("sytem" → "system"), and full personalisation; both are layers on top of the same structure.
+
+## 2. Estimates
+
+Assumptions: **10 million daily users, 10 searches each, about 6 suggestion requests per search** after the client waits for a pause in typing.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Requests   10 M × 10 × 6 = 600 M a day ÷ 86,400 s      ≈ 6,900 /s  (peak ×5 ≈ 35,000 /s)
+Index      keep queries searched ≥ 20 times in 30 days: assume 10 M distinct queries
+           avg 20 characters; shared prefixes → assume ~60 M trie nodes
+           per node: top-5 as 4-byte query IDs + child pointers ≈ 64 B
+           60 M × 64 B                                    ≈ 3.8 GB, plus ~200 MB of query text
+Logs       100 M completed searches a day × ~100 B        ≈ 10 GB a day
+Latency    keystroke → screen ≈ 100 ms; network round trip 20–60 ms; server budget: a few ms
+```
+
+Three conclusions:
+
+1. **The whole index fits in memory on one server.** Four gigabytes is small, so every suggest server holds a full copy. Scale by adding replicas, not by sharding, until the index outgrows a machine.
+2. **The lookup must not depend on how many queries share the prefix.** "s" matches millions of queries; walking them at request time is hopeless within a few milliseconds. The top results for each prefix are computed in advance.
+3. **Many requests never need to reach us.** Short prefixes are shared by everyone, so the browser and the CDN can answer them.
+
+Typing three letters with a 150 ms debounce sends one request, not three:
+
+```timeline title="Typing s, y, s with a 150 ms debounce: one request instead of three" unit="ms"
+Keystrokes | 0-6 cpu "s", 90-96 cpu "y", 170-176 cpu "s"
+Debounce timer | 0-90 idle "reset", 90-170 idle "reset", 170-320 wait "150 ms quiet"
+Request | 320-365 send "GET ?q=sys"
+Response | 365-380 recv
+```
+
+## 3. API
+
+One endpoint carries all the traffic, and it is designed to be cached:
+
+```wire http label="GET https://suggest.example.com/v1/suggest?q=sys&lang=en" dir="server → browser" title="Suggestions for one prefix, cacheable by everyone"
+HTTP/1.1 200 OK  # Usually answered by the browser cache or the CDN
+Cache-Control: public, max-age=300  # The same for every user: share it for 5 minutes
+Content-Type: application/json  # How to read the body
+Content-Length: 124  # ^
+  # Empty line: headers end
+{"q":"sys","suggestions":["system design","system design interview","system of a down","systemctl restart","sysadmin jobs"]}  # Exactly 124 bytes
+```
+
+The response contains no user data, which is what makes `public` caching safe: personalised suggestions, if any, are merged in the browser from the user's own history. The query string is the cache key, so the client normalises the prefix (lower case, trimmed, single spaces) before sending it; otherwise "Sys" and "sys" are cached separately.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/suggest?q=&lang=` | Top completions for a prefix | `200` (possibly empty) | `400` prefix over 100 characters |
+| `POST /admin/v1/blocklist` | Add a term; takes effect at the next build, or immediately via the filter | `201` | `400` |
+| `GET /healthz` | Ready only after a trie version is loaded | `200` | `503` while loading |
+
+## 4. Data model
+
+The offline side is a table of counts; the online side is a versioned snapshot file that each server loads into memory.
+
+```sql title="Aggregated counts (warehouse)"
+-- Written hourly by the aggregation job from the search log.
+CREATE TABLE query_counts (
+  lang   text,
+  day    date,
+  query  text,             -- normalised: lower case, Unicode NFKC, single spaces
+  count  bigint,
+  users  bigint,           -- distinct users who searched it
+  PRIMARY KEY (lang, day, query)
+);
+
+-- The builder's input: 30 days, decayed with a 7-day half-life, popular and common enough.
+SELECT query,
+       sum(count * power(0.5, (current_date - day) / 7.0)) AS score
+FROM query_counts
+WHERE lang = 'en' AND day > current_date - 30
+GROUP BY query
+HAVING sum(count) >= 20 AND max(users) >= 20     -- rare queries can be private: never suggest them
+ORDER BY score DESC
+LIMIT 10000000;
+```
+
+```text title="Serving snapshots (object storage)"
+tries/en/2026-12-12T09.bin    one file per language per build, about 4 GB
+tries/en/2026-12-12T10.bin    servers load the newest, keep the previous for rollback
+tries/en/LATEST               a pointer file naming the current version
+```
+
+The `users` threshold is a privacy rule, not a performance one: a query typed by only one person (a name, an address, an order number) must never become a suggestion for everyone else.
+
+## 5. Architecture
+
+```arch title="Autocomplete: offline build, in-memory serving, a trending layer on top"
+direction down
+user: Browser [browser] (debounce, local cache)
+cdn: CDN [cdn] (popular prefixes)
+svc: Suggest service × N [server] (trie in memory)
+trend: Trending layer [cache] (last-hour counts)
+logs: Search logs [stream] (Kafka)
+build: Trie builder [worker] (hourly)
+snap: Trie snapshots [storage] (versioned)
+user -> cdn: GET /v1/suggest {main}
+cdn -> svc: miss {main}
+svc -> trend: fresh queries
+logs ~> build: counts
+logs ~> trend: recent
+build -> snap: publish
+svc -> snap: load new version
+```
+
+The online path touches only memory: the trie inside the process and a small trending store. Everything that involves counting happens in the builder, which can be slow, retried and tested without anyone noticing.
+
+<Viz kind="flow" spec={{"nodes":[["u","Browser",70,190,"client"],["cdn","CDN / browser cache",260,190,"cdn"],["svc","Suggest service",460,190,"svc"],["trie","Top-k trie (memory)",680,100,"cache"],["logs","Query logs",460,330,"queue"],["build","Offline builder",680,300,"svc"]],"scenarios":[{"name":"Serve and rebuild","steps":[["u","cdn","GET /suggest?q=sys","Debounce keystrokes on the client; popular prefixes are cacheable."],["cdn","svc","miss",""],["svc","trie","lookup \"sys\"","Each trie node stores its precomputed top-k completions: O(prefix length)."],["trie","svc","top 10","","ok"],["svc","u","suggestions","","ok"],["svc","logs","log query","Completed searches are logged.","async"],["logs","build","aggregate counts","A batch job counts queries and rebuilds the trie.","async"],["build","trie","swap in new trie","Atomically replace the old version.","ok"]]}]}} />
+
+### One request, step by step
+
+```sequence title="A prefix request: the CDN first, then one walk down the trie"
+B: Browser [browser]
+C: CDN [cdn]
+S: Suggest service [server]
+T: Trending [cache]
+B -> C: GET /v1/suggest?q=sys
+alt popular prefix, cached
+C --> B: 200 from cache {ok}
+else miss
+C -> S: GET ?q=sys
+note over S: walk s → y → s, read top 10
+S -> T: fresh queries for sys?
+T --> S: 1 trending query
+note over S: merge, filter, top 10
+S --> C: 200, max-age=300
+C --> B: 200 {ok}
+end
+```
+
+## 6. A trie with the answers precomputed
+
+A trie is a tree with one node per prefix: the path s → y → s leads to the node for "sys", and every query starting with "sys" lies below it. Finding the most popular of them by walking the subtree costs time proportional to the subtree, which for short prefixes is millions of nodes. The fix is to **store the answer at every node**: when the builder inserts a query, it offers it to the top-k list of each node on its path. A lookup is then a walk of `len(prefix)` steps and a read of a short list.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="trie.js"
+// A trie where every node stores the k best completions of its prefix,
+// so answering a prefix is one walk down: O(prefix length), whatever the trie's size.
+export class Trie {
+  constructor(k = 5) {
+    this.k = k;
+    this.root = { children: new Map(), top: [] };
+  }
+
+  // Build offline from aggregated scores: call once per distinct query.
+  insert(query, score) {
+    let node = this.root;
+    for (const ch of query) {
+      if (!node.children.has(ch)) node.children.set(ch, { children: new Map(), top: [] });
+      node = node.children.get(ch);
+      this.#offer(node, query, score);              // every prefix of the query may show it
+    }
+  }
+
+  #offer(node, query, score) {
+    node.top.push({ query, score });
+    node.top.sort((a, b) => b.score - a.score || a.query.localeCompare(b.query));
+    if (node.top.length > this.k) node.top.pop();     // keep only the k best
+  }
+
+  suggest(prefix) {
+    let node = this.root;
+    for (const ch of prefix) {
+      node = node.children.get(ch);
+      if (!node) return [];                           // nobody ever searched this prefix
+    }
+    return node.top.map((e) => e.query);
+  }
+}
+
+// After inserting 10 queries ('system design' 9500, 'system design interview' 8800, …):
+// suggest('sy')  → ['system design', 'system design interview', 'system of a down', 'sydney weather', 'symphony']
+// suggest('sys') → ['system design', 'system design interview', 'system of a down', 'systemctl restart', 'sysadmin jobs']
+// suggest('syz') → []
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="trie.py"
+class Node:
+    __slots__ = ("children", "top")
+
+    def __init__(self):
+        self.children: dict[str, "Node"] = {}
+        self.top: list[tuple[float, str]] = []     # (score, query), best first
+
+
+class Trie:
+    """Every node stores the k best completions of its prefix: a lookup is one walk down."""
+
+    def __init__(self, k: int = 5):
+        self.k = k
+        self.root = Node()
+
+    def insert(self, query: str, score: float) -> None:
+        """Build offline from aggregated scores: call once per distinct query."""
+        node = self.root
+        for ch in query:
+            node = node.children.setdefault(ch, Node())
+            node.top.append((score, query))           # every prefix of the query may show it
+            node.top.sort(key=lambda e: (-e[0], e[1]))
+            del node.top[self.k:]                     # keep only the k best
+
+    def suggest(self, prefix: str) -> list[str]:
+        node = self.root
+        for ch in prefix:
+            node = node.children.get(ch)
+            if node is None:
+                return []                             # nobody ever searched this prefix
+        return [q for _, q in node.top]
+
+# t.suggest("sys") → ['system design', 'system design interview', 'system of a down',
+#                     'systemctl restart', 'sysadmin jobs']
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="trie.go"
+package autocomplete
+
+import "sort"
+
+type entry struct {
+	query string
+	score float64
+}
+
+type node struct {
+	children map[rune]*node
+	top      []entry // best first, at most k
+}
+
+// Trie stores, at every node, the k best completions of that prefix.
+type Trie struct {
+	k    int
+	root *node
+}
+
+func New(k int) *Trie { return &Trie{k: k, root: &node{children: map[rune]*node{}}} }
+
+// Insert is called offline, once per distinct query, with its aggregated score.
+func (t *Trie) Insert(query string, score float64) {
+	n := t.root
+	for _, ch := range query {
+		next, ok := n.children[ch]
+		if !ok {
+			next = &node{children: map[rune]*node{}}
+			n.children[ch] = next
+		}
+		n = next
+		n.top = append(n.top, entry{query, score}) // every prefix of the query may show it
+		sort.Slice(n.top, func(i, j int) bool {
+			if n.top[i].score != n.top[j].score {
+				return n.top[i].score > n.top[j].score
+			}
+			return n.top[i].query < n.top[j].query
+		})
+		if len(n.top) > t.k {
+			n.top = n.top[:t.k] // keep only the k best
+		}
+	}
+}
+
+func (t *Trie) Suggest(prefix string) []string {
+	n := t.root
+	for _, ch := range prefix {
+		if n = n.children[ch]; n == nil {
+			return nil // nobody ever searched this prefix
+		}
+	}
+	out := make([]string, len(n.top))
+	for i, e := range n.top {
+		out[i] = e.query
+	}
+	return out
+}
+```
+
+</Tab>
+</Tabs>
+
+The serving format is a compact version of the same structure: query text stored once in a string table, nodes as fixed-size records in one array, each top-k list as a few 4-byte query IDs. Loading is then reading one file into memory, with no per-node allocation, and the server can map it from disk.
+
+<Compare left="Trie in each server's memory" right="Prefix → top-k in a key-value store">
+<div>
+
+- Lookup is a few microseconds; no network call.
+- Every server needs enough RAM for the whole index, and loads a new snapshot every hour.
+- Best while the index fits on one machine, which it does here.
+
+</div>
+<div>
+
+- Precompute `prefix → [top 10]` for every prefix and store it in Redis or Cassandra; servers are stateless.
+- One network round trip per lookup (sub-millisecond in the same zone).
+- Scales past one machine by sharding on the prefix; more rows, since every prefix is a key.
+
+</div>
+</Compare>
+
+## 7. Deep dives
+
+### Ranking with time decay
+
+Raw counts favour old queries forever. Weight each day's count by how old it is, with a half-life: `score = Σ count × 0.5^(age in days / 7)`. A query searched 1,000 times a day for the last week scores about 5,300; one searched 7,000 times on a single day two weeks ago scores 1,750. Recent steady interest wins over an old spike, and seasonal queries fade naturally.
+
+### Freshness: a trending layer
+
+An hourly build is too slow for news: when something happens, people search for it within minutes. A small streaming job counts queries per prefix over the last hour or so in a fast store, and the suggest service merges those few fresh entries with the trie's list at query time. The trending layer holds only queries rising fast and passing the same filters, so it stays small. The next hourly build absorbs them into the main trie.
+
+### Swapping versions safely
+
+The builder writes a complete new snapshot, validates it (size within a few percent of the last one, a set of golden prefixes return sensible results, no blocklisted term present), and only then updates the `LATEST` pointer. Each server loads the new file next to the old one and swaps a single reference, so requests see either the old trie or the new one, never a mix. The previous version stays on disk for an instant rollback.
+
+### When one machine is not enough
+
+Add languages, regions and longer histories and the index can outgrow one server's memory. Shard by **prefix**, so each request goes to exactly one shard: route on the first two characters (every prefix of two or more characters shares them), and answer one-character prefixes from a tiny table every server holds. Prefix ranges are uneven ("s" is far more common than "x"), so assign two-character prefixes to shards by measured load, not alphabetically.
+
+### Filtering
+
+Suggestions are a product statement: the service is putting words in users' mouths. Filters run at build time and again on the trending layer:
+
+- **Blocklists and classifiers** for hate, violence and adult content, with human review for appeals.
+- **Privacy**: drop queries that look like emails, phone numbers or card numbers, and require a minimum number of distinct users per query, so one person's searches never surface for others.
+- **Legal and policy removals**, which the admin API applies immediately at serving time and permanently at the next build.
+
+### The client does half the work
+
+Debounce keystrokes (about 100 to 150 ms), cancel the previous request when a new one starts, cache responses per prefix in memory for the session, and reuse cached results while the user types forward (the top 10 for "syst" is often a subset of the results for "sys"). These cut requests by a large factor before any server is involved.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Suggest service down | No suggestions | Search itself still works; the client hides the dropdown on timeout |
+| Bad build published | Nonsense or offensive suggestions everywhere | Validation before switching `LATEST`; one-step rollback to the previous snapshot |
+| Builder fails for hours | Suggestions grow stale | Keep serving the last good version; alert on snapshot age |
+| A news event | Hourly trie misses it | Trending layer merges fresh queries within minutes |
+| Offensive query trends | Appears as a suggestion | Same filters on the trending layer; immediate removal via admin API |
+| Index outgrows memory | Servers cannot load it | Shard by two-character prefix, assigned by load |
+| Thundering herd after a CDN purge | Spike on suggest servers | Stagger purges; servers answer from memory, so they absorb it |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Do the arithmetic first ("35,000 requests a second at peak, a few milliseconds of server budget"), then say the key move: "Precompute the top-k at every trie node offline, so a lookup is a walk of the prefix length." Separate the offline pipeline (logs, aggregation with time decay, filtering, snapshot) from the online path (memory, CDN, client debounce). Strong answers add the trending layer for freshness, atomic snapshot swaps, and the privacy rule that a rare query never becomes a suggestion.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why store the top-k completions at every trie node instead of finding them when the request arrives?" options={["It uses less memory", "Finding them at request time means visiting the whole subtree below the prefix, which for short prefixes is millions of nodes", "Tries cannot be traversed at request time", "It makes building the trie faster"]} answer={1}>
+
+Precomputing moves the expensive part (ranking everything under a prefix) to the offline build. The online lookup becomes a walk of the prefix length plus reading a short list, regardless of how many queries share that prefix. It costs more memory and a slower build, which is the right trade for a read-only, latency-critical path.
+
+</MCQ>
+
+<MCQ q="Which suggestion response can a CDN safely cache with Cache-Control: public?" options={["One that includes the user's recent searches", "One that depends only on the prefix and language", "One that includes the user's location-specific results from their IP address", "None: suggestions change too often to cache"]} answer={1}>
+
+A shared cache serves the same response to everyone who sends the same URL, so the response must depend only on what is in the URL. Personal history belongs in the browser, merged client-side; location-dependent results would need the location in the URL or a `Vary` strategy the CDN supports.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Estimate peak suggestion requests from 10 million daily users, 10 searches each, 6 requests per search.">
+
+10 M × 10 × 6 = 600 M requests a day ÷ 86,400 ≈ 6,900 per second, about 35,000 at a 5× peak, before browser and CDN caching remove a good share of them.
+
+</Question>
+
+<Question q="How does the trending layer fit with the hourly trie?">
+
+A streaming job counts recent queries per prefix in a fast store. At request time the service merges the few fresh entries with the trie's precomputed list, filters them, and returns the top 10. The next hourly build folds them into the main trie.
+
+</Question>
+
+<Question q="Why require a minimum number of distinct users before a query can be suggested?">
+
+Rare queries can be personal: a name, an address, a tracking number. If one person's search could become a suggestion for others, autocomplete would leak it. A threshold on distinct users, plus pattern filters for emails and phone numbers, prevents that.
+
+</Question>
+
+<Question q="How do servers switch to a new trie version without serving a mix of old and new?">
+
+The builder publishes a complete, validated snapshot and then moves a `LATEST` pointer. Each server loads the new snapshot alongside the old one and swaps a single reference, so every request reads one complete version. The old snapshot stays for rollback.
+
+</Question>
+
+<Question q="The index no longer fits in memory. How do you shard it so each request hits one shard?">
+
+Shard by prefix: route on the first two characters, which every prefix of length two or more shares, and keep one-character prefixes in a small table on every server. Assign two-character prefixes to shards by measured load, since letters are far from evenly used.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Precompute top-k at every trie node; a lookup is a walk of the prefix length.
+- Build offline from time-decayed counts; serve from memory; swap versions atomically.
+- Cache by prefix in the browser and CDN; debounce and cancel on the client.
+- Add a small trending layer for freshness instead of rebuilding constantly.
+- Filter for safety and privacy before publishing: rare queries are never suggested.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Elasticsearch: completion suggester](https://www.elastic.co/guide/en/elasticsearch/reference/current/search-suggesters.html): a production prefix suggester built on in-memory structures.
+- [Redis: ZRANGEBYLEX](https://redis.io/docs/latest/commands/zrangebylex/): lexicographic ranges in a sorted set, a simple way to look up prefixes.
+- [MDN: AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController): cancelling the previous request when the user keeps typing.
+- [Top-K case](/system-design/cases/top-k/): counting heavy hitters in a stream, the core of the trending layer.
+
+</Reading>

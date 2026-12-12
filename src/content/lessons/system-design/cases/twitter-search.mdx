@@ -1,0 +1,620 @@
+---
+title: "Real-Time Search (Twitter / X Search)"
+kind: case
+number: 61
+level: hard
+module: cases-hard
+summary: "Make a post searchable seconds after it is written, across billions of posts: a stream into in-memory index segments with one writer and lock-free readers, postings kept in time order and searched newest first with early termination, time-partitioned shards, sealed segments moved to SSD, and engagement and deletes kept outside the immutable index."
+---
+
+Web search (see the [search engine](/system-design/cases/search-engine/) case) rebuilds its index in big batches and can afford to be hours behind. Real-time search cannot. When a goal is scored, people search for it within seconds, and the results must include posts written a moment ago. The documents are tiny, they arrive by the thousand every second, and most queries want the **newest** matches, not the most relevant ones of all time. Those three facts turn the usual design inside out: the index is built **continuously in memory**, postings are kept in **time order** and read **newest first**, and a query stops as soon as it has enough results.
+
+<Outcomes>
+
+- Size the ingest rate and the RAM needed for a week of posts, and derive the partitioning.
+- Build an in-memory inverted index segment with one writer and lock-free readers, and explain the "publish last" rule.
+- Search newest first with early termination, across segments and partitions.
+- Partition by time so old data becomes immutable and cheap, and move sealed segments to SSD.
+- Keep mutable things (likes, deletes) out of the immutable postings.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Keyword, phrase and hashtag search, with filters such as `from:` and `since:`.
+- A new post is searchable within **about 10 seconds**.
+- Two orderings: **Latest** (reverse time) and **Top** (relevance and engagement).
+- Deleted posts disappear from results quickly.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Query latency under **200 ms** at the 99th percentile.
+- Sustain **tens of thousands** of new posts per second during big events.
+- Searches keep working during ingest spikes, and ingest keeps working during query spikes.
+- The full archive is searchable, more slowly.
+
+</div>
+</Columns>
+
+Out of scope: people search, trends detection, personalisation and the post-storage system itself. Spam filtering happens at ingest and ranking time but is its own subject.
+
+## 2. Estimates
+
+Assume **500 million posts a day**, peaks of **5 times** the average during big events, and **20,000 queries per second**. Keep the most recent **7 days** in memory.
+
+```text title="Back of the envelope"
+Ingest       500 M ÷ 86,400 s                     ≈ 5,800 posts/s, peaks ≈ 29,000/s
+Postings     ~15 distinct terms per post          ≈ 87,000 postings/s, peaks ≈ 430,000/s
+RAM window   7 days × 500 M                       = 3.5 B posts
+             × 15 postings × 4 B                  = 210 GB of postings
+             × 2 for dictionaries, IDs, overhead  ≈ 420 GB → 20 partitions of ~21 GB each
+Fan-out      20,000 queries/s × 20 partitions     = 400,000 partition lookups/s
+Freshness    searchable within ~10 s              → indexing is a stream, never a batch
+```
+
+The conclusions:
+
+1. **The index is written as fast as it is read.** Hundreds of thousands of postings per second arrive while tens of thousands of queries per second read the same structures. Readers and the writer must not block each other.
+2. **A week fits in RAM**, spread over a few dozen machines (plus replicas for query load). Older posts are asked for far less often and can live on SSD.
+3. **Recency is the access pattern.** Most queries are answered entirely from the newest few hours. Anything that lets a query stop early, before it ever touches older data, saves most of the work.
+
+## 3. API
+
+```wire http label="GET https://api.posts.example/v1/search?q=%23PSL+final" dir="client → server" title="A Latest search for a hashtag"
+GET /v1/search?q=%23PSL+final&mode=latest&max=20 HTTP/1.1  # %23 is #; latest = reverse time
+Host: api.posts.example  # The search API
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Results depend on who is asking (blocks, mutes)
+```
+
+```wire http label="Response" dir="server → client" title="200 OK: newest first, with a cursor for the next page"
+HTTP/1.1 200 OK  # Results
+Content-Type: application/json  # How to read the body
+Cache-Control: no-store  # Fresh by definition, and personalised
+Content-Length: 179  # ^
+  # Empty line: headers end
+{"results":[{"id":"1867012345678909004","author":"@lhr_weather","text":"Lahore weather for the final #PSL","createdAt":"2026-12-12T18:04:11Z"}],"nextCursor":"1867012345678909003"}  # Exactly 179 bytes
+```
+
+Two details. IDs are **strings**: they are 64-bit integers, and JavaScript numbers lose precision above 2⁵³. And the cursor is simply "posts older than this ID". Post IDs are time-ordered (Twitter's open-sourced Snowflake generator puts a timestamp in the high bits), so the next page is "the same query, below this ID", which stays correct even while new posts keep arriving at the top.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/search?q=&mode=latest\|top&max=&cursor=` | Search | `200` (possibly partial) | `400` bad query syntax, `429` rate limited |
+| `GET /v1/search/count?q=&granularity=hour` | How many posts matched, over time | `200` | `400` |
+| Stream `posts` (internal) | New posts, partitioned by post ID | consumed by ingesters | lag alerts |
+| Stream `post-deletes` (internal) | Deletions and takedowns | applied within seconds | |
+
+## 4. Data model
+
+The index is a set of **segments**. Each segment holds a fixed maximum number of posts and gives each one a small **local doc ID** in arrival order, so a 32-bit integer can hold both the local ID and the word's position in the post:
+
+```packet title="One posting: 32 bits, two facts"
+0-23: Local doc ID within the segment (up to 16.7 M posts) {accent}
+24-31: Position
+```
+
+Because local IDs only ever increase, **every postings list is automatically sorted by time**: appending is the only write, and reading a list backwards gives the newest matches first. A segment also keeps an array mapping local doc ID to the global post ID, and a **published** mark: the highest local ID that is completely indexed and safe to read.
+
+The posts themselves, and their counters, live outside the index:
+
+```sql title="posts.cql (Cassandra)"
+CREATE TABLE posts (
+  post_id    bigint PRIMARY KEY,    -- Snowflake ID: time-ordered
+  author_id  bigint,
+  text       text,
+  lang       text,
+  created_at timestamp
+);
+
+-- Counters change constantly, so they never go into the immutable index.
+CREATE TABLE post_counters (
+  post_id  bigint PRIMARY KEY,
+  likes    counter,
+  reposts  counter,
+  replies  counter
+);
+```
+
+The index answers "which posts match", newest first; the broker then **hydrates** the results (text, author, counts) from these tables by primary key. Keeping engagement separate is what lets the postings stay append-only.
+
+## 5. Architecture
+
+```arch title="Real-time search: a stream of posts into RAM, queries newest first"
+direction down
+author: Posting apps [mobile]
+post: Post service [service] (stores the post)
+kafka: Posts stream [stream] (Kafka)
+ingest: Ingesters [worker] (tokenize, annotate)
+rt: Real-time index × 20 [memory] (last 7 days, RAM)
+old: Archive index [search] (older, on SSD)
+broker: Search broker [service] (fan-out, merge, rank)
+user: Searchers [user]
+author -> post
+post ~> kafka
+kafka ~> ingest
+ingest -> rt: append {main}
+rt ~> old: sealed segments
+user -> broker
+broker -> rt: newest first
+broker -> old: only if needed
+```
+
+The **post service** stores the post and publishes it to a **stream**. **Ingesters** tokenize it (words, hashtags, mentions, URLs), detect its language and attach static signals such as the author's reputation. Each **real-time index partition** consumes its share of the stream and appends to its current segment; several replicas consume the same share, so each replica builds an identical index on its own, with no copying. The **search broker** fans a query out to the partitions, merges, ranks and hydrates. Segments older than the RAM window are moved to the **archive index** on SSD.
+
+Press Play to follow a post and a search:
+
+<Viz kind="flow" spec={{"nodes":[["w","New posts",80,90,"client"],["k","Ingestion stream",280,90,"queue"],["rt","Real-time index (RAM)",500,90,"db"],["ar","Archive index (SSD)",500,300,"db"],["u","Searcher",80,300,"client"],["br","Search broker",280,300,"lb"],["rk","Ranker",720,190,"svc"]],"scenarios":[{"name":"Index a post","steps":[["w","k","post \"#PSL final tonight\"",""],["k","rt","tokenize + append to postings","Append-only in-memory segments; no locks for readers."],["rt","ar","roll old segments to archive","Days-old data moves to disk-based indexes.","async"]]},{"name":"Search","steps":[["u","br","#PSL",""],["br","rt","query recent partitions","Most searches want recent results; often answered here."],["br","ar","query archive if needed","Only when recent results are not enough."],["br","rk","candidates","Rank by text relevance, recency, engagement, author quality."],["rk","u","results","","ok"]]}]}} />
+
+### From posting to searchable
+
+```sequence title="From posting to searchable in seconds"
+P: Post service [service]
+K: Posts stream [stream]
+I: Index partition [memory]
+S: Search broker [service]
+P -> K: post 9004 (#PSL)
+K -> I: ingester consumes it
+note over I: Tokenize, append to postings, publish
+S -> I: #psl final, newest 20
+I --> S: 9004, 9003, 9001 {ok}
+```
+
+The whole path from posting to searchable is the stream's delivery delay plus a few microseconds of appending: comfortably inside 10 seconds, usually far less. There is no "commit" or "refresh" step, because the reader can see a post the moment it is published.
+
+## 6. The in-memory segment
+
+Two rules make one writer and many readers safe together without locks on the read path:
+
+- **Append only.** The writer never changes an entry once written; it only adds new ones after the end.
+- **Publish last.** The writer adds the post to every one of its terms' lists first, and only then advances the `published` mark. A reader reads the mark once at the start and ignores everything at or above it, so it can never see a post that is half indexed (present under "#psl" but not yet under "final").
+
+In Java or Go, "publish last" also needs a memory barrier, so that a reader that sees the new mark is guaranteed to see the writes before it: a `volatile` field in Java, an atomic or a brief lock in Go. Twitter described this single-writer, lock-free-reader design for its in-memory index in its 2012 paper "Earlybird: Real-Time Search at Twitter".
+
+Searching intersects the terms' postings lists **walking backwards**, newest first, and stops at the limit. A partition holds several segments in time order and searches the newest first, so a query for the 20 latest matches usually never touches an older segment at all.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="realtime-index.js"
+const tokenize = (text) => text.toLowerCase().match(/#?[\p{L}\p{N}_]+/gu) ?? [];
+
+// One in-memory segment of recent posts. A single writer appends; any number of readers search.
+export class Segment {
+  postings = new Map();   // term -> local doc IDs, ascending (= oldest to newest)
+  ids = [];               // local doc ID -> global post ID
+  published = 0;          // docs below this are complete and visible to readers
+
+  constructor(capacity = 2 ** 24) { this.capacity = capacity; }   // 24-bit local doc IDs
+
+  // Writer only. Local IDs only grow, so every postings list is sorted by time for free.
+  add(postId, text) {
+    const doc = this.ids.length;
+    if (doc === this.capacity) return false;          // full: seal this one, start a new segment
+    this.ids.push(postId);
+    for (const term of new Set(tokenize(text))) {
+      if (!this.postings.has(term)) this.postings.set(term, []);
+      this.postings.get(term).push(doc);
+    }
+    this.published = doc + 1;                         // publish last: readers never see half a post
+    return true;
+  }
+
+  // Readers: intersect the terms' lists walking backwards (newest first), stop at `limit`.
+  search(terms, limit) {
+    const max = this.published;                       // read the mark once; ignore anything newer
+    const lists = terms.map((t) => this.postings.get(t) ?? []);
+    const pos = lists.map((l) => { let i = l.length - 1; while (i >= 0 && l[i] >= max) i--; return i; });
+    const hits = [];
+    while (hits.length < limit && pos.every((p) => p >= 0)) {
+      const docs = pos.map((p, i) => lists[i][p]);
+      const lo = Math.min(...docs);
+      if (docs.every((d) => d === lo)) {              // every term is in this post
+        hits.push(this.ids[lo]);
+        pos.forEach((_, i) => pos[i]--);
+      } else {                                        // step the others back to the oldest candidate
+        pos.forEach((_, i) => { while (pos[i] >= 0 && lists[i][pos[i]] > lo) pos[i]--; });
+      }
+    }
+    return hits;
+  }
+}
+
+// A partition: segments in time order. Search the newest first and stop as soon as there are enough.
+export class RealtimeIndex {
+  constructor(capacity = 2 ** 24) {
+    this.capacity = capacity;
+    this.segments = [new Segment(capacity)];          // oldest first; only the last one is writable
+  }
+
+  add(postId, text) {
+    if (!this.segments.at(-1).add(postId, text)) {
+      this.segments.push(new Segment(this.capacity)); // the old one is now sealed (read-only)
+      this.segments.at(-1).add(postId, text);
+    }
+  }
+
+  search(query, limit = 20) {
+    const terms = [...new Set(tokenize(query))], hits = [];
+    if (!terms.length) return hits;
+    for (let s = this.segments.length - 1; s >= 0 && hits.length < limit; s--)
+      hits.push(...this.segments[s].search(terms, limit - hits.length));
+    return hits;                                      // newest first
+  }
+}
+
+const idx = new RealtimeIndex(2);                    // tiny segments, to show more than one
+idx.add(9001, 'PSL final tonight in Lahore #PSL');
+idx.add(9002, 'Traffic is terrible tonight');
+idx.add(9003, '#PSL final: what a catch!');
+idx.add(9004, 'Lahore weather for the final #PSL');
+idx.search('#PSL final');      // [ 9004, 9003, 9001 ]
+idx.search('#PSL final', 2);   // [ 9004, 9003 ]: the oldest segment is never touched
+idx.search('tonight');         // [ 9002, 9001 ]
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="realtime_index.py"
+import re
+
+def tokenize(text):
+    return re.findall(r"#?\w+", text.lower())
+
+# One in-memory segment of recent posts. A single writer appends; any number of readers search.
+class Segment:
+    def __init__(self, capacity=2**24):              # 24-bit local doc IDs
+        self.capacity = capacity
+        self.postings = {}                           # term -> local doc IDs, ascending (oldest to newest)
+        self.ids = []                                # local doc ID -> global post ID
+        self.published = 0                           # docs below this are complete and visible
+
+    # Writer only. Local IDs only grow, so every postings list is sorted by time for free.
+    def add(self, post_id, text):
+        doc = len(self.ids)
+        if doc == self.capacity:
+            return False                             # full: seal this one, start a new segment
+        self.ids.append(post_id)
+        for term in set(tokenize(text)):
+            self.postings.setdefault(term, []).append(doc)
+        self.published = doc + 1                     # publish last: readers never see half a post
+        return True
+
+    # Readers: intersect the terms' lists walking backwards (newest first), stop at `limit`.
+    def search(self, terms, limit):
+        top = self.published                         # read the mark once; ignore anything newer
+        lists = [self.postings.get(t, []) for t in terms]
+        pos = []
+        for lst in lists:
+            i = len(lst) - 1
+            while i >= 0 and lst[i] >= top:
+                i -= 1
+            pos.append(i)
+        hits = []
+        while len(hits) < limit and all(p >= 0 for p in pos):
+            docs = [lst[p] for lst, p in zip(lists, pos)]
+            lo = min(docs)
+            if all(d == lo for d in docs):           # every term is in this post
+                hits.append(self.ids[lo])
+                pos = [p - 1 for p in pos]
+            else:                                    # step the others back to the oldest candidate
+                for i, lst in enumerate(lists):
+                    while pos[i] >= 0 and lst[pos[i]] > lo:
+                        pos[i] -= 1
+        return hits
+
+# A partition: segments in time order. Search the newest first and stop as soon as there are enough.
+class RealtimeIndex:
+    def __init__(self, capacity=2**24):
+        self.capacity = capacity
+        self.segments = [Segment(capacity)]          # oldest first; only the last one is writable
+
+    def add(self, post_id, text):
+        if not self.segments[-1].add(post_id, text):
+            self.segments.append(Segment(self.capacity))   # the old one is now sealed (read-only)
+            self.segments[-1].add(post_id, text)
+
+    def search(self, query, limit=20):
+        terms, hits = list(dict.fromkeys(tokenize(query))), []
+        if not terms:
+            return hits
+        for seg in reversed(self.segments):
+            if len(hits) >= limit:
+                break
+            hits += seg.search(terms, limit - len(hits))
+        return hits                                  # newest first
+
+
+idx = RealtimeIndex(capacity=2)                      # tiny segments, to show more than one
+idx.add(9001, "PSL final tonight in Lahore #PSL")
+idx.add(9002, "Traffic is terrible tonight")
+idx.add(9003, "#PSL final: what a catch!")
+idx.add(9004, "Lahore weather for the final #PSL")
+idx.search("#PSL final")       # [9004, 9003, 9001]
+idx.search("#PSL final", 2)    # [9004, 9003]: the oldest segment is never touched
+idx.search("tonight")          # [9002, 9001]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="realtime.go"
+package realtime
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+)
+
+var tokenRE = regexp.MustCompile(`#?[\p{L}\p{N}_]+`)
+
+func tokenize(text string) []string { return tokenRE.FindAllString(strings.ToLower(text), -1) }
+
+// One in-memory segment of recent posts. A single writer appends; readers search concurrently.
+// The lock is held only to copy slice headers: scans run without it, because entries below the
+// published mark are never modified (appends write past the end, or into a new backing array).
+type Segment struct {
+	mu        sync.RWMutex
+	capacity  int
+	postings  map[string][]int32 // term -> local doc IDs, ascending (oldest to newest)
+	ids       []int64            // local doc ID -> global post ID
+	published int32              // docs below this are complete and visible
+}
+
+func NewSegment(capacity int) *Segment {
+	return &Segment{capacity: capacity, postings: map[string][]int32{}}
+}
+
+// Writer only. Local IDs only grow, so every postings list is sorted by time for free.
+func (s *Segment) Add(postID int64, text string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	doc := int32(len(s.ids))
+	if int(doc) == s.capacity {
+		return false // full: seal this one, start a new segment
+	}
+	s.ids = append(s.ids, postID)
+	seen := map[string]bool{}
+	for _, t := range tokenize(text) {
+		if !seen[t] {
+			seen[t] = true
+			s.postings[t] = append(s.postings[t], doc)
+		}
+	}
+	s.published = doc + 1 // publish last
+	return true
+}
+
+// Readers: snapshot the lists, then intersect them walking backwards (newest first).
+func (s *Segment) Search(terms []string, limit int) []int64 {
+	s.mu.RLock()
+	top, ids := s.published, s.ids
+	lists := make([][]int32, len(terms))
+	for i, t := range terms {
+		lists[i] = s.postings[t]
+	}
+	s.mu.RUnlock()
+
+	pos := make([]int, len(lists))
+	for i, l := range lists {
+		pos[i] = len(l) - 1
+		for pos[i] >= 0 && l[pos[i]] >= top {
+			pos[i]--
+		}
+	}
+	var hits []int64
+	for len(hits) < limit && len(lists) > 0 && slices.Min(pos) >= 0 {
+		lo := lists[0][pos[0]]
+		for i := range lists {
+			lo = min(lo, lists[i][pos[i]])
+		}
+		all := true
+		for i := range lists { // step every list back to the oldest candidate
+			for pos[i] >= 0 && lists[i][pos[i]] > lo {
+				pos[i]--
+			}
+			if pos[i] < 0 || lists[i][pos[i]] != lo {
+				all = false
+			}
+		}
+		if all { // every term is in this post
+			hits = append(hits, ids[lo])
+			for i := range pos {
+				pos[i]--
+			}
+		}
+	}
+	return hits
+}
+
+// A partition: segments in time order. Search the newest first and stop as soon as there are enough.
+type RealtimeIndex struct {
+	mu       sync.RWMutex
+	capacity int
+	segments []*Segment // oldest first; only the last one is writable
+}
+
+func NewRealtimeIndex(capacity int) *RealtimeIndex {
+	return &RealtimeIndex{capacity: capacity, segments: []*Segment{NewSegment(capacity)}}
+}
+
+func (x *RealtimeIndex) Add(postID int64, text string) { // called by the single writer
+	x.mu.RLock()
+	cur := x.segments[len(x.segments)-1]
+	x.mu.RUnlock()
+	if !cur.Add(postID, text) {
+		next := NewSegment(x.capacity)
+		next.Add(postID, text)
+		x.mu.Lock()
+		x.segments = append(x.segments, next) // the old one is now sealed (read-only)
+		x.mu.Unlock()
+	}
+}
+
+func (x *RealtimeIndex) Search(query string, limit int) []int64 {
+	terms := tokenize(query)
+	slices.Sort(terms)
+	terms = slices.Compact(terms)
+	x.mu.RLock()
+	segs := x.segments
+	x.mu.RUnlock()
+	var hits []int64
+	for i := len(segs) - 1; i >= 0 && len(hits) < limit; i-- {
+		hits = append(hits, segs[i].Search(terms, limit-len(hits))...)
+	}
+	return hits // newest first
+}
+```
+
+</Tab>
+</Tabs>
+
+The intersection moves every list's cursor back to the **smallest** (oldest) of the current documents, because any document newer than that is missing from at least one list. When all cursors land on the same document, it contains every term and is a hit. Each list is walked at most once, and with a limit of 20 the walk usually ends after a few dozen steps.
+
+## 7. Deep dives
+
+### Partitioning: by time first
+
+<Compare left="Partition by term" right="Partition by time, then by document">
+<div>
+
+Each machine owns some words and all their postings.
+
+- A one-word query touches one machine.
+- The word of the moment ("#PSL" during the final) puts the whole event's write and read load on one machine.
+- Multi-word queries must ship postings between machines.
+
+</div>
+<div>
+
+Time decides the **segment**: only the newest segment is written. Within a time slice, posts are spread over partitions by post ID.
+
+- Writes are spread evenly whatever the topic.
+- Every query asks every partition, but each one stops early, newest first.
+- Old segments are immutable, so they can be compacted, moved to SSD and cached freely.
+
+</div>
+</Compare>
+
+Time partitioning matches the access pattern twice over: writes only ever go to "now", and most reads only need "recently".
+
+### The segment lifecycle
+
+```state title="An index segment's life"
+active: Active {accent}
+sealed: Sealed {ok}
+ssd: Archived to SSD
+active -> sealed: full
+sealed -> ssd: 7 days old
+```
+
+A segment is **active** while it accepts posts. When it reaches its capacity (16.7 million posts with 24-bit local IDs), it is **sealed**: no more writes, so it can be rewritten into a more compact, read-optimised form with tighter arrays and compressed postings. After the RAM window it is **archived**: written to SSD in a disk-friendly format and served by archive machines that are queried only when the recent index cannot fill a page (rare words, old dates, `until:` filters).
+
+### Latest versus Top
+
+**Latest** is what the index does natively: walk newest first, filter, stop at 20. **Top** needs ranking, and ranking needs candidates. The broker asks each partition for, say, the newest few thousand matches, scores them by text relevance, engagement, author reputation and freshness, and keeps the best. Engagement counts change every second, so they live in a separate in-memory table indexed by post ID (fed by a likes and reposts stream) and are read at ranking time, never written into postings.
+
+### Deletes and edits
+
+Postings are append-only, so a delete cannot remove anything from them. Each segment keeps a **deleted bitmap**, one bit per local doc ID, set by the `post-deletes` stream within seconds and checked when a match is found. Sealed segments drop deleted documents when they are compacted. An edit is a delete plus a new post. Visibility that depends on the searcher (blocks, mutes, protected accounts) is applied by the broker after merging, because the index is shared by everyone.
+
+### Spikes
+
+During a big event the same few queries arrive tens of thousands of times a minute. A **result cache with a TTL of a few seconds** in the broker collapses them: a two-second-old answer to "#PSL" is still fresh enough, and the partitions see one query per key every two seconds instead of thousands. On the write side the stream absorbs ingest bursts; if indexing falls behind, the index is a little staler for a minute, and the posts are never lost.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| An index replica crashes | Its in-memory segments are gone | Other replicas serve; the new one reloads sealed segments from storage and replays the active segment from the stream |
+| Ingesters fall behind during a spike | New posts take longer to appear | The stream buffers; add ingesters; alert on lag in seconds |
+| One partition is slow | Every query waits for it | Deadline at the broker, partial results, a hedged request to another replica |
+| A deleted post still appears | Legal and trust problems | Deletes stream applied within seconds; the broker re-checks hydrated posts |
+| A hot query storm | Partitions saturate | Short-TTL result cache in the broker |
+| The RAM window fills faster than planned | Memory pressure | Seal and archive segments earlier; the archive serves the overflow |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start from the access pattern: "Writes are a stream and reads want the newest matches, so I index in memory, append-only, with local doc IDs in arrival order. Postings are sorted by time for free, and a query walks them backwards and stops at the limit." Then explain one writer and lock-free readers (append only, publish last), time-partitioned segments that are sealed and archived, and engagement and deletes kept outside the postings. Interviewers listen for early termination, why term partitioning breaks on trending topics, and how a replica recovers its memory.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="The writer adds a post to the postings of &quot;#psl&quot;, then of &quot;final&quot;, then advances the published mark. Why must the mark move last?" options={["To keep the postings sorted", "So a reader never sees a post that is indexed under some of its terms but not yet the others", "Because the mark is also the post's ID", "To make deletes faster"]} answer={1}>
+
+A reader reads the mark once and ignores everything at or above it. If the mark moved first, a reader could find the post under "#psl" but not under "final" and return inconsistent results. Moving it last means a post becomes visible only when it is complete.
+
+</MCQ>
+
+<MCQ q="Why does a Latest query for 20 results usually not touch older segments at all?" options={["Older segments are deleted after a day", "Postings are in time order, so walking the newest segment backwards finds the 20 newest matches first and the search stops", "Older segments do not contain hashtags", "The broker caches every query forever"]} answer={1}>
+
+Local doc IDs increase with arrival time, so each postings list is sorted oldest to newest. Walking backwards from the newest segment yields matches in reverse time order, and the search stops at the limit. Older segments are only needed when the newest one has fewer than 20 matches.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive how much RAM a week of posts needs.">
+
+500 million posts a day for 7 days is 3.5 billion posts. At about 15 distinct terms per post and 4 bytes per posting, that is 210 GB of postings; doubling for dictionaries, ID arrays and overhead gives about 420 GB, for example 20 partitions of about 21 GB each, before replication.
+
+</Question>
+
+<Question q="Why are like and repost counts kept out of the index?">
+
+They change constantly, and the postings are append-only so that readers need no locks. Writing counts into the index would mean updating existing entries. Instead, counts live in a separate table read at ranking time, and the index only says which posts match.
+
+</Question>
+
+<Question q="How does a post get deleted from an append-only index?">
+
+It is not removed. A deleted bitmap per segment marks its local doc ID, the search checks the bit when it finds a match, and compaction of sealed segments drops deleted documents physically. The deletes stream applies the bit within seconds.
+
+</Question>
+
+<Question q="A replica restarts with empty memory. How does it rebuild?">
+
+Sealed segments are persisted, so it loads them from storage. The active segment exists only in memory, so it replays the posts stream from the offset where that segment began. Because every replica consumes the same partition of the stream in the same order, it rebuilds an identical index.
+
+</Question>
+
+<Question q="Why does a cursor of &quot;older than post ID X&quot; work for paging while new posts arrive?">
+
+Post IDs are time-ordered, so "older than X" is a fixed set that new posts never join; new posts always have larger IDs. An offset-based cursor ("skip the first 20") would shift as new posts arrive at the top and show duplicates.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Index continuously in memory: append-only postings with local doc IDs in arrival order.
+- One writer, lock-free readers: append only, publish last, read the mark once.
+- Postings are time-ordered for free; walk them backwards and stop at the limit.
+- Partition by time first: only "now" is written, old segments are sealed, compacted and archived.
+- Keep mutable things (counts, deletes, per-user visibility) outside the postings.
+- Short-TTL caches absorb the query storms that big events bring.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Twitter Snowflake](https://github.com/twitter-archive/snowflake): the time-ordered 64-bit ID generator that makes "older than this ID" a time cursor.
+- [Elasticsearch: near real-time search](https://www.elastic.co/guide/en/elasticsearch/reference/current/near-real-time.html): how a segment-based engine makes new documents searchable without a full commit.
+- [Introduction to Information Retrieval](https://nlp.stanford.edu/IR-book/): postings lists, intersection and index compression.
+- [Designing Data-Intensive Applications](https://dataintensive.net/): logs, stream processing and derived data, the model behind stream-fed indexes.
+
+</Reading>

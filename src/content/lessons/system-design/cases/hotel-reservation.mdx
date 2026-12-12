@@ -1,0 +1,375 @@
+---
+title: "Hotel Reservation System"
+kind: case
+number: 27
+level: medium
+module: cases-medium
+summary: "Book a room type for a range of nights: inventory per room type per night, an all-or-nothing conditional update with a controlled overbooking limit, client-generated IDs that make retries safe, and a fast but fallible search cache in front."
+---
+
+A hotel booking looks like buying a product, with one twist that changes the data model: the thing being sold is **a room type for a set of nights**. A three-night stay is three units of inventory on three different dates, and the booking must take all three or none. Add a deliberate overbooking policy, guests who double-click "Book", and a search page that is read a hundred times for every booking, and you have a compact case about correctness under concurrency, with almost no scaling pressure on the write path.
+
+<Outcomes>
+
+- Model inventory per room type per night, and explain why not per physical room.
+- Reserve a multi-night stay atomically with one conditional `UPDATE` and a row-count check, including an overbooking limit.
+- Make booking idempotent with a client-generated reservation ID.
+- Keep search fast with cached availability, and explain why the booking must re-check.
+- Shard by hotel so every booking transaction stays on one database.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Search hotels by city, dates and guests; see room types, prices and availability.
+- Reserve a room type for a date range; view, change and cancel it.
+- Allow controlled overbooking, by default up to 10% per room type per night.
+- Hotel staff can change how many rooms are for sale.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Never confirm beyond the allowed limit**, however many guests book at once.
+- Search is fast; a booking may take a second.
+- A retried or double-clicked booking creates one reservation.
+- Search stays up even if booking is degraded.
+
+</div>
+</Columns>
+
+Out of scope: payments in depth (see the [payments](/system-design/cases/payments/) case), dynamic pricing, assigning a physical room (done at check-in), loyalty programmes and reviews.
+
+## 2. Estimates
+
+Assumptions: **5,000 hotels** with **200 rooms** each in **20 room types**, **70% occupancy**, stays of **3 nights** on average, bookable **a year ahead**, and **100 searches per booking**.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Rooms          5,000 hotels × 200 rooms                          = 1 M rooms
+Bookings       1 M × 70% occupied = 700,000 room-nights a night
+               ÷ 3 nights per stay                               ≈ 233,000 bookings/day
+               ÷ 86,400 s                                        ≈ 3 /s      (peak ×10 ≈ 30 /s)
+Row updates    3 nights per booking                              ≈ 9 /s      (peak ≈ 90 /s)
+Inventory      5,000 × 20 room types × 365 nights                = 36.5 M rows
+               × ~50 bytes                                       ≈ 2 GB: fits in memory
+Searches       233,000 × 100 ≈ 23 M/day                          ≈ 270 /s    (peak ×5 ≈ 1,350 /s)
+```
+
+Three conclusions:
+
+1. **The write path is tiny.** Thirty bookings a second at peak is nothing for one relational primary. This case is about correctness, not throughput.
+2. **The inventory fits in RAM.** Two gigabytes of rows means every booking's reads are served from memory; sharding, if any, is for isolation and growth, not size.
+3. **Search is the load.** It runs a hundred times more often than booking, so it reads from a cache. A cache can be wrong, so the booking is the authority.
+
+## 3. API
+
+The client creates the reservation ID **before** sending the request and reuses it on every retry. Dates are a half-open range: `checkIn` is the first night, `checkOut` is the morning of departure and is not a night stayed:
+
+```wire http label="POST https://api.hotels.example/v1/reservations" dir="app → server" title="Book two nights: 20 and 21 December"
+POST /v1/reservations HTTP/1.1  # Create a reservation
+Host: api.hotels.example  # The booking API
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…  # The guest
+Content-Type: application/json  # How to read the body
+Content-Length: 115  # ^
+  # Empty line: headers end
+{"reservationId":"r-7c1d9e","hotelId":871,"roomTypeId":3,"checkIn":"2026-12-20","checkOut":"2026-12-22","guests":2}  # The ID came from the app
+```
+
+```wire http label="Response" dir="server → app" title="Confirmed, with the server's price"
+HTTP/1.1 201 Created  # Both nights are held
+Location: https://api.hotels.example/v1/reservations/r-7c1d9e  # The client already knew this ID
+Content-Type: application/json  # How to read the body
+Content-Length: 96  # ^
+  # Empty line: headers end
+{"reservationId":"r-7c1d9e","status":"confirmed","nights":2,"totalCents":36000,"currency":"EUR"}  # Price computed on the server
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/hotels?city=&checkIn=&checkOut=&guests=` | Search (cached availability) | `200` | `400` bad dates |
+| `GET /v1/hotels/{id}/availability?checkIn=&checkOut=` | Live availability per room type | `200` | `404` |
+| `POST /v1/reservations` | Book; a repeat with the same ID replays the result | `201` | `409` sold out, `422` invalid range |
+| `GET /v1/reservations/{id}` | Read a booking | `200` | `404` |
+| `PATCH /v1/reservations/{id}` | Change dates or room type | `200` | `409` new dates unavailable (old booking kept) |
+| `DELETE /v1/reservations/{id}` | Cancel | `204` | `409` past the cancellation deadline |
+
+## 4. Data model
+
+Availability is a property of **a room type on a night**, so that is the row:
+
+```sql title="schema.sql"
+CREATE TABLE room_type_inventory (
+  hotel_id      bigint NOT NULL,
+  room_type_id  int    NOT NULL,
+  night         date   NOT NULL,              -- one row per night; a 3-night stay touches 3 rows
+  total         int    NOT NULL,              -- rooms of this type for sale that night
+  reserved      int    NOT NULL DEFAULT 0,
+  overbook_pct  int    NOT NULL DEFAULT 10,   -- hotel policy, stored as data
+  PRIMARY KEY (hotel_id, room_type_id, night),
+  CHECK (reserved <= total * (100 + overbook_pct) / 100)   -- integer maths rounds down
+);
+
+CREATE TABLE reservations (
+  id            text   PRIMARY KEY,           -- generated by the client; a retry reuses it
+  hotel_id      bigint NOT NULL,
+  room_type_id  int    NOT NULL,
+  guest_id      bigint NOT NULL,
+  check_in      date   NOT NULL,
+  check_out     date   NOT NULL CHECK (check_out > check_in),   -- exclusive: not a night stayed
+  status        text   NOT NULL,              -- confirmed | cancelled
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX reservations_guest ON reservations (guest_id, check_in DESC);
+```
+
+The primary key `(hotel_id, room_type_id, night)` puts a stay's nights next to each other in the index, so a booking is one range scan. Every booking touches exactly one hotel, so partitioning by `hotel_id` keeps every booking transaction on one shard: no distributed transactions, ever. Search by city does not use this table at all; it reads a search index and the availability cache.
+
+<Compare left="Inventory per physical room" right="Inventory per room type">
+<div>
+
+- Guest books room 412 for three nights.
+- Fragmentation: three rooms may each be free on two of the three nights, and the hotel still cannot sell the stay.
+- Every booking must pick a room, which is a small assignment problem under concurrency.
+
+</div>
+<div>
+
+- Guest books "Deluxe double" for three nights; the count drops on each night.
+- Any stay fits as long as every night has a free room of that type.
+- The hotel assigns physical rooms at check-in, when it knows the whole picture.
+
+</div>
+</Compare>
+
+## 5. Architecture
+
+```arch title="Search reads a cache; booking writes the source of truth"
+direction down
+guest: Guest app [mobile]
+gw: API gateway [gateway] (auth, rate limits)
+search: Search [search] (city, dates)
+book: Reservations [service] (stateless)
+cache: Availability cache [cache] (seconds old)
+db: Inventory + bookings [db] (sharded by hotel)
+pay: Payments [payment]
+guest -> gw
+gw -> search, book
+search -> cache
+book -> db: conditional UPDATE {main}
+book -> pay
+db ~> cache: changes (CDC)
+```
+
+Search and booking are separate services with separate data paths. Search answers from a cache of availability that is kept up to date by a change-data-capture stream from the inventory database, so it may be a few seconds behind. Booking always goes to the database. Press Play to watch a booking:
+
+<Viz kind="flow" spec={{"nodes":[["g","Guest",70,190,"client"],["api","Reservation service",290,190,"svc"],["db","Inventory DB",520,190,"db"],["pay","Payments",520,330,"ext"],["c","Search cache",290,50,"cache"]],"scenarios":[{"name":"Book","steps":[["g","api","reserve deluxe 20–22 Dec (id r-77)","The client generates the reservation ID up front; a retry reuses it."],["api","db","BEGIN; UPDATE inventory SET reserved = reserved + 1 WHERE … AND reserved + 1 <= total × 1.1","One conditional update per night, in one transaction: either all nights succeed or none."],["db","api","2 rows updated","","ok"],["api","db","INSERT reservation r-77; COMMIT","Primary key on r-77 rejects duplicates."],["api","pay","charge",""],["api","g","confirmed","","ok"],["api","c","invalidate availability","","async"]]}]}} />
+
+### A booking, and its retry
+
+```sequence title="All nights or none; the same ID replays the result"
+G: Guest app [mobile]
+R: Reservations [service]
+D: Inventory DB [db]
+G -> R: POST /v1/reservations
+    reservationId: r-7c1d9e
+R -> D: INSERT r-7c1d9e; UPDATE 2 nights
+alt 2 rows updated
+D --> R: 2 {ok}
+R -> D: COMMIT
+R --> G: 201 confirmed {ok}
+else fewer than 2
+D --> R: 1
+R -> D: ROLLBACK
+R --> G: 409 sold out {err}
+end
+... the 201 is lost; the app retries ...
+G -> R: POST, same reservationId
+R -> D: INSERT … ON CONFLICT DO NOTHING
+D --> R: 0 rows: exists
+R --> G: 201 (replayed) {ok}
+```
+
+## 6. Booking without overbooking beyond the limit
+
+This is the heart of the case, and the database does the work. One transaction claims the reservation ID, then increments every night of the stay in **one** conditional `UPDATE`, and checks how many rows it changed:
+
+```sql title="Book 871 / room type 3 for the nights of 20 and 21 December"
+BEGIN;
+
+INSERT INTO reservations (id, hotel_id, room_type_id, guest_id, check_in, check_out, status)
+VALUES ('r-7c1d9e', 871, 3, 42, '2026-12-20', '2026-12-22', 'confirmed')
+ON CONFLICT (id) DO NOTHING
+RETURNING id;            -- no row: this is a retry. ROLLBACK and return the stored booking.
+
+UPDATE room_type_inventory
+SET    reserved = reserved + 1
+WHERE  hotel_id = 871 AND room_type_id = 3
+  AND  night >= '2026-12-20' AND night < '2026-12-22'        -- check-out morning is not a night
+  AND  reserved + 1 <= total * (100 + overbook_pct) / 100;   -- the overbooking limit
+-- Rows updated must equal the number of nights (2). Fewer: ROLLBACK and answer 409.
+
+COMMIT;
+```
+
+Why each piece is there:
+
+- **The row count is the answer.** If any night is full, or has no inventory row at all (beyond the booking window), that row is not updated, the count comes back short, and the whole transaction rolls back. All nights or none.
+- **The check and the increment are one statement.** Two guests booking the last room both run the `UPDATE`; the second waits for the first one's row lock, then re-evaluates the `WHERE` clause against the committed row and finds it full. No read-then-write gap exists to race through.
+- **Claiming the ID first** makes duplicates cheap. A concurrent duplicate blocks on the primary key until the first commits, then inserts nothing and returns the stored booking. It never touches inventory, so it cannot double-count.
+- **Lock order.** The `UPDATE` walks the primary key in date order, so two overlapping stays lock their shared nights in the same order and do not deadlock each other. If your database might choose different plans, lock the rows first with `SELECT … ORDER BY night FOR UPDATE`.
+- **The `CHECK` constraint** repeats the limit, so even a buggy code path cannot push `reserved` past it.
+
+Running this against a test database with `total = 20` and 10% overbooking accepted exactly 22 two-night bookings and refused the 23rd. A night with `total = 7` accepted 7: `7 × 110 / 100` rounds down to 7, so small room types effectively get no overbooking, which is usually what hotels want.
+
+Showing availability for a date range is the same idea read-only: a room type is available if **every** night has room.
+
+```sql title="Which room types are free for the whole stay?"
+SELECT room_type_id,
+       min(total * (100 + overbook_pct) / 100 - reserved) AS rooms_left
+FROM   room_type_inventory
+WHERE  hotel_id = 871 AND night >= '2026-12-20' AND night < '2026-12-22'
+GROUP  BY room_type_id
+HAVING count(*) = 2                      -- an inventory row for every night
+   AND min(total * (100 + overbook_pct) / 100 - reserved) > 0;
+```
+
+### Locking styles
+
+<Compare left="Pessimistic: SELECT … FOR UPDATE" right="Optimistic: conditional UPDATE or version column">
+<div>
+
+- Lock the night rows, read them, decide in code, update, commit.
+- Easy to reason about; other bookings for those nights wait.
+- Holding locks while calling anything slow (a payment provider) is a trap.
+
+</div>
+<div>
+
+- Put the condition in the `UPDATE`, or compare a `version` column, and check the row count.
+- No lock is held between reading and writing; conflicts show up as 0 rows.
+- Ideal when conflicts are rare, which they are: bookings per room type per night are few.
+
+</div>
+</Compare>
+
+## 7. Deep dives
+
+### Overbooking is policy, not a bug
+
+Some guests cancel late or never arrive, so hotels sell slightly more rooms than they have. Storing `overbook_pct` per row makes it a business setting the hotel can change per room type and per night, for example zero on a night when the hotel is hosting a wedding. When overbooking materialises, the hotel moves the extra guest to a comparable hotel at its own cost. The system's job is to make sure overbooking only ever happens **within** the limit the hotel chose.
+
+### Search and the availability cache
+
+Search runs a hundred times per booking, so it never touches the inventory database. A cache holds, per hotel and room type, the rooms left on each night, updated by change data capture within seconds. Search filters and ranks hotels using it, and may show a room that sold a second ago. That is acceptable because the booking re-checks: the guest sees "sold out, here are alternatives" instead of a wrong confirmation. The reverse mistake, hiding rooms that are free, only costs a sale, so the cache can be refreshed lazily.
+
+### Changing and cancelling
+
+A date change is a cancel plus a new booking **in one transaction**: decrement the old nights, increment the new ones with the conditional `UPDATE`, and roll back if the new nights do not all succeed. The guest never loses the old booking because the new dates were full. A cancel decrements each night and sets `status = 'cancelled'` only `WHERE status = 'confirmed'`, so a repeated cancel changes nothing.
+
+### Paying up front
+
+If the guest pays at booking time, use the pattern from the [e-commerce](/system-design/cases/ecommerce/) case: insert the reservation as `pending` with an expiry, increment the nights, charge the card with an idempotency key, then confirm. A sweeper releases unpaid holds. If the guest pays at the hotel, the booking is confirmed immediately and the card is only stored as a guarantee.
+
+### Finding a reservation by ID
+
+Reservations live on the shard of their hotel, but the ID is generated by the client and says nothing about the hotel. Either include the hotel in every URL (`/hotels/871/reservations/r-7c1d9e`), or keep a small global table from reservation ID to hotel, written in the same flow. The guest's "my trips" list comes from a per-guest index that can be updated asynchronously.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Double click or retry | Two requests for one stay | Client-generated ID; `ON CONFLICT DO NOTHING` replays the first result |
+| Two guests take the last room | Only one should win | Conditional `UPDATE`; the loser updates 0 rows and gets `409` |
+| One night of the stay is full | Partial booking | Row count must equal the number of nights, else roll back |
+| Availability cache stale | Search shows a room that is gone | Booking re-checks; offer alternatives |
+| Inventory primary fails | Bookings fail briefly; search unaffected | Failover to a synchronous replica |
+| Popular event night | Many bookings on a few rows | Row locks are held for milliseconds; at tens per second this is fine |
+| Payment times out after the hold | Room held, guest unsure | Hold expires; the client retries with the same ID |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the model: "inventory is a count per room type per night; a stay is a range of those rows." Then the booking transaction: claim the client-generated ID, one conditional `UPDATE` over the nights with the overbooking limit in the `WHERE` clause, and require the row count to equal the number of nights. Point out that the write rate is tiny, so the challenge is correctness, while search is cached and allowed to be stale because booking re-checks. Interviewers like hearing the half-open date range and why rooms are assigned at check-in.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A guest books 20 to 23 December (3 nights). The conditional UPDATE over those nights reports 2 rows updated. What happened, and what should the service do?" options={["Two rooms were booked; confirm the reservation", "One night is full or has no inventory row; roll back and answer 409", "Retry the third night in a separate transaction", "Confirm, since overbooking allows it"]} answer={1}>
+
+Each night is one row; a row is updated only if that night has room under the limit. Two of three means one night failed the condition or does not exist. Committing would create a stay with a missing night, so the transaction rolls back and nothing is booked.
+
+</MCQ>
+
+<MCQ q="Why does the mobile app generate the reservation ID before sending the booking request?" options={["Client IDs are shorter", "A retry after a lost response reuses the ID, and the primary key turns the duplicate into a replay instead of a second booking", "It hides the server's sequence numbers", "It chooses the database shard"]} answer={1}>
+
+The app cannot tell a request that failed from a response that was lost. With a fixed ID, sending again is safe: the first `INSERT` wins and every repeat finds it and returns the stored result.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the booking rate from 1 million rooms, 70% occupancy and 3-night stays.">
+
+700,000 rooms are occupied on a given night. Each stay lasts 3 nights, so about 700,000 ÷ 3 ≈ 233,000 stays begin per day: roughly 3 bookings per second, 30 at a 10× peak. Tiny for one database.
+
+</Question>
+
+<Question q="Why store inventory per room type per night rather than per physical room?">
+
+Booking a specific room fragments inventory: a stay can fail even though a room of the right type is free every night, just not the same room. Counting per type avoids that, keeps the booking to one counter per night, and leaves physical room assignment to check-in.
+
+</Question>
+
+<Question q="A room type has total = 20 and overbook_pct = 10. How many bookings fit on one night? And with total = 7?">
+
+`20 × 110 / 100 = 22`. With integer division, `7 × 110 / 100 = 7`: small room types get no overbooking because the limit rounds down.
+
+</Question>
+
+<Question q="Why is the check-out date excluded from the nights of a stay?">
+
+The guest leaves on the check-out morning and does not use the room that night, so another guest can arrive the same day. Treating dates as a half-open range `[checkIn, checkOut)` makes the number of nights simply `checkOut − checkIn`.
+
+</Question>
+
+<Question q="How do you change a booking's dates without risking losing it?">
+
+In one transaction: release the old nights, reserve the new nights with the conditional `UPDATE`, and check the row count. If the new nights are not all available, roll back, and the old booking is untouched.
+
+</Question>
+
+<Question q="Search showed a room as available, but booking says sold out. Is that a bug?">
+
+No. Search reads a cache that can be seconds old; the booking transaction is the authority. The system must never confirm a room that is not there, but it may occasionally show one that just sold. Show alternatives and move on.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Inventory is a count per room type per night; a stay is a half-open range of nights.
+- One conditional `UPDATE` with the overbooking limit in the `WHERE` clause; the row count must equal the number of nights.
+- A client-generated reservation ID plus `ON CONFLICT DO NOTHING` makes retries replay, not rebook.
+- Shard by hotel: every booking stays on one shard.
+- Search reads a cache and may be stale; booking re-checks and is the authority.
+- Overbooking is a stored policy, enforced by the database, never an accident.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [PostgreSQL: transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html): how a waiting `UPDATE` re-checks its `WHERE` clause under Read Committed.
+- [PostgreSQL: INSERT … ON CONFLICT](https://www.postgresql.org/docs/current/sql-insert.html): the upsert and do-nothing forms used for idempotent creates.
+- [Martin Fowler: optimistic offline lock](https://martinfowler.com/eaaCatalog/optimisticOfflineLock.html) and [pessimistic offline lock](https://martinfowler.com/eaaCatalog/pessimisticOfflineLock.html): the two families of concurrency control.
+- [IETF draft: the Idempotency-Key HTTP header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/): a standard way to make `POST` safe to retry.
+
+</Reading>

@@ -1,0 +1,546 @@
+---
+title: "Distributed Message Queue (Kafka)"
+kind: case
+number: 40
+level: hard
+module: cases-hard
+summary: "A durable, partitioned, replicated log that moves a gigabyte a second between producers and consumers: append-only segments, offsets instead of acknowledgements, in-sync replicas and the high watermark, consumer groups, delivery semantics, retention and compaction."
+---
+
+A traditional message queue hands each message to a consumer and deletes it once acknowledged. Kafka took a different idea from databases: keep an **append-only log**, let every consumer remember its own position in it, and delete data only by age or size. That one change explains almost everything else: replaying yesterday's events is just resetting a number, a hundred independent consumers cost the broker almost nothing, and the disk access pattern is sequential, which is why a few dozen machines can carry a gigabyte a second. This case designs that system: partitions, segments, replication, consumer groups and the delivery guarantees that fall out of them.
+
+<Outcomes>
+
+- Size a cluster from message rate, size, replication and retention.
+- Explain why an append-only log with consumer-held offsets scales differently from a queue that deletes on acknowledgement.
+- Implement a partitioned log with segments, key-based partitioning and per-group offsets.
+- Explain in-sync replicas, the high watermark, `acks=all` and `min.insync.replicas`, and what each protects against.
+- Choose at-most-once, at-least-once or exactly-once processing, and say what each costs.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Producers publish messages to named topics, optionally with a key.
+- Messages with the same key are delivered in the order they were written.
+- Consumer groups share a topic's work; each group gets every message.
+- Retention by time or size; consumers can rewind and replay.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Throughput:** about 1 GB/s in, several GB/s out.
+- **Latency:** a few milliseconds from produce to consume.
+- **Durability:** no acknowledged message is lost when a broker dies.
+- **Horizontal scale:** add brokers and partitions without downtime.
+
+</div>
+</Columns>
+
+Out of scope: per-message routing rules and priorities (classic broker features this design deliberately drops), delayed delivery, and stream processing itself (a consumer, not part of the log).
+
+## 2. Estimates
+
+Assumptions: **1 million messages a second**, **1 KB each**, **replication factor 3**, **7 days of retention**, **3 consumer groups** reading everything.
+
+```text title="Back of the envelope (assumptions, rounded)"
+Ingress     1 M/s × 1 KB                            = 1 GB/s
+Disk writes × 3 replicas                            = 3 GB/s across the cluster
+Retention   1 GB/s × 604,800 s                      ≈ 605 TB, × 3 replicas ≈ 1.8 PB
+Brokers     1.8 PB ÷ ~40 TB usable each             ≈ 45 brokers
+Per broker  3 GB/s ÷ 45                             ≈ 67 MB/s written, a small share of a modern disk
+Egress      3 groups × 1 GB/s                       = 3 GB/s, mostly from the page cache
+Partitions  if one consumer instance handles ~10 MB/s: 1 GB/s ÷ 10 MB/s = 100 partitions minimum
+```
+
+What the numbers say:
+
+1. **Retention, not throughput, sizes the cluster.** Each broker writes a modest 67 MB/s, but the cluster must hold 1.8 PB.
+2. **Consumers that keep up read from memory.** Recent data is still in the operating system's page cache, so three groups reading the head of the log cost network, not disk.
+3. **Partitions are the unit of parallelism.** A group can have at most one active consumer per partition, so the partition count caps consumer parallelism. Choose it for the peak you expect, with headroom, because changing it later reshuffles which key goes to which partition.
+
+## 3. API
+
+Kafka speaks a binary protocol over long-lived TCP connections, not HTTP: there are no URLs or `Content-Length` headers, and every request is a length-prefixed binary message. Here is a produce request in logical form:
+
+```wire label="Produce request (logical form of the binary protocol)" title="Two records for partition 1 of the orders topic"
+ProduceRequest  acks=-1  timeout_ms=30000  # -1 means all in-sync replicas must have it
+  topic=orders  partition=1  # The producer hashed each key to pick partition 1
+    RecordBatch  producer_id=4012  producer_epoch=0  base_sequence=230  # Idempotence: the broker drops a batch it has already seen
+      record  key=user-1  value={"order":11,"total":4200}  # The value is opaque bytes to the broker
+      record  key=user-2  value={"order":12,"total":990}  # Batched and compressed together
+```
+
+```wire label="Produce response" title="The log assigned offsets 8 and 9"
+ProduceResponse  topic=orders  partition=1  error_code=0  base_offset=8  # Records got offsets 8 and 9, in order
+```
+
+Batching is what makes the protocol efficient: a producer collects records for a few milliseconds (`linger.ms`), compresses the whole batch, and sends one request per partition leader. The batch travels to disk, to followers and to consumers in the same format, without being unpacked.
+
+| Request | Purpose | Common errors |
+| --- | --- | --- |
+| `Metadata` | Which broker leads which partition | `UNKNOWN_TOPIC_OR_PARTITION` |
+| `Produce` | Append a batch to a partition | `NOT_LEADER_OR_FOLLOWER` (refresh metadata, retry), `NOT_ENOUGH_REPLICAS`, `MESSAGE_TOO_LARGE` |
+| `Fetch` | Read from an offset (consumers and followers) | `OFFSET_OUT_OF_RANGE` (deleted by retention: reset) |
+| `OffsetCommit` / `OffsetFetch` | Save or load a group's position | `REBALANCE_IN_PROGRESS` |
+| `JoinGroup`, `SyncGroup`, `Heartbeat` | Group membership and partition assignment | `UNKNOWN_MEMBER_ID` |
+
+## 4. Data model
+
+A topic is a set of partitions; a partition is an ordered, append-only sequence of records, each identified by its **offset** (0, 1, 2, …), which never changes. On disk, a partition is a directory of **segments**:
+
+```text title="One partition on a broker's disk"
+/var/kafka/data/orders-1/
+  00000000000000000000.log        record batches, appended in offset order
+  00000000000000000000.index      sparse index: offset → byte position in the .log file
+  00000000000000000000.timeindex  sparse index: timestamp → offset
+  00000000000005367851.log        the active segment; each file is named after its first offset
+  00000000000005367851.index
+  00000000000005367851.timeindex
+  leader-epoch-checkpoint         which leader epoch started at which offset
+```
+
+To find offset 5,400,000, a broker picks the segment whose name is the largest base offset not above it, binary-searches the sparse `.index` for the nearest entry, and scans forward a few kilobytes. Retention deletes whole old segments, which is a file deletion, not a rewrite. Each batch starts with a fixed 61-byte header:
+
+```packet bits=16 unit=byte title="Record batch header (format v2), byte by byte"
+0-7: Base offset {accent}
+8-11: Batch length
+12-15: Leader epoch
+16: Magic
+17-20: CRC-32C
+21-22: Attributes
+23-26: Last offset delta
+27-34: Base timestamp
+35-42: Max timestamp
+43-50: Producer ID {warn}
+51-52: Producer epoch {warn}
+53-56: Base sequence {warn}
+57-60: Record count
+```
+
+The producer ID, epoch and base sequence are what make idempotent producing work (section 6). **Consumer group offsets** are themselves stored in Kafka, in an internal compacted topic named `__consumer_offsets`, keyed by `(group, topic, partition)`: the latest committed offset per key is all that is kept.
+
+## 5. Architecture
+
+```arch title="A Kafka cluster: partition leaders, followers, a controller quorum"
+direction down
+prod: Producers × N [server] (batch, compress)
+group cluster "Brokers" {
+  b1: Broker 1 [stream] (leads orders-1)
+  b2: Broker 2 [stream] (follower)
+  b3: Broker 3 [stream] (follower)
+}
+ctl: Controllers [lock] (KRaft quorum)
+cons: Consumer group [worker] (billing × 3)
+prod -> b1: produce {main}
+b2, b3 -> b1: fetch
+cons -> b1: fetch {main}
+ctl ~> b1, b2, b3: metadata
+```
+
+Every partition has one **leader** and some **followers** on other brokers. Producers and consumers talk to the leader. Followers replicate by fetching from the leader, exactly like consumers. A small quorum of **controllers** stores cluster metadata (topics, partition leaders, in-sync replica sets) in a Raft-replicated log of its own; this KRaft mode replaced ZooKeeper, and Kafka 4.0 removed ZooKeeper support entirely. Press Play to watch a produce, a consume and a broker failure:
+
+<Viz kind="flow" spec={{"nodes":[["p","Producer",70,190,"client"],["l","Broker 1 (leader P0)",320,90,"queue"],["f1","Broker 2 (follower)",560,60,"queue"],["f2","Broker 3 (follower)",560,190,"queue"],["c","Consumer group",320,320,"client"],["ctl","Controller (KRaft)",760,320,"svc"]],"scenarios":[{"name":"Produce and consume","steps":[["p","l","batch for P0 (key hash)","The producer batches and compresses messages; the key picks the partition."],["f1","l","fetch","Followers pull new data from the leader."],["f2","l","fetch",""],["l","p","ack (acks=all)","Acknowledged once all in-sync replicas have it.","ok"],["c","l","fetch from offset 1042","Consumers pull at their own pace (natural backpressure)."],["l","c","messages (zero-copy)","Sequential disk reads + sendfile make this very fast."],["c","l","commit offset 1100","Committing after processing gives at-least-once delivery.","ok"],["!","l","down","Broker 1 dies."],["ctl","f1","you lead P0 now","The controller promotes an in-sync follower; no acknowledged data is lost.","ok"]]}]}} />
+
+### A produce with acks=all, step by step
+
+```sequence title="When is a record committed?"
+P: Producer [server]
+L: Leader [stream] (broker 1)
+F: Followers [stream] (brokers 2, 3)
+C: Consumer [worker]
+P -> L: Produce, acks=all
+note over L: Append offsets 8–9
+F -> L: Fetch from offset 8
+L --> F: offsets 8–9
+F -> L: Fetch from offset 10
+note over L: Every ISR member has 9: high watermark = 10
+L --> P: ack, base offset 8 {ok}
+C -> L: Fetch from offset 8
+L --> C: offsets 8–9 {ok}
+```
+
+The followers' second fetch, asking for offset 10, is how the leader learns they hold everything up to 9. Once every member of the **in-sync replica set** (ISR) has a record, the leader advances the **high watermark** past it, acknowledges the producer, and only then lets consumers read it. A consumer can therefore never see a record that could be lost in a failover.
+
+## 6. Deep dives
+
+### The log, offsets and consumer groups
+
+The core data structure is small: partitions chosen by key hash, segments that roll over at a size limit, and positions that belong to consumers, not to the broker. A consumer that crashes before committing its offset reads the same records again, which is at-least-once delivery in one line.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="log.js"
+// FNV-1a: a stable hash, so a key always maps to the same partition. (Kafka's default uses murmur2.)
+function fnv1a(s) {
+  let h = 0x811c9dc5;
+  for (const b of Buffer.from(s)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  return h;
+}
+
+// One partition: an append-only log cut into segments. Offsets are positions in the log, forever.
+class Partition {
+  constructor(segmentSize) { this.segmentSize = segmentSize; this.segments = [{ base: 0, records: [] }]; }
+  get end() { const s = this.segments.at(-1); return s.base + s.records.length; }
+  append(record) {
+    if (this.segments.at(-1).records.length === this.segmentSize)
+      this.segments.push({ base: this.end, records: [] });        // roll a new segment file
+    this.segments.at(-1).records.push(record);
+    return this.end - 1;                                           // the new record's offset
+  }
+  read(offset, max) {
+    const out = [];
+    for (const s of this.segments)                                 // real brokers binary-search an index
+      for (let i = Math.max(0, offset - s.base); i < s.records.length && out.length < max; i++)
+        out.push({ offset: s.base + i, ...s.records[i] });
+    return out;
+  }
+  dropSegmentsBefore(offset) {                                     // retention deletes whole segments
+    this.segments = this.segments.filter((s, i) => i === this.segments.length - 1 || s.base + s.records.length > offset);
+  }
+}
+
+export class Topic {
+  constructor(partitions, segmentSize = 4) {
+    this.partitions = Array.from({ length: partitions }, () => new Partition(segmentSize));
+    this.committed = new Map();                                    // "group/partition" -> next offset to read
+  }
+  produce(key, value) {
+    const p = fnv1a(key) % this.partitions.length;                 // same key, same partition, same order
+    return { partition: p, offset: this.partitions[p].append({ key, value }) };
+  }
+  poll(group, p, max = 10) { return this.partitions[p].read(this.committed.get(`${group}/${p}`) ?? 0, max); }
+  commit(group, p, nextOffset) { this.committed.set(`${group}/${p}`, nextOffset); }
+}
+
+const orders = new Topic(3);
+for (let i = 1; i <= 10; i++) orders.produce(`user-${i % 3}`, `order ${i}`);
+const { partition: p } = orders.produce('user-1', 'order 11');
+// Partition 1 holds user-1 and user-2, each in order: 0:order 1, 1:order 2, 2:order 4, … 7:order 11
+orders.poll('billing', p, 3);         // offsets 0, 1, 2
+orders.poll('billing', p, 3);         // crashed before committing: 0, 1, 2 again (at-least-once)
+orders.commit('billing', p, 3);       // processed 0, 1, 2
+orders.poll('billing', p, 3);         // 3, 4, 5
+orders.partitions[p].dropSegmentsBefore(4);   // retention deleted the segment holding 0–3
+orders.poll('analytics', p, 3);       // a new group starts at the oldest offset left: 4, 5, 6
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="log.py"
+def fnv1a(s: str) -> int:
+    """A stable hash, so a key always maps to the same partition. (Kafka's default uses murmur2.)"""
+    h = 0x811C9DC5
+    for b in s.encode():
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+class Partition:
+    """An append-only log cut into segments. Offsets are positions in the log, forever."""
+
+    def __init__(self, segment_size: int):
+        self.segment_size = segment_size
+        self.segments = [{"base": 0, "records": []}]
+
+    @property
+    def end(self) -> int:
+        s = self.segments[-1]
+        return s["base"] + len(s["records"])
+
+    def append(self, record: dict) -> int:
+        if len(self.segments[-1]["records"]) == self.segment_size:
+            self.segments.append({"base": self.end, "records": []})   # roll a new segment file
+        self.segments[-1]["records"].append(record)
+        return self.end - 1                                            # the new record's offset
+
+    def read(self, offset: int, max_records: int) -> list:
+        out = []
+        for s in self.segments:                                        # real brokers binary-search an index
+            for i in range(max(0, offset - s["base"]), len(s["records"])):
+                if len(out) == max_records:
+                    return out
+                out.append({"offset": s["base"] + i, **s["records"][i]})
+        return out
+
+    def drop_segments_before(self, offset: int) -> None:              # retention deletes whole segments
+        last = self.segments[-1]
+        self.segments = [s for s in self.segments if s is last or s["base"] + len(s["records"]) > offset]
+
+class Topic:
+    def __init__(self, partitions: int, segment_size: int = 4):
+        self.partitions = [Partition(segment_size) for _ in range(partitions)]
+        self.committed = {}                                            # (group, partition) -> next offset
+
+    def produce(self, key: str, value: str) -> dict:
+        p = fnv1a(key) % len(self.partitions)                          # same key, same partition, same order
+        return {"partition": p, "offset": self.partitions[p].append({"key": key, "value": value})}
+
+    def poll(self, group: str, p: int, max_records: int = 10) -> list:
+        return self.partitions[p].read(self.committed.get((group, p), 0), max_records)
+
+    def commit(self, group: str, p: int, next_offset: int) -> None:
+        self.committed[(group, p)] = next_offset
+
+orders = Topic(3)
+for i in range(1, 11):
+    orders.produce(f"user-{i % 3}", f"order {i}")
+p = orders.produce("user-1", "order 11")["partition"]
+orders.poll("billing", p, 3)        # offsets 0, 1, 2
+orders.poll("billing", p, 3)        # crashed before committing: 0, 1, 2 again
+orders.commit("billing", p, 3)
+orders.poll("billing", p, 3)        # 3, 4, 5
+orders.partitions[p].drop_segments_before(4)
+orders.poll("analytics", p, 3)      # 4, 5, 6
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="log.go"
+package queue
+
+import (
+	"fmt"
+	"hash/fnv"
+)
+
+type Record struct {
+	Offset     int64
+	Key, Value string
+}
+
+type segment struct {
+	base    int64
+	records []Record
+}
+
+// Partition is an append-only log cut into segments. Offsets are positions in the log, forever.
+type Partition struct {
+	segmentSize int
+	segments    []*segment
+}
+
+func (p *Partition) end() int64 {
+	s := p.segments[len(p.segments)-1]
+	return s.base + int64(len(s.records))
+}
+
+func (p *Partition) Append(key, value string) int64 {
+	if len(p.segments[len(p.segments)-1].records) == p.segmentSize {
+		p.segments = append(p.segments, &segment{base: p.end()}) // roll a new segment file
+	}
+	off := p.end()
+	s := p.segments[len(p.segments)-1]
+	s.records = append(s.records, Record{off, key, value})
+	return off
+}
+
+func (p *Partition) Read(offset int64, limit int) []Record {
+	var out []Record
+	for _, s := range p.segments { // real brokers binary-search an index
+		for i := max(0, offset-s.base); i < int64(len(s.records)) && len(out) < limit; i++ {
+			out = append(out, s.records[i])
+		}
+	}
+	return out
+}
+
+// DropSegmentsBefore is retention: it deletes whole segments, never the active one.
+func (p *Partition) DropSegmentsBefore(offset int64) {
+	last := len(p.segments) - 1
+	kept := p.segments[:0]
+	for i, s := range p.segments {
+		if i == last || s.base+int64(len(s.records)) > offset {
+			kept = append(kept, s)
+		}
+	}
+	p.segments = kept
+}
+
+type Topic struct {
+	Partitions []*Partition
+	committed  map[string]int64 // "group/partition" -> next offset to read
+}
+
+func NewTopic(n, segmentSize int) *Topic {
+	t := &Topic{committed: map[string]int64{}}
+	for i := 0; i < n; i++ {
+		t.Partitions = append(t.Partitions, &Partition{segmentSize: segmentSize, segments: []*segment{{}}})
+	}
+	return t
+}
+
+// Produce: FNV-1a of the key picks the partition (Kafka's default uses murmur2).
+func (t *Topic) Produce(key, value string) (partition int, offset int64) {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	partition = int(h.Sum32() % uint32(len(t.Partitions)))
+	return partition, t.Partitions[partition].Append(key, value)
+}
+
+func (t *Topic) Poll(group string, p, limit int) []Record {
+	return t.Partitions[p].Read(t.committed[fmt.Sprintf("%s/%d", group, p)], limit)
+}
+
+func (t *Topic) Commit(group string, p int, next int64) {
+	t.committed[fmt.Sprintf("%s/%d", group, p)] = next
+}
+```
+
+</Tab>
+</Tabs>
+
+Notice what the broker does **not** track: which messages each consumer has processed. It stores one number per group and partition. That is why adding a consumer group is nearly free, and why "replay last Tuesday" is an offset reset rather than a data recovery.
+
+### Replication: ISR, high watermark and acks
+
+Each partition's leader tracks which followers are **in sync** (caught up within `replica.lag.time.max.ms`). Three settings decide durability:
+
+- `acks` on the producer: `0` (fire and forget), `1` (the leader wrote it), or `all` (every in-sync replica has it).
+- `min.insync.replicas` on the topic: with `acks=all`, the leader refuses writes (`NOT_ENOUGH_REPLICAS`) if fewer than this many replicas are in sync.
+- `unclean.leader.election.enable`: whether an out-of-sync replica may become leader when no in-sync one is left (availability at the cost of losing acknowledged data). Off by default.
+
+<Compare left="acks=1" right="acks=all, min.insync.replicas=2">
+<div>
+
+- Lowest latency: no wait for followers.
+- If the leader dies before followers fetch, acknowledged records are lost: the new leader never had them.
+- Fine for metrics and logs where a small gap is acceptable.
+
+</div>
+<div>
+
+- The ack waits for every in-sync replica, and at least 2 must be in sync.
+- Losing any one broker loses no acknowledged record.
+- If two of three replicas are down, writes stop rather than silently becoming unsafe.
+
+</div>
+</Compare>
+
+When a leader fails, the controller picks a new one from the ISR. Followers that had more data than the new leader (records above the old high watermark, never acknowledged) **truncate** back to match it, using leader epochs to find the exact point. This is safe because no consumer was ever allowed to see those records.
+
+### Why it is fast
+
+- **Sequential I/O.** Appending to a file and reading it in order is the fastest thing a disk does, spinning or SSD.
+- **The page cache.** Brokers write through the operating system's cache rather than managing their own; consumers near the head of the log read from memory.
+- **Zero-copy.** Sending a log segment to a socket uses `sendfile`, so bytes go from the page cache to the network card without passing through the broker's application memory. (TLS encryption prevents this, since bytes must be encrypted in user space.)
+- **Batching and compression** amortise per-request overhead and shrink network and disk traffic, and the batch stays compressed end to end.
+- **Pull, not push.** Consumers fetch at their own pace, so a slow consumer builds lag instead of overloading anything.
+
+### Consumer groups and rebalancing
+
+Within a group, each partition is assigned to exactly one consumer, which gives both ordering (one reader per partition) and parallelism (many partitions). When consumers join, leave or crash, the group **rebalances**. Older protocols stopped the whole group during a rebalance; incremental cooperative rebalancing (KIP-429) moves only the partitions that need to move, and static membership lets a restarting consumer keep its partitions. The metric to watch is **consumer lag**: the high watermark minus the committed offset, per partition.
+
+Two consequences to state in an interview. A group cannot usefully have more consumers than partitions; the extras sit idle. And **adding partitions to a keyed topic changes `hash(key) mod partitions`**, so new records for a key may land in a different partition than its old ones, breaking per-key ordering across the change.
+
+### Delivery semantics
+
+| Guarantee | How | Cost |
+| --- | --- | --- |
+| At most once | Commit the offset, then process | A crash after the commit loses the message |
+| At least once | Process, then commit | A crash before the commit reprocesses: consumers must be idempotent |
+| Exactly once (within Kafka) | Idempotent producer plus transactions | More latency; only covers reads and writes inside Kafka |
+
+The **idempotent producer** (on by default in recent clients) tags each batch with a producer ID, epoch and per-partition sequence number; the broker discards a batch whose sequence it has already written, so a retried send cannot duplicate. **Transactions** let a read-process-write job write its output records and its consumer offsets atomically: either both become visible to `read_committed` consumers or neither does. Once results leave Kafka (a database, an email), exactly-once again depends on the destination being idempotent; see the [ad click aggregator case](/system-design/cases/ad-click-aggregator/).
+
+### Retention and compaction
+
+Time- or size-based retention deletes whole segments past the limit. **Log compaction** is the alternative for topics that represent the latest state of something: the broker keeps at least the last record for each key and discards older ones, and a record with a null value (a tombstone) eventually removes the key. `__consumer_offsets` is compacted this way: it only needs each group's latest position.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A broker dies | Its leaderships move | Controller elects new leaders from the ISR; producers refresh metadata and retry |
+| A follower falls behind | It leaves the ISR | With `min.insync.replicas=2` and RF 3, writes continue; it rejoins when caught up |
+| Two of three replicas down | `acks=all` writes refused | Refuse rather than lose data; restore a replica |
+| Consumer crashes mid-batch | Batch reprocessed | At-least-once: make processing idempotent |
+| Consumer too slow | Lag grows, eventually past retention | Alert on lag; add consumers up to the partition count; `OFFSET_OUT_OF_RANGE` means data was lost to retention |
+| Hot key | One partition overloaded | Better key choice, or split the key and accept looser ordering |
+| Disk full | Broker stops accepting writes | Retention sized from estimates; alert on disk usage; tiered storage for old segments |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Lead with the log: "append-only partitions, consumers own their offsets, retention by time." Then show why that scales: sequential I/O, the page cache, zero-copy, batching, and the fact that a consumer group costs one number per partition. Explain replication precisely (ISR, high watermark, `acks=all` with `min.insync.replicas=2`), ordering per partition and what partition count limits, and finish with delivery semantics and where exactly-once stops. Interviewers listen for the difference between a log and a queue, and for honest failure behaviour.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A topic has replication factor 3, min.insync.replicas = 2, and producers use acks=all. Two of the three brokers holding a partition fail. What happens to writes to that partition?" options={["They succeed with one copy", "They are refused with NOT_ENOUGH_REPLICAS until a second replica is back in sync", "They are buffered by the controller", "They go to another partition automatically"]} answer={1}>
+
+With only one in-sync replica, the leader cannot meet `min.insync.replicas = 2`, so it refuses `acks=all` writes rather than acknowledging data that a single further failure would destroy. Availability is traded for durability, on purpose.
+
+</MCQ>
+
+<MCQ q="A consumer processes a batch and then crashes before committing its offset. What happens when its partition is reassigned?" options={["The batch is lost", "The new consumer reads the batch again from the last committed offset", "The broker detects the duplicate and skips it", "The partition is blocked until the consumer returns"]} answer={1}>
+
+The committed offset still points before the batch, so it is delivered again: at-least-once delivery. Consumers must therefore be idempotent, or use transactions when both input and output are in Kafka.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why can a log-based system support many consumer groups cheaply?">
+
+The broker stores data once and each group's position as a single offset per partition. Reading does not delete anything, so a new group just starts reading from wherever it chooses.
+
+</Question>
+
+<Question q="What is the high watermark, and why can consumers not read past it?">
+
+The offset up to which every in-sync replica has the data. Records above it could be lost if the leader failed now, so hiding them from consumers guarantees nobody acts on a record that later disappears.
+
+</Question>
+
+<Question q="How many partitions does a topic need for 1 GB/s if one consumer instance handles about 10 MB/s?">
+
+At least 1 GB/s ÷ 10 MB/s = 100, because a group has at most one active consumer per partition. Add headroom for growth, since adding partitions later changes which partition each key maps to.
+
+</Question>
+
+<Question q="How does the idempotent producer prevent duplicates from retries?">
+
+Each batch carries a producer ID, epoch and sequence number per partition. The broker remembers the latest sequences it has written and drops a batch it has already appended, so a retry after a lost acknowledgement does not create a second copy.
+
+</Question>
+
+<Question q="When would you choose log compaction over time-based retention?">
+
+When the topic represents the current state per key, such as a table of account settings or consumer offsets: only the latest record per key matters, and compaction keeps it indefinitely while discarding the history.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- A log, not a queue: append-only partitions, offsets owned by consumers, deletion by retention.
+- Ordering is per partition; the key picks the partition; partitions cap consumer parallelism.
+- Speed comes from sequential I/O, the page cache, zero-copy, batching and compression.
+- Durability: RF 3, `acks=all`, `min.insync.replicas=2`; consumers only see data below the high watermark.
+- At-least-once by default; exactly-once inside Kafka with idempotent producers and transactions.
+- Size the cluster from retention as much as from throughput.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Apache Kafka documentation: design](https://kafka.apache.org/documentation/#design): persistence, the page cache, zero-copy, replication and delivery semantics, from the source.
+- [Apache Kafka documentation: record batch format](https://kafka.apache.org/documentation/#recordbatch): the on-disk and on-wire format.
+- [KIP-98: exactly-once delivery and transactional messaging](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging): idempotent producers and transactions.
+- [KIP-500: replace ZooKeeper with a self-managed metadata quorum](https://cwiki.apache.org/confluence/display/KAFKA/KIP-500%3A+Replace+ZooKeeper+with+a+Self-Managed+Metadata+Quorum): the design behind KRaft.
+- [KIP-429: incremental cooperative rebalancing](https://cwiki.apache.org/confluence/display/KAFKA/KIP-429%3A+Kafka+Consumer+Incremental+Rebalance+Protocol): rebalances that do not stop the whole group.
+
+</Reading>

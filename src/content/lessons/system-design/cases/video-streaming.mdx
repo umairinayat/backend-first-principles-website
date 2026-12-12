@@ -1,0 +1,525 @@
+---
+title: "Video Streaming (YouTube / Netflix)"
+kind: case
+number: 33
+level: hard
+module: cases-hard
+summary: "Upload, transcode and stream video to millions of viewers on every kind of connection: resumable multipart uploads straight to object storage, chunked parallel transcoding into a bitrate ladder, HLS and DASH segments and playlists, adaptive bitrate in the player, and CDNs that carry tens of terabits per second."
+---
+
+Video is the heaviest thing most backends ever move, and almost none of it moves through the backend. A creator's file goes **straight into object storage**; a fleet of workers **transcodes** it into several qualities and cuts each into **segments** a few seconds long; and viewers download those segments from **CDN caches** near them, choosing the quality segment by segment to match their connection. The application servers only handle metadata, permissions and signed URLs. The interesting design problems are the pipeline in the middle and the control loop in the player.
+
+<Outcomes>
+
+- Size storage, transcoding work and egress, and show why the CDN carries almost everything.
+- Design a resumable upload that never passes through your servers.
+- Explain segmenting, the bitrate ladder, and HLS and DASH playlists, byte for byte.
+- Implement an adaptive bitrate (ABR) algorithm and reason about buffer versus quality.
+- Make transcoding fast with chunk-level parallelism, and plan CDN caching for hits and the long tail.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Upload videos of up to several gigabytes, resumably.
+- Stream with **adaptive quality** on phones, browsers and TVs; seek anywhere.
+- A video becomes watchable minutes after upload.
+- View counts, likes and recommendations (counts covered here).
+
+</div>
+<div>
+
+#### Non-functional
+
+- Playback starts in **about a second**; buffering is rare.
+- Egress of **tens of terabits per second**, served close to viewers.
+- Uploads are durable once acknowledged.
+- Private and paid videos only reach authorised viewers.
+
+</div>
+</Columns>
+
+Out of scope: live streaming (same building blocks, with seconds of latency budget instead of minutes), DRM licence servers, recommendations (see the [TikTok](/system-design/cases/tiktok/) case) and comments.
+
+## 2. Estimates
+
+Assume **1 million uploads a day** averaging **300 MB**, and **5 billion views a day** in which people watch **5 minutes** on average at an average of **3 Mbps**.
+
+```text title="Back of the envelope"
+Originals    1 M × 300 MB                         = 300 TB/day
+Renditions   ladder of ~5 qualities               ≈ another 300 TB/day → ≈ 220 PB a year in total
+Transcoding  1 M × 300 s × 5 renditions           = 1.5 B encode-seconds/day
+             at an assumed 1× real time per core  ≈ 17,000 cores busy around the clock
+Egress       5 B × 300 s × 3 Mbps ÷ 86,400 s      ≈ 52 Tbps on average (≈ 560 PB/day)
+Concurrency  5 B ÷ 86,400 s × 300 s (Little's law) ≈ 17 M people watching at any moment
+Origin load  at a 95% CDN hit ratio, 5% of 52     ≈ 2.6 Tbps still reaches origin
+```
+
+The conclusions:
+
+1. **Egress is the system.** Fifty terabits per second cannot come from one place; it must come from thousands of caches near viewers. Every percentage point of CDN hit ratio is worth about half a terabit per second of origin traffic.
+2. **Transcoding is a big batch workload**, but each video must still finish in minutes. Splitting a video into chunks and encoding them in parallel turns one long job into many short ones.
+3. **Storage grows forever.** Hundreds of petabytes a year means cold tiers for rarely watched videos and careful choices about which renditions to keep.
+
+## 3. API
+
+Uploading is two steps: ask the API for an upload session, then send the parts **directly to object storage** with pre-signed URLs. Object stores such as Amazon S3 support multipart uploads of up to 10,000 parts of 5 MiB to 5 GiB each, uploaded in parallel and retried individually, so a dropped connection costs one part, not the whole file.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/uploads` | Start an upload: returns a video ID and pre-signed part URLs | `201` | `400` too large or wrong type, `429` |
+| `PUT {signed part URL}` | Upload one part, straight to storage | `200` with an `ETag` | `403` URL expired |
+| `POST /v1/uploads/{id}/complete` | List the parts' ETags; storage assembles the file | `202` (transcoding starts) | `400` missing parts |
+| `GET /v1/videos/{id}` | Metadata, status and a signed playlist URL | `200` | `403`, `404` |
+| `GET {cdn}/v/{id}/master.m3u8` | Master playlist, from the CDN | `200` | `403` bad signature |
+
+Playback is plain HTTP. The player first fetches the **master playlist**, which lists the available renditions:
+
+```wire http label="GET https://cdn.example/v/v_8Qm/master.m3u8" dir="server → client" title="HLS master playlist: three renditions to choose from"
+HTTP/1.1 200 OK  # From the nearest CDN edge
+Content-Type: application/vnd.apple.mpegurl  # The HLS playlist media type
+Cache-Control: public, max-age=86400  # Never changes for a finished video: cache it everywhere
+Content-Length: 317  # ^
+  # Empty line: headers end
+#EXTM3U  # Every HLS playlist starts with this
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"  # Peak bits/s, size, codecs
+360p/index.m3u8  # Where that rendition's playlist is
+#EXT-X-STREAM-INF:BANDWIDTH=3100000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"  # 720p
+720p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"  # 1080p
+1080p/index.m3u8  # 317 bytes in all
+```
+
+Then the **media playlist** of the rendition it picked, which lists the segments in order:
+
+```wire http label="GET https://cdn.example/v/v_8Qm/720p/index.m3u8" dir="server → client" title="HLS media playlist: an init file and 4-second segments"
+HTTP/1.1 200 OK  # 720p rendition
+Content-Type: application/vnd.apple.mpegurl  # Same media type
+Content-Length: 202  # ^
+  # Empty line: headers end
+#EXTM3U  # Header
+#EXT-X-VERSION:7  # Protocol version (fMP4 segments need 6 or later)
+#EXT-X-TARGETDURATION:4  # No segment is longer than 4 s
+#EXT-X-PLAYLIST-TYPE:VOD  # Finished video: the list will not change
+#EXT-X-MAP:URI="init.mp4"  # Codec setup, fetched once
+#EXTINF:4.000,  # Next segment's duration
+seg-00001.m4s  # Fragmented MP4 segment
+#EXTINF:4.000,
+seg-00002.m4s
+#EXTINF:2.480,  # The last one is shorter
+seg-00003.m4s
+#EXT-X-ENDLIST  # No more segments: 202 bytes in all
+```
+
+Seeking is just arithmetic: to jump to 0:06, sum the durations and fetch the segment that contains it. Every file here is static, immutable and cacheable, which is exactly what CDNs are good at.
+
+## 4. Data model
+
+```sql title="videos.sql"
+CREATE TABLE videos (
+  video_id     text        PRIMARY KEY,         -- short random ID, e.g. v_8Qm
+  owner_id     bigint      NOT NULL,
+  title        text        NOT NULL,
+  visibility   text        NOT NULL,            -- public, unlisted, private
+  status       text        NOT NULL,            -- uploading, uploaded, transcoding, ready, failed
+  duration_ms  int,
+  source_key   text        NOT NULL,            -- originals/v_8Qm/source.mp4
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE renditions (
+  video_id      text  NOT NULL REFERENCES videos (video_id),
+  name          text  NOT NULL,                 -- 360p, 720p, 1080p
+  codec         text  NOT NULL,                 -- avc1.4d401f, hvc1…, av01…
+  bandwidth_bps int   NOT NULL,
+  playlist_key  text  NOT NULL,                 -- renditions/v_8Qm/720p/index.m3u8
+  PRIMARY KEY (video_id, name)
+);
+```
+
+```text title="Object storage layout"
+originals/v_8Qm/source.mp4                      the upload, kept for re-encoding later
+renditions/v_8Qm/master.m3u8                    master playlist (HLS); manifest.mpd for DASH
+renditions/v_8Qm/720p/init.mp4                  codec setup for the rendition
+renditions/v_8Qm/720p/seg-00001.m4s …           a few seconds each, immutable
+```
+
+The database holds only small rows; the bytes live in object storage under keys derived from the video ID, so the CDN can fetch any file from origin without asking the database. **View counts** are not a column updated per view: players send events to a stream, and a stream processor adds them up per video every few seconds and writes the totals (see the [ad click aggregator](/system-design/cases/ad-click-aggregator/) case for exactly-once counting).
+
+## 5. Architecture
+
+```arch title="Video platform: upload once, transcode in parallel, serve from the edge"
+direction down
+creator: Creator [browser]
+api: Video API [server] (metadata, signed URLs)
+raw: Originals [storage] (object storage)
+tq: Transcode jobs [queue] (one per chunk × rendition)
+tw: Transcoders × N [worker] (encode, package)
+out: Renditions [storage] (segments, playlists)
+cdn: CDN edges [cdn] (incl. caches inside ISPs)
+viewer: Viewers [user]
+db: Video metadata [db]
+creator -> api
+creator -> raw: multipart upload
+raw ~> tq: upload complete
+tq -> tw
+tw -> out
+api -> db
+viewer -> cdn: playlists, segments {main}
+cdn -> out: on a miss {main}
+```
+
+The creator gets signed URLs from the **video API** and uploads parts directly to **originals**. When the upload completes, a storage event starts the pipeline: the video is split into chunks, a **job** is queued per chunk and rendition, **transcoders** encode them, and a final step packages segments and writes playlists to **renditions**, then marks the video ready. Viewers only talk to **CDN edges**, which fetch from origin on a miss.
+
+Press Play to follow an upload and a viewing:
+
+<Viz kind="flow" spec={{"nodes":[["up","Creator",70,90,"client"],["api","Upload API",260,90,"svc"],["raw","Raw bucket",460,90,"db"],["q","Transcode queue",460,210,"queue"],["tw","Transcoders",660,210,"svc"],["out","Renditions bucket",660,90,"db"],["cdn","CDN",460,330,"cdn"],["v","Viewer",70,330,"client"]],"scenarios":[{"name":"Upload and transcode","steps":[["up","api","start upload",""],["api","up","multipart URLs",""],["up","raw","upload parts directly","Large files go straight to storage in parallel, resumable parts."],["raw","q","object created event","Processing is asynchronous.","async"],["q","tw","job","Workers transcode into 1080p/720p/480p and chop into short segments with a manifest (HLS/DASH)."],["tw","out","segments + manifests","","ok"]]},{"name":"Watch","steps":[["v","cdn","GET manifest","The player downloads the manifest from the nearest edge."],["cdn","out","miss → fetch","Rarely-watched videos come from origin storage."],["cdn","v","segments","The player measures throughput and picks a quality per segment (adaptive bitrate).","ok"],["v","cdn","next segment (720p)","Bandwidth dropped: step down instead of buffering."]]}]}} />
+
+### Pressing play
+
+```sequence title="Pressing play"
+P: Player [browser]
+A: Video API [server]
+E: CDN edge [cdn]
+O: Origin [storage]
+P -> A: GET /v1/videos/v_8Qm
+A --> P: title, signed playlist URL
+P -> E: master.m3u8
+E --> P: 3 renditions
+P -> E: 360p segment 1
+alt edge miss
+E -> O: fetch segment
+O --> E: segment (cached now)
+end
+E --> P: segment 1: first frame {ok}
+note over P: Measure throughput, step up
+```
+
+The player starts with a **low** rendition so the first frame arrives fast, measures how quickly that segment downloaded, and steps up. The signed URL (or a signed cookie covering the whole `v_8Qm/` path) lets the edge check access without calling the API for every segment.
+
+A video moves through a short lifecycle, and only `ready` videos are playable:
+
+```state title="A video's life"
+uploading: Uploading
+uploaded: Uploaded
+transcoding: Transcoding {accent}
+ready: Ready {ok}
+failed: Failed {err}
+uploading -> uploaded: parts done
+uploaded -> transcoding
+transcoding -> ready: done
+transcoding -> failed: bad input
+```
+
+## 6. Adaptive bitrate: the player's control loop
+
+The player keeps a **buffer** of downloaded video ahead of the playhead. Each segment it downloads adds a few seconds; playing drains it in real time. If the buffer empties, the video stalls. Before every segment, the ABR algorithm picks a rendition from two signals: **measured throughput** (how fast recent segments arrived) and **buffer level** (how much slack there is). Real players use more elaborate versions of this, some driven mostly by buffer level, but the structure is the same:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="abr.js"
+const LADDER = [400, 800, 1400, 2800, 5000];   // kbps: our example ladder, 240p … 1080p
+const SEGMENT = 4;                             // seconds of video per segment
+
+// Adaptive bitrate: estimate throughput from recent downloads, pick the best rendition that fits.
+export class Abr {
+  estimate = null;                             // smoothed throughput, kbps
+
+  constructor({ safety = 0.8, alpha = 0.5, lowBuffer = 8 } = {}) {
+    Object.assign(this, { safety, alpha, lowBuffer });
+  }
+
+  // After every segment: bits downloaded and how long it took.
+  observe(kbits, seconds) {
+    const kbps = kbits / seconds;
+    this.estimate = this.estimate === null ? kbps : this.alpha * kbps + (1 - this.alpha) * this.estimate;
+  }
+
+  // Before every segment: which rendition to fetch next?
+  choose(bufferSec, current) {
+    if (this.estimate === null) return 0;      // nothing measured yet: start low, start fast
+    let budget = this.estimate * this.safety;  // leave headroom for noise
+    if (bufferSec < this.lowBuffer) budget *= 0.5;   // buffer running low: protect against a stall
+    let pick = 0;
+    LADDER.forEach((kbps, i) => { if (kbps <= budget) pick = i; });
+    return Math.min(pick, current + 1);        // climb one step at a time, drop as far as needed
+  }
+}
+
+// Simulate a session: the network's throughput (kbps) while each segment downloads.
+const network = [7000, 7000, 7000, 7000, 7000, 7000, 1500, 1200, 1200, 1500, 7000, 7000];
+const abr = new Abr();
+let level = 0, buffer = 0, stalled = 0, startup = null;
+for (const kbps of network) {
+  level = abr.choose(buffer, level);
+  const kbits = LADDER[level] * SEGMENT;
+  const seconds = kbits / kbps;                // download time
+  if (startup === null) startup = seconds;     // time to the first frame
+  else stalled += Math.max(0, seconds - buffer);  // the buffer ran dry before the segment arrived
+  buffer = Math.max(0, buffer - seconds) + SEGMENT;
+  abr.observe(kbits, seconds);
+  console.log(`${kbps} kbps network → ${LADDER[level]} kbps, buffer ${buffer.toFixed(1)} s`);
+}
+console.log(`startup ${startup.toFixed(2)} s, stalled ${stalled.toFixed(1)} s`);
+// … 7000 kbps network → 5000 kbps, buffer 15.4 s
+//   1500 kbps network → 5000 kbps, buffer 6.1 s     (the buffer absorbed the drop)
+//   1200 kbps network → 1400 kbps, buffer 5.4 s …
+// startup 0.23 s, stalled 0.0 s
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="abr.py"
+LADDER = [400, 800, 1400, 2800, 5000]          # kbps: our example ladder, 240p … 1080p
+SEGMENT = 4                                    # seconds of video per segment
+
+# Adaptive bitrate: estimate throughput from recent downloads, pick the best rendition that fits.
+class Abr:
+    def __init__(self, safety=0.8, alpha=0.5, low_buffer=8):
+        self.safety, self.alpha, self.low_buffer = safety, alpha, low_buffer
+        self.estimate = None                   # smoothed throughput, kbps
+
+    # After every segment: bits downloaded and how long it took.
+    def observe(self, kbits, seconds):
+        kbps = kbits / seconds
+        self.estimate = kbps if self.estimate is None else self.alpha * kbps + (1 - self.alpha) * self.estimate
+
+    # Before every segment: which rendition to fetch next?
+    def choose(self, buffer_sec, current):
+        if self.estimate is None:
+            return 0                           # nothing measured yet: start low, start fast
+        budget = self.estimate * self.safety   # leave headroom for noise
+        if buffer_sec < self.low_buffer:
+            budget *= 0.5                      # buffer running low: protect against a stall
+        pick = max([i for i, kbps in enumerate(LADDER) if kbps <= budget], default=0)
+        return min(pick, current + 1)          # climb one step at a time, drop as far as needed
+
+
+# Simulate a session: the network's throughput (kbps) while each segment downloads.
+network = [7000, 7000, 7000, 7000, 7000, 7000, 1500, 1200, 1200, 1500, 7000, 7000]
+abr = Abr()
+level, buffer, stalled, startup = 0, 0.0, 0.0, None
+for kbps in network:
+    level = abr.choose(buffer, level)
+    kbits = LADDER[level] * SEGMENT
+    seconds = kbits / kbps                     # download time
+    if startup is None:
+        startup = seconds                      # time to the first frame
+    else:
+        stalled += max(0, seconds - buffer)    # the buffer ran dry before the segment arrived
+    buffer = max(0, buffer - seconds) + SEGMENT
+    abr.observe(kbits, seconds)
+    print(f"{kbps} kbps network → {LADDER[level]} kbps, buffer {buffer:.1f} s")
+print(f"startup {startup:.2f} s, stalled {stalled:.1f} s")   # startup 0.23 s, stalled 0.0 s
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="abr.go"
+package main
+
+import "fmt"
+
+var ladder = []float64{400, 800, 1400, 2800, 5000} // kbps: our example ladder, 240p … 1080p
+
+const segment = 4.0 // seconds of video per segment
+
+// Abr estimates throughput from recent downloads and picks the best rendition that fits.
+type Abr struct {
+	Safety, Alpha, LowBuffer float64
+	estimate                 float64 // smoothed throughput, kbps; 0 = nothing measured yet
+}
+
+// Observe is called after every segment: bits downloaded and how long it took.
+func (a *Abr) Observe(kbits, seconds float64) {
+	kbps := kbits / seconds
+	if a.estimate == 0 {
+		a.estimate = kbps
+	} else {
+		a.estimate = a.Alpha*kbps + (1-a.Alpha)*a.estimate
+	}
+}
+
+// Choose is called before every segment: which rendition to fetch next?
+func (a *Abr) Choose(bufferSec float64, current int) int {
+	if a.estimate == 0 {
+		return 0 // start low, start fast
+	}
+	budget := a.estimate * a.Safety // leave headroom for noise
+	if bufferSec < a.LowBuffer {
+		budget *= 0.5 // buffer running low: protect against a stall
+	}
+	pick := 0
+	for i, kbps := range ladder {
+		if kbps <= budget {
+			pick = i
+		}
+	}
+	return min(pick, current+1) // climb one step at a time, drop as far as needed
+}
+
+func main() {
+	network := []float64{7000, 7000, 7000, 7000, 7000, 7000, 1500, 1200, 1200, 1500, 7000, 7000}
+	abr := &Abr{Safety: 0.8, Alpha: 0.5, LowBuffer: 8}
+	level, buffer, stalled, startup := 0, 0.0, 0.0, -1.0
+	for _, kbps := range network {
+		level = abr.Choose(buffer, level)
+		kbits := ladder[level] * segment
+		seconds := kbits / kbps // download time
+		if startup < 0 {
+			startup = seconds // time to the first frame
+		} else {
+			stalled += max(0, seconds-buffer) // the buffer ran dry before the segment arrived
+		}
+		buffer = max(0, buffer-seconds) + segment
+		abr.Observe(kbits, seconds)
+		fmt.Printf("%.0f kbps network → %.0f kbps, buffer %.1f s\n", kbps, ladder[level], buffer)
+	}
+	fmt.Printf("startup %.2f s, stalled %.1f s\n", startup, stalled)
+}
+```
+
+</Tab>
+</Tabs>
+
+Here is that simulation's output as a chart. The player starts at the bottom of the ladder and climbs one step per segment. When the network suddenly drops to 1,500 kbps, the 5,000 kbps segment already in flight takes 13 seconds to arrive, but the 15-second buffer covers it, so there is no stall. The player then drops quickly and climbs back slowly once the network recovers:
+
+```chart line unit="kbps" x="segment" title="The ABR simulation above: network throughput and the rendition chosen"
+x: 1 2 3 4 5 6 7 8 9 10 11 12
+network: 7000 7000 7000 7000 7000 7000 1500 1200 1200 1500 7000 7000 {muted}
+rendition chosen: 400 800 1400 2800 5000 5000 5000 1400 800 400 800 1400 {accent}
+```
+
+The shape is the point: **the buffer buys time to react**, and asymmetric switching (drop fast, climb slowly) avoids oscillating between qualities, which viewers notice more than a slightly lower resolution.
+
+## 7. Deep dives
+
+### Segment length
+
+Short segments (2 seconds) let the player react and start faster, but mean more requests, more playlist entries and slightly worse compression, since each segment must start with a keyframe. Long segments (10 seconds) are efficient but sluggish. A few seconds is the usual middle ground; Apple's HLS authoring guidelines give current recommendations for its devices. Every rendition must put keyframes at the same timestamps so the player can switch between them at any segment boundary.
+
+### HLS or DASH?
+
+<Compare left="HLS" right="MPEG-DASH">
+<div>
+
+Apple's protocol, published as RFC 8216. Text playlists (`.m3u8`) list segments.
+
+- Plays natively on Apple devices and in Safari; everywhere else through a JavaScript player using Media Source Extensions.
+- Originally MPEG-TS segments; fragmented MP4 is now supported.
+
+</div>
+<div>
+
+An ISO standard. An XML manifest (`.mpd`) describes periods, renditions and segment templates.
+
+- Codec-agnostic and flexible; widely used on Android, smart TVs and browsers via MSE.
+- Not played natively by Safari on iPhone.
+
+</div>
+</Compare>
+
+Most platforms serve both. **CMAF** (fragmented MP4 segments usable by both protocols) lets you encode and store the media **once** and write two small manifests, instead of storing every segment twice.
+
+### Faster transcoding with chunks
+
+Encoding a two-hour film at five qualities on one machine takes hours. Instead, split the source at keyframes into chunks of, say, a minute, and fan out one job per chunk and rendition. Hundreds of workers finish in minutes, a failed chunk is retried alone, and spot or preemptible machines become usable because any job is short. A final job stitches chunks into segments and writes playlists. The pipeline is a small DAG: split → encode (parallel) → package → publish, driven by a [job scheduler](/system-design/cases/job-scheduler/) or a workflow engine. Netflix has described choosing a different bitrate ladder per title ("per-title encoding"), because a cartoon needs far fewer bits than a sports match for the same visual quality.
+
+### The CDN and the long tail
+
+Popularity is extremely skewed: a small share of videos gets most views and sits in every edge cache, while the long tail is fetched from origin on demand. Tiered caching (edge → regional shield → origin) means a miss at one of thousands of edges usually hits a regional cache instead of origin. At the largest scale, platforms put caches **inside ISPs' networks**: Netflix's Open Connect program places its own cache appliances in ISP data centres and fills them overnight with the titles it expects to be watched. Access control stays at the edge: a signed URL or cookie with an expiry, checked by the CDN without calling back to the API.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Upload connection drops at 80% | Creator would re-upload gigabytes | Multipart: resume with only the missing parts |
+| A transcode worker dies | One chunk's job is lost | Queue redelivers after a visibility timeout; jobs are idempotent (fixed output keys) |
+| Corrupt or unsupported source | Pipeline fails | Probe the file first; mark `failed` with a reason the creator can see |
+| A video goes viral | Origin flooded by misses | Tiered caching and request collapsing at the shield; one origin fetch per object |
+| Viewer's bandwidth collapses | Stall | ABR drops quality; the buffer covers the switch |
+| Signed URLs leak | Unauthorised viewing | Short expiry, path-scoped signatures, tokens bound to the session |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the two paths early: "Uploads go straight to object storage with multipart pre-signed URLs; viewing is static files from a CDN; my servers only do metadata and signing." Then do the arithmetic that makes egress the centre of the design, explain the transcoding DAG with chunk parallelism and a bitrate ladder, and walk through HLS: master playlist, media playlist, segments. Finish with ABR as a control loop over throughput and buffer, and with CDN tiering for popular and long-tail content. Interviewers listen for resumable uploads, keyframe-aligned segments, and view counts that do not write a row per view.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why does the player start playback at a low rendition and step up?" options={["Low renditions are cached more often", "It has no throughput measurement yet, and a small first segment makes the first frame appear fast", "High renditions require a separate licence", "The master playlist lists low renditions first"]} answer={1}>
+
+With nothing measured, the safest way to start quickly is to fetch a small segment. Its download time gives the first throughput estimate, and the player climbs as the buffer grows. Starting high risks a long wait before the first frame.
+
+</MCQ>
+
+<MCQ q="The network drops from 7 Mbps to 1.5 Mbps while the player is fetching a 5 Mbps segment. What prevents a stall?" options={["The CDN lowers the segment's bitrate on the fly", "The seconds of video already in the buffer keep playing while the slow segment downloads", "The player pauses the download", "TCP retransmissions"]} answer={1}>
+
+The buffer is the slack. In the simulation, the 5 Mbps segment took about 13 seconds to arrive, but 15 seconds of video were buffered, so playback continued and the player then switched down.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the average egress for 5 billion views a day.">
+
+Each view is 5 minutes (300 seconds) at 3 Mbps. 5 billion × 300 s × 3 Mbps ÷ 86,400 seconds is about 52 Tbps on average, roughly 560 PB a day. Peaks are higher still, which is why the CDN, not the origin, serves almost all of it.
+
+</Question>
+
+<Question q="Why should uploads bypass the application servers?">
+
+Gigabyte files would tie up application servers' bandwidth and connections for minutes. Pre-signed multipart URLs let the client upload parts in parallel directly to object storage, resume after failures, and leave the servers handling only small API calls.
+
+</Question>
+
+<Question q="Why must every rendition have keyframes at the same timestamps?">
+
+The player switches renditions at segment boundaries. Each segment must start with a keyframe so it can be decoded on its own, and the boundaries must line up across renditions so that segment 7 at 720p and segment 7 at 360p cover exactly the same time.
+
+</Question>
+
+<Question q="What does CMAF save?">
+
+Storage and cache space. With fragmented MP4 segments that both HLS and DASH can play, you encode and store the media once and only write two small manifests, instead of storing MPEG-TS for HLS and MP4 for DASH.
+
+</Question>
+
+<Question q="How does chunked transcoding make a video ready in minutes?">
+
+The source is split at keyframes into chunks, and each chunk-rendition pair is a separate short job. Hundreds of workers encode in parallel, failures are retried per chunk, and a final job packages segments and playlists.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Bytes never go through app servers: multipart uploads to object storage, playback from CDN edges.
+- Transcode into a bitrate ladder, in parallel chunks, with keyframe-aligned segments of a few seconds.
+- HLS: master playlist → media playlist → segments; CMAF lets HLS and DASH share one set of segments.
+- ABR is a control loop over throughput and buffer: start low, drop fast, climb slowly.
+- Egress dominates: maximise CDN hit ratio with tiered caching, and push popular content close to viewers.
+- Count views from an event stream, not row updates.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [RFC 8216: HTTP Live Streaming](https://www.rfc-editor.org/rfc/rfc8216): the HLS playlist format, tag by tag.
+- [Apple: HLS authoring specification](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices): segment durations, bitrate ladders and codec guidance.
+- [Amazon S3 multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html): how parallel, resumable uploads to object storage work.
+- [Netflix Open Connect](https://openconnect.netflix.com/en/): Netflix's own CDN, with caches inside ISP networks.
+
+</Reading>

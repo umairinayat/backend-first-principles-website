@@ -1,0 +1,1170 @@
+---
+title: "Data and Storage"
+kind: concepts
+number: 3
+module: building-blocks
+summary: "Where data lives, how it is copied, split, cached and found: data models, B-tree indexes, replication and quorums, sharding and consistent hashing, caches, Bloom filters, object storage, search and geospatial indexes."
+concepts:
+  - { id: "sql-nosql", title: "SQL vs NoSQL", type: reference }
+  - { id: "indexing", title: "Indexes", type: interactive }
+  - { id: "replication", title: "Replication", type: interactive }
+  - { id: "quorum", title: "Quorums (N, W, R)", type: interactive }
+  - { id: "sharding", title: "Partitioning (Sharding)", type: interactive }
+  - { id: "consistent-hashing", title: "Consistent Hashing", type: interactive }
+  - { id: "caching-strategies", title: "Caching Strategies", type: flow }
+  - { id: "eviction", title: "Cache Eviction Policies", type: interactive }
+  - { id: "bloom-filter", title: "Bloom Filters", type: interactive }
+  - { id: "object-storage", title: "Object Storage and Direct Uploads", type: flow }
+  - { id: "search", title: "Search and Inverted Indexes", type: interactive }
+  - { id: "geospatial", title: "Geospatial Indexing", type: interactive }
+---
+
+<Outcomes>
+
+- Choose a data model from the access patterns, and say what each NoSQL family gives up.
+- Estimate a B-tree's depth and size, and design a composite or covering index for a real query.
+- Say what an asynchronous failover can lose, and do the quorum arithmetic for N, W and R.
+- Pick a shard key, and show with numbers why consistent hashing with virtual nodes moves about 1/N of the keys.
+- Size a cache, a Bloom filter and an eviction policy, and stop a cache stampede.
+- Send large files straight to object storage with pre-signed requests that limit size and type.
+- Explain how an inverted index ranks results and how a geohash finds nearby points, including the edge cases.
+
+</Outcomes>
+
+## SQL vs NoSQL
+
+<Lead>Relational databases give you schemas, joins and transactions. NoSQL families trade some of that for specific strengths: flexible documents, huge write throughput, simple key access, or graph traversal.</Lead>
+
+| Type | Examples | Strengths | Watch out for |
+| --- | --- | --- | --- |
+| Relational | Postgres, MySQL | Joins, ACID, constraints, mature tooling | Scaling writes needs sharding |
+| Key-value | Redis, DynamoDB | Very fast lookups by key, easy to scale | Queries limited to the key |
+| Document | MongoDB, Firestore | Flexible nested records | Joins and cross-document transactions are weaker |
+| Wide-column | Cassandra, ScyllaDB, Bigtable | Massive write throughput, time series | One table per query; transactions limited to a row or partition; Cassandra consistency is tunable, not strict |
+| Graph | Neo4j | Relationship traversal | Niche; harder to scale |
+| Search | Elasticsearch, OpenSearch | Full-text relevance, aggregations | Not a source of truth |
+
+<Columns>
+<div>
+
+#### How it works
+
+- Start from access patterns: what queries, how often, how consistent.
+- Postgres covers most needs well into millions of users (JSONB, full-text search, extensions).
+- Polyglot persistence: use more than one store when needs differ.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Choosing well removes whole classes of scaling problems.</Pro>
+  <Con>Each extra database is more to operate, back up and secure.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+The families differ in **what one read can fetch cheaply**. A relational database stores normalised rows in heap pages and joins them at query time; because any column can be indexed later, a new query usually needs only a new index. A document store keeps a whole aggregate, such as an order with its lines, in one record (BSON in MongoDB, up to 16 MB), so reading the aggregate is one lookup, but queries across aggregates need secondary indexes.
+
+Key-value and wide-column stores place data by a **partition key**. A hash of that key picks the node, and inside a partition rows are kept sorted by a **sort key** (DynamoDB) or **clustering key** (Cassandra). A query must name the partition key, and range scans work only inside one partition. So you design one table per query and copy data between tables. The same access pattern looks like this in three stores:
+
+```wire title="“The newest 20 messages in a conversation”, in three stores"
+-- PostgreSQL  # Rows are stored once; an index matching the query can be added at any time
+CREATE INDEX ON messages  # ^
+  (conversation_id, sent_at DESC);  # ^
+SELECT * FROM messages  # ^
+WHERE conversation_id = $1  # ^
+ORDER BY sent_at DESC LIMIT 20;  # ^
+
+-- Cassandra  # The table is shaped by the query
+CREATE TABLE messages_by_conversation (  # ^
+  conversation_id uuid, sent_at timeuuid,  # ^
+  author text, body text,  # ^
+  PRIMARY KEY ((conversation_id), sent_at)  # Partition key picks the node; clustering key sorts rows on disk
+) WITH CLUSTERING ORDER BY (sent_at DESC);  # ^
+SELECT * FROM messages_by_conversation  # One partition, already in order
+WHERE conversation_id = ? LIMIT 20;  # ^
+
+-- DynamoDB  # pk = conversation, sk = timestamp
+Query: pk = :c,  # Reads one partition in key order, newest first
+       ScanIndexForward = false, Limit = 20  # ^
+```
+
+### Worked example: modelling a chat in DynamoDB
+
+Option one keeps a conversation as **one item** with a `messages` list. A write costs one write unit per KB of the whole item, so appending a 300-byte message to a 200 KB conversation costs 200 units, and the 400 KB item limit stops writes after about 1,300 messages.
+
+Option two stores **one item per message**: conversation as partition key, timestamp as sort key. Each message costs one write unit, nothing grows without bound, and the newest 20 messages are one `Query`. That is what "design around access patterns" means.
+
+### Common mistakes
+
+- Picking a NoSQL store "for scale" before measuring. A well-indexed Postgres primary with read replicas carries most products a long way.
+- Asking a store for queries it was not designed for: `ALLOW FILTERING` in Cassandra and `Scan` in DynamoDB read every partition.
+- Unbounded arrays inside documents: they hit the document size limit and make every update rewrite a large record.
+- Using a search index as the primary copy of data. It is rebuilt from the database, not the other way round.
+
+<Callout kind="production" title="Schemaless still has a schema">
+
+A document store moves the schema into application code. Documents written two years ago keep their old shape, so every reader must handle every historical version. Validate at the database (MongoDB supports `$jsonSchema` validators) and version your documents.
+
+</Callout>
+
+<UseWhen>Default to a relational database; add specialised stores for proven needs.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Justify the choice from requirements, e.g. "write-heavy time series with simple key access, so Cassandra".
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Indexes
+
+<Lead>An index is a sorted structure (usually a B-tree) that lets the database find rows without scanning the whole table. Move the slider to see how full scans grow linearly while index lookups barely grow.</Lead>
+
+<Viz kind="index" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- B-tree pages hold hundreds of keys, so even a billion rows need only 4–5 levels.
+- Composite indexes follow the leftmost-prefix rule.
+- Covering indexes answer a query without touching the table.
+- Every index slows writes and uses storage.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Turns O(n) scans into O(log n) lookups.</Pro>
+  <Con>Slower inserts and updates; more disk and memory.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+In PostgreSQL every index is a separate file of 8 KB pages. **Leaf pages** hold `(key, TID)` pairs in key order, where the TID is the row's address in the table heap (page number, slot), and each leaf links to its neighbours. **Internal pages** hold separator keys and pointers to the pages below. A lookup reads one page per level from the root to a leaf, then the heap page the TID points to. InnoDB differs: the table itself is a B+tree clustered on the primary key, and a secondary index stores the primary key instead of a TID, so a secondary lookup walks two trees.
+
+A composite index on `(customer_id, created_at)` is sorted by `customer_id`, then by `created_at` within each customer. Equality on the first column plus a range or sort on the second is one contiguous slice of leaves. A condition on `created_at` alone is scattered across the whole index, which is the leftmost-prefix rule. PostgreSQL 18 and MySQL 8.0.13+ can **skip scan** such an index when the first column has few distinct values, but do not plan around it.
+
+A **covering** index holds every column the query needs, so the plan becomes an Index Only Scan. PostgreSQL still has to know the row is visible: it checks the visibility map, and pages that changed since the last VACUUM cost a heap fetch anyway (EXPLAIN reports them as `Heap Fetches`).
+
+```sql title="The app's hottest query, served entirely from one index"
+CREATE INDEX CONCURRENTLY orders_customer_recent
+  ON orders (customer_id, created_at DESC) INCLUDE (status, total);
+
+SELECT created_at, status, total
+FROM orders
+WHERE customer_id = $1
+ORDER BY created_at DESC
+LIMIT 20;   -- one descent, then 20 consecutive leaf entries: no sort, no table access
+```
+
+### Worked example: how deep and how big is a billion-row index?
+
+A leaf entry for a `bigint` key is an 8-byte tuple header, the 8-byte key and a 4-byte line pointer: 20 bytes. A page has 8,192 − 24 (header) − 16 (B-tree trailer) = 8,152 usable bytes, so it holds about **407** entries. `CREATE INDEX` fills leaves to the default fillfactor of 90%, about **366** entries.
+
+```chart bar scale=log title="Most bigint keys a PostgreSQL B-tree can hold, by depth"
+1 level (the root is a leaf): 366
+2 levels: 148962
+3 levels: 60627534
+4 levels: 24675406338 {accent}
+```
+
+A billion keys need 1,000,000,000 ÷ 366 ≈ **2.73 million leaf pages**, about 22 GB. Above them sit 6,714 pages, then 17, then the root: four levels. The three upper levels total about 55 MB, which stays in memory, so a cold lookup costs roughly **one random read for the leaf and one for the heap page**, whatever the table size.
+
+### Common mistakes
+
+- Wrapping the column in a function or cast: `WHERE lower(email) = $1` cannot use an index on `email`. Create an expression index on `lower(email)` instead.
+- `LIKE '%term'` with a leading wildcard cannot use a B-tree. Use a trigram (`pg_trgm`) GIN index or a search engine.
+- Indexing a low-selectivity column on its own (a `status` with four values). Combine it with a selective column.
+- Keeping indexes nobody uses. In PostgreSQL, `pg_stat_user_indexes.idx_scan = 0` over a full business cycle is a candidate to drop.
+
+<Callout kind="production" title="Plain CREATE INDEX blocks writes">
+
+`CREATE INDEX` takes a lock that blocks inserts, updates and deletes on the table until it finishes, which can be many minutes on a large table. Use `CREATE INDEX CONCURRENTLY`: it takes longer and cannot run inside a transaction block, and if it fails it leaves an `INVALID` index behind that you must drop and recreate.
+
+</Callout>
+
+<UseWhen>Index columns used in WHERE, JOIN and ORDER BY of frequent queries; verify with EXPLAIN.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+LSM-tree stores (Cassandra, RocksDB) trade read cost for very fast writes; mention it for write-heavy designs.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Replication
+
+<Lead>Replicas keep copies of data on several machines for read scaling, lower latency and failover. Synchronous replication waits for replicas (safe, slower); asynchronous replication returns early (fast, but replicas lag).</Lead>
+
+<Viz kind="replication" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Leader-follower: one node takes writes and streams them to followers.
+- Multi-leader: several nodes accept writes (multi-region); conflicts must be resolved.
+- Leaderless: clients write to and read from several replicas with quorums (Dynamo, Cassandra).
+- Failover promotes a follower when the leader dies; async replication can lose the last writes.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Read scaling, geographic locality, high availability.</Pro>
+  <Con>Replication lag causes stale reads; failover is complex.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+PostgreSQL's built-in replication ships the **write-ahead log** (WAL). A walsender process on the primary streams WAL records to a walreceiver on each standby, which writes them, flushes them and replays them into its own copy of the data files. The standby is a byte-for-byte copy that can serve read-only queries. MySQL does the same with its binary log, shipped to a relay log on each replica and applied by worker threads. Logical replication (PostgreSQL publications, row-based binlog consumers) ships row changes instead, so the target can have a different version or schema.
+
+Whether a commit waits for standbys is configuration, not architecture. `synchronous_standby_names` lists which standbys count, and `synchronous_commit` says how far they must get: `remote_write` (in the standby's OS), `on` (flushed to its disk) or `remote_apply` (replayed, so visible to queries there).
+
+```ini title="postgresql.conf: wait for either of two standbys"
+synchronous_standby_names = 'ANY 1 (replica_a, replica_b)'
+synchronous_commit = on        # wait until one of them has flushed the commit record
+```
+
+```sequence title="One commit with one synchronous and one asynchronous standby"
+C: App [server]
+P: Primary [db]
+A: Standby A [db] (sync)
+B: Standby B [db] (async)
+C -> P: COMMIT
+note over P: flush WAL locally
+P -> A: WAL to 0/5A0B3C8
+P ~> B: WAL to 0/5A0B3C8
+A --> P: flushed {ok}
+P --> C: COMMIT ok {ok}
+note over B: replays later (lag)
+```
+
+### Worked example: what a failover can lose
+
+With asynchronous replication, everything the replica has not received when the primary dies is gone after promotion. At 5,000 commits per second and 200 ms of lag, that is up to **1,000 transactions the application was told had succeeded**. Synchronous replication to one standby makes that zero for single failures, at the cost of one network round trip plus the standby's disk flush on every commit. The amount you may lose is your **RPO** (recovery point objective): choose it first, pick the mode to match, and rehearse the failover, because an untested failover is a hope.
+
+### Common mistakes
+
+- Treating a replica as a backup. Replication copies a `DROP TABLE` within milliseconds; you still need point-in-time-recovery backups.
+- Running a single synchronous standby. PostgreSQL's documentation warns that commits may never complete if a synchronous standby crashes. Use `ANY 1` over two standbys, or let your failover tool downgrade.
+- Failing over without fencing. If the old primary comes back and still accepts writes, you have two primaries and diverging data (split brain). HA tools such as Patroni hold a leader lock in etcd or Consul for this reason.
+
+<UseWhen>Read-heavy workloads and any database that must survive a machine failure.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention read-your-writes: route a user’s reads to the leader for a few seconds after they write.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Quorums (N, W, R)
+
+<Lead>In leaderless replication, each value is stored on N replicas. A write succeeds after W acknowledge; a read asks R. If W + R \> N, every read overlaps at least one replica with the latest write.</Lead>
+
+<Viz kind="quorum" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Typical: N=3, W=2, R=2.
+- W=N, R=1 makes reads fast but writes fragile; W=1, R=N the reverse.
+- Read repair and anti-entropy (Merkle trees) fix stale replicas in the background.
+- Sloppy quorums and hinted handoff keep writes available during failures.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Tunable consistency vs availability per operation.</Pro>
+  <Con>Even with quorums, concurrent writes need conflict resolution (last-write-wins, vector clocks).</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A coordinator (any node in Cassandra, or the client library in Dynamo-style systems) finds the N replicas for the key on the hash ring and sends the write to **all** of them, then answers the client as soon as W have acknowledged. Each value carries a version: a timestamp per cell in Cassandra (last write wins), or a vector clock in Dynamo and Riak. A read asks R replicas, returns the newest version and writes it back to any replica that answered with an older one (**read repair**). Data that is never read is repaired in the background by comparing Merkle trees.
+
+When a replica is down, another node accepts its writes and keeps a **hint** to replay later (hinted handoff). If those writes count towards W, the quorum is **sloppy**: the W nodes that acknowledged and the R nodes you read may no longer overlap, so W + R \> N stops guaranteeing anything until the hints are delivered.
+
+```sequence title="A write that misses one replica, then a read that repairs it"
+C: Coordinator [server]
+A: Replica A [db]
+B: Replica B [db]
+D: Replica C [db]
+== write: N=3, W=2 ==
+C -> A: put k=v2 ts=105
+C -> B: put k=v2 ts=105
+C -x D: put k=v2 ts=105
+A --> C: ok
+B --> C: ok {ok}
+== read: R=2 ==
+C -> B: get k
+C -> D: get k
+B --> C: v2 ts=105
+D --> C: v1 ts=98 {warn}
+note over C: newest wins: v2
+C ~> D: read repair: v2
+```
+
+### Worked example: what each setting tolerates
+
+Assume each replica is unreachable 1% of the time, independently. With N = 3, a write needs W of the 3 replicas up:
+
+| Setting | Write succeeds when | Probability | Read overlap with latest write |
+| --- | --- | --- | --- |
+| W=1, R=1 | any 1 of 3 is up | 99.9999% | not guaranteed (1 + 1 = 2) |
+| W=2, R=2 | any 2 of 3 are up | 99.97% | guaranteed (2 + 2 \> 3) |
+| W=3, R=1 | all 3 are up | 97.03% | guaranteed (3 + 1 \> 3) |
+
+`W=3` looks safe but fails 3% of writes in this model: 100 times more often than `W=2`. In Cassandra, `QUORUM` means ⌊RF/2⌋ + 1 replicas summed over **all** datacenters, so with three replicas in each of two regions it needs 4 acknowledgements and always crosses the WAN; `LOCAL_QUORUM` needs 2 in the local region.
+
+### Common mistakes
+
+- Believing W + R \> N gives linearizable reads. Concurrent writes, sloppy quorums and partially failed writes still produce anomalies. For compare-and-set, Cassandra offers lightweight transactions (Paxos).
+- Last-write-wins with skewed clocks: a node whose clock runs ahead silently overwrites newer data.
+- Never running repair. Replicas that miss writes and are never read stay stale, and deleted data can come back (see Merkle trees).
+
+<Callout kind="production" title="A timed-out write is not a failed write">
+
+In Cassandra, a write that times out before W acknowledgements is not rolled back. Some replicas may have applied it, and a later read can return it. Treat a timeout as "outcome unknown": make writes idempotent and retry, or read before deciding.
+
+</Callout>
+
+<UseWhen>Highly available key-value and wide-column stores.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+State the failure tolerance: N=3, W=2 survives one node being down for writes.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Partitioning (Sharding)
+
+<Lead>Sharding splits data across machines so each holds a fraction. The shard key decides everything: a bad key creates hot spots. Insert sequential and random keys under each strategy and watch the load.</Lead>
+
+<Viz kind="sharding" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Range partitioning: contiguous key ranges per shard; great for range scans, prone to hot spots.
+- Hash partitioning: hash(key) mod shards; even spread, but range queries hit every shard.
+- Directory-based: a lookup service maps keys to shards; flexible but another component.
+- Cross-shard joins and transactions are expensive; design so most queries hit one shard.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Scales writes and storage beyond one machine.</Pro>
+  <Con>Rebalancing, cross-shard queries, hot keys, operational complexity.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Something must turn a key into a shard: the client library, a proxy (Vitess's vtgate, MongoDB's mongos) or the database itself (CockroachDB, Cassandra). It applies a function (a hash range or a key range) or looks the key up in a shard map. A query that includes the shard key goes to one shard. A query that does not is sent to **every** shard, and the router merges, sorts and limits the results.
+
+Secondary indexes come in two kinds. A **local** index lives on each shard and covers only its rows, so writes stay on one shard but lookups by the indexed column fan out. A **global** index is partitioned by the indexed value, so a lookup hits one index partition, but every write touches two places; DynamoDB keeps its global secondary indexes up to date asynchronously for this reason.
+
+```sequence title="With the shard key: one shard. Without it: all of them"
+R: Router [lb] (shard map)
+S1: Shard 1 [db]
+S2: Shard 2 [db]
+S3: Shard 3 [db]
+== WHERE customer_id = 42 ==
+R -> S2: query
+S2 --> R: 20 rows {ok}
+== WHERE sku = 'A-1001' ==
+R -> S1: query
+R -> S2: query
+R -> S3: query
+S1 --> R: 3 rows
+S2 --> R: 0 rows
+S3 --> R: 5 rows {warn}
+note over R: wait for the slowest
+```
+
+### Worked example: fan-out makes the tail the norm
+
+Say each shard answers within 20 ms 99% of the time. A query that hits one shard is slower than 20 ms for 1 request in 100. A query that hits 10 shards waits for all of them, so it is slow whenever **any** shard is slow: 1 − 0.99¹⁰ ≈ **9.6%** of the time. The single-shard p99 becomes the fan-out query's p90. With 100 shards it is 63%. This is why the dominant query must carry the shard key, and why scatter-gather belongs on rare paths such as admin search.
+
+### Common mistakes
+
+- A low-cardinality shard key (country): the biggest country is the hottest shard, and it can never be split.
+- A monotonically increasing key (timestamp, auto-increment ID) with range sharding: every insert goes to the last shard.
+- Per-shard auto-increment IDs that collide when data moves. Use globally unique IDs (Snowflake-style, UUIDv7).
+- Global uniqueness (unique email) across shards: the database cannot check it. Keep a separate table keyed by email that you write first.
+
+<UseWhen>When a single primary can no longer handle write volume or data size.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Pick the shard key from the dominant query (e.g. user_id for a per-user app) and discuss celebrity hot keys.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Consistent Hashing
+
+<Lead>With hash(key) mod N, adding one server moves almost every key. Consistent hashing places servers and keys on a ring; each key belongs to the next server clockwise, so adding a server moves only about 1/N of the keys.</Lead>
+
+<Viz kind="hashring" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Hash servers and keys onto the same ring (0 to 2³²).
+- A key belongs to the first server clockwise from it.
+- Virtual nodes give each server many positions for an even spread.
+- Used by Dynamo, Cassandra, Memcached clients, CDNs and load balancers.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Minimal data movement when nodes join or leave.</Pro>
+  <Con>Uneven load without virtual nodes; hot keys still hot.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+The ring is just a **sorted array of positions**. Each server contributes many positions, `hash("cache-a#0")`, `hash("cache-a#1")` and so on (its virtual nodes). To place a key, hash it and binary-search for the first position at or after the hash, wrapping to the start at the end: O(log V) for V positions. For replication, keep walking clockwise until you have N distinct physical servers; Dynamo calls that list the key's preference list. Cassandra's shipped `cassandra.yaml` gives each node 16 tokens (`num_tokens: 16`) since version 4.0.
+
+Two alternatives: **rendezvous hashing** scores every server with `hash(key, server)` and picks the highest (no ring, O(servers) per lookup), and **jump consistent hash** needs no memory but only lets you add or remove the highest-numbered server, which suits numbered shards rather than cache nodes that fail at random.
+
+### Worked example: a simulation, 1 million keys
+
+We hashed one million keys with MD5 and went from 4 nodes to 5. With `mod N`, **80.0%** of keys changed owner (a key stays only if `h mod 4 = h mod 5`, which is 4 values in 20). With a ring, about **20%** moved: only the keys the new node took over. The number of positions per node decides how even the load is:
+
+```chart bar unit="×" title="Busiest node's keys ÷ the average, 5 nodes, 1 million keys (simulation)"
+1 position per node: 1.96 {err}
+16 virtual nodes each: 1.27 {warn}
+256 virtual nodes each: 1.09 {ok}
+```
+
+With one position each, the busiest node held 393,000 keys and the quietest 31,000. With 256 positions each, every node was within 9% of the average.
+
+### Common mistakes
+
+- Too few positions per node: the simulation above shows one node with twice its share.
+- Clients that disagree on the ring. Different hash functions, vnode counts or node names (IP versus hostname) send the same key to different servers, and the hit ratio collapses. Use one library everywhere.
+- Forgetting that the new node starts empty. For a cache, about 1/N of reads miss right after a node joins, so add capacity before the peak, not during it.
+- Expecting the ring to fix a hot key. One key still lives on one node; replicate it or cache it in the application.
+
+<UseWhen>Distributed caches and partitioned stores where nodes come and go.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Quantify it: going from 4 to 5 nodes moves \~20% of keys with a ring vs \~80% with modulo.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Caching Strategies
+
+<Lead>Caches keep hot data in memory. The strategy decides who writes to the cache and when, which in turn decides how stale data can be and what happens on failure.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["app","Application",140,190,"svc"],["cache","Cache",450,90,"cache"],["db","Database",450,300,"db"]],"scenarios":[{"name":"Cache-aside","steps":[["app","cache","get(k)","The application checks the cache."],["cache","app","miss","","err"],["app","db","read","Reads the database itself…"],["db","app","value",""],["app","cache","set(k, TTL)","…and fills the cache. On writes: update the DB, then delete the key.","async"]]},{"name":"Write-through","steps":[["app","cache","write","Writes go to the cache…"],["cache","db","write (sync)","…which writes to the database before acknowledging."],["db","cache","ok","","ok"],["cache","app","ok","Cache always fresh; writes slower.","ok"]]},{"name":"Write-back","steps":[["app","cache","write","Writes land only in the cache."],["cache","app","ok","Very fast acknowledgement.","ok"],["cache","db","flush later","Flushed in batches later. If the cache dies first, data is lost.","async"]]},{"name":"Write-around","steps":[["app","db","write","Writes skip the cache entirely."],["app","cache","get(k)","Only data that is read gets cached (via cache-aside)."],["cache","app","miss","Avoids filling the cache with data nobody reads.","err"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Cache-aside is the most common and most forgiving.
+- Invalidation: TTLs, delete-on-write, or events from the database (CDC).
+- Stampede protection: request coalescing, locks, jittered TTLs.
+- Layers: browser, CDN, application memory, Redis, database buffer cache.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Massive read speedups; protects the database.</Pro>
+  <Con>Staleness, invalidation bugs, cold starts, memory cost.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Cache-aside on a write updates the database, then **deletes** the key rather than setting it. Two concurrent writers that each `SET` their value can finish in the opposite order to their database commits and leave the older value cached. Deleting closes that race but not every race: a reader that loaded the old row just before the write can still put it back after the delete. TTLs bound how long such a value survives; Facebook's memcache added leases to stop it.
+
+The other failure is the **stampede**. When a hot key expires, every request that arrives before it is rebuilt misses, and each one runs the same query. The number of duplicates is simply the arrival rate times the rebuild time.
+
+```timeline title="A hot key expires at 2,000 requests/s and takes 80 ms to rebuild (example)" unit="ms"
+Cache entry | 0-10 ok "fresh", 10-90 err "missing", 90-100 ok "fresh"
+DB, no protection | 10-90 io "160 identical queries"
+DB, single-flight | 10-90 io "1 query; 159 callers wait"
+DB, serve stale + refresh | 10-90 io "1 background query"
+mark 10 "TTL expires" {err}
+```
+
+### Worked example: what a hit ratio is worth
+
+At 20,000 reads per second, the database sees reads × (1 − hit ratio). A 95% hit ratio sends 1,000 queries per second to the database; 90% sends 2,000. **Losing five points of hit ratio doubles the database load.**
+
+**Request coalescing** (single-flight) makes concurrent misses for the same key share one load: `golang.org/x/sync/singleflight` in Go, or a map from key to the in-flight promise or task in Node.js and Python. It works per process. Across many servers, pair it with a short Redis lock or serve the stale value while one caller refreshes in the background.
+
+### Common mistakes
+
+- `SET` on write instead of `DEL`: concurrent writers can leave the older value cached.
+- No TTL at all: one missed invalidation means a wrong value forever.
+- The same TTL for keys loaded together (a warm-up job): they all expire in the same second.
+- Not caching "not found": scanners asking for random IDs go straight to the database.
+
+<Callout kind="production" title="Plan for the empty cache">
+
+A cache restart, a failover to an empty replica or a change in key format turns every read into a miss at once. Size the database to survive a cold cache for a few minutes, or warm the cache and ramp traffic gradually. A database that only works with a 99% hit ratio has a hidden single point of failure.
+
+</Callout>
+
+<UseWhen>Read-heavy data that tolerates brief staleness.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Always say how the cache is invalidated and what happens when it is empty.
+
+</Callout>
+
+<Related>[Ch. 13: Caching for Backend Engineers](/backend/caching/)</Related>
+
+## Cache Eviction Policies
+
+<Lead>When a cache is full, something must go. Access items below and compare which item each policy evicts.</Lead>
+
+<Viz kind="lru" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- LRU: evict the least recently used item; good default.
+- LFU: evict the least frequently used; keeps long-term favourites.
+- FIFO: evict the oldest inserted; simple but ignores usage.
+- Redis offers allkeys-lru, allkeys-lfu, volatile-ttl and others.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>The right policy raises hit ratio without more memory.</Pro>
+  <Con>Bad fit for the access pattern evicts exactly what you need next.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+An exact LRU cache is a **hash map plus a doubly linked list**. The map finds an entry in O(1); the list keeps entries in recency order. A hit unlinks the entry and moves it to the head, an insert goes at the head, and eviction removes the tail. All three are O(1), at the cost of two pointers per entry.
+
+```wire title="An LRU with room for 3 keys (most recent on the left)"
+put a    [a]  # Miss: insert at the head
+put b    [b a]  # ^
+put c    [c b a]  # Now full
+get a    [a c b]  # Hit: a moves to the head
+put d    [d a c]   evicts b  # The tail goes: b is the least recently used
+get b    miss  # The caller reloads b from the database
+```
+
+Redis skips the list to save memory. Each key carries a 24-bit last-access clock; when memory is full, Redis samples a few keys (`maxmemory-samples`, default 5), keeps a small pool of candidates and evicts the best: an **approximate** LRU. For LFU the same 24 bits hold a decay timestamp and an 8-bit **logarithmic counter**, incremented with a probability that falls as it grows. With the default `lfu-log-factor` of 10, the counter reaches about 10 after 100 hits, 18 after 1,000 and 142 after 100,000. It also decays: it drops by one for every `lfu-decay-time` period (default 1 minute) in which the key is not touched, so yesterday's favourite loses its protection.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="lru.js"
+// A Map iterates in insertion order, so re-inserting a key makes it the most recent.
+export class LRU {
+  constructor(capacity) {
+    this.capacity = capacity;
+    this.map = new Map();
+  }
+  get(key) {
+    if (!this.map.has(key)) return undefined;
+    const value = this.map.get(key);
+    this.map.delete(key);
+    this.map.set(key, value);                         // now the most recent
+    return value;
+  }
+  set(key, value) {
+    this.map.delete(key);
+    this.map.set(key, value);
+    if (this.map.size > this.capacity) {
+      this.map.delete(this.map.keys().next().value);  // the first key is the least recent
+    }
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="lru.py"
+from collections import OrderedDict
+
+class LRU:
+    def __init__(self, capacity: int):
+        self.capacity = capacity
+        self.data = OrderedDict()
+
+    def get(self, key):
+        if key not in self.data:
+            return None
+        self.data.move_to_end(key)          # now the most recent
+        return self.data[key]
+
+    def put(self, key, value):
+        self.data[key] = value
+        self.data.move_to_end(key)
+        if len(self.data) > self.capacity:
+            self.data.popitem(last=False)   # the first key is the least recent
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="lru.go"
+package lru
+
+import "container/list"
+
+type entry struct {
+	key   string
+	value any
+}
+
+type LRU struct {
+	capacity int
+	order    *list.List // front = most recent
+	items    map[string]*list.Element
+}
+
+func New(capacity int) *LRU {
+	return &LRU{capacity: capacity, order: list.New(), items: map[string]*list.Element{}}
+}
+
+func (c *LRU) Get(key string) (any, bool) {
+	e, ok := c.items[key]
+	if !ok {
+		return nil, false
+	}
+	c.order.MoveToFront(e) // now the most recent
+	return e.Value.(*entry).value, true
+}
+
+func (c *LRU) Put(key string, value any) {
+	if e, ok := c.items[key]; ok {
+		e.Value.(*entry).value = value
+		c.order.MoveToFront(e)
+		return
+	}
+	c.items[key] = c.order.PushFront(&entry{key, value})
+	if c.order.Len() > c.capacity {
+		last := c.order.Back() // the least recent
+		c.order.Remove(last)
+		delete(c.items, last.Value.(*entry).key)
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+None of these is safe for concurrent use as written: guard them with a mutex, or use a library such as Caffeine (Java) or Ristretto (Go) that shards its locks.
+
+### Common mistakes
+
+- Never setting `maxmemory` in Redis: the default policy is `noeviction`, so a full cache rejects writes instead of evicting.
+- A `volatile-*` policy when most keys have no TTL: Redis then has nothing it may evict.
+- Sharing one Redis between an evicting cache and data that must not disappear, such as job queues or sessions.
+
+<UseWhen>LRU for most workloads; LFU when a stable set of items is popular for a long time.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Be ready to implement LRU with a hash map plus a doubly linked list (O(1) get and put).
+
+</Callout>
+
+<Related>[Ch. 13: Caching for Backend Engineers](/backend/caching/)</Related>
+
+## Bloom Filters
+
+<Lead>A Bloom filter answers "is this item in the set?" with no false negatives and occasional false positives, using a tiny bit array and a few hash functions.</Lead>
+
+<Viz kind="bloom" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Adding an item sets k bits chosen by k hash functions.
+- Checking: if any of the k bits is 0, the item is definitely absent.
+- If all are 1, it is probably present (bits may have been set by other items).
+- More bits and well-chosen k lower the false-positive rate; items cannot be removed (use a counting filter for that).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Very small memory; constant-time checks.</Pro>
+  <Con>False positives; no deletion in the basic form.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Real implementations do not run k separate hash functions. They compute two hashes once and derive the rest as `h1 + i·h2 mod m` (Kirsch and Mitzenmacher showed this costs nothing in accuracy). With m bits, n items and k hashes, the false-positive rate is about (1 − e^(−kn/m))^k. It is lowest when k = (m/n) · ln 2, and then the bits needed per item depend only on the rate you want: m/n = −ln p ÷ (ln 2)², or about **4.8 extra bits per key for every tenfold drop** in false positives.
+
+```chart bar unit="bits per key" title="Memory per item for a target false-positive rate, at the optimal k"
+10% false positives, k = 3: 4.79
+1%, k = 7: 9.59 {accent}
+0.1%, k = 10: 14.38
+0.01%, k = 13: 19.17
+```
+
+Storage engines use them per file: RocksDB attaches a filter to each SST file (10 bits per key gives about 1%), and Cassandra lets you set `bloom_filter_fp_chance` per table, so a read skips files that cannot hold the key.
+
+### Worked example: 100 million usernames
+
+For n = 100,000,000 and p = 1%: m = 100 M × 9.59 = 958.5 million bits = **114 MiB**, with k = 7. An exact set of 16-byte hashes would need 1.49 GiB before any overhead. But the filter is only right for the n you sized it for:
+
+| Items actually inserted | False-positive rate |
+| --- | --- |
+| 100 million (as designed) | 1.0% |
+| 200 million | 15.8% |
+| 500 million | 83% |
+
+An overfull filter fails quietly: no errors, just more and more expensive lookups behind it. Size for growth, or use a scalable filter that adds sub-filters as it fills (Redis's `BF.RESERVE` has an `EXPANSION` option for this).
+
+```wire title="redis-cli: a Bloom filter in Redis (written from the command reference)"
+redis> BF.RESERVE usernames 0.01 100000000  # Error rate 1%, capacity 100 M
+OK  # ^
+redis> BF.ADD usernames alice  # 1 = newly added
+(integer) 1  # ^
+redis> BF.EXISTS usernames alice  # Probably present: check the database
+(integer) 1  # ^
+redis> BF.EXISTS usernames mallory  # Definitely absent: skip the database
+(integer) 0  # ^
+```
+
+### Common mistakes
+
+- Sizing for today's n. Track the fill and rebuild or expand before the rate climbs.
+- Acting on a "probably present" answer as if it were certain. A filter in front of a username check can say "taken" for a free name; confirm with the database.
+- Needing deletes. Use a counting Bloom filter (several bits per slot, so several times the memory) or a cuckoo filter, which supports deletion.
+- Hashing k times with a slow cryptographic hash. Two fast hashes (MurmurHash, xxHash) and double hashing are enough.
+
+<Callout kind="production" title="The filter is a shortcut, not the check">
+
+The filter answers most "is this username free?" checks instantly, but two users can still race for the same name. Keep the unique constraint in the database and handle its violation; the filter only saves lookups.
+
+</Callout>
+
+<UseWhen>Avoid disk reads for missing keys (LSM trees), username availability checks, crawler "seen URL" sets, malicious URL lists.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Use it as a fast negative filter in front of an expensive lookup, not as the source of truth.
+
+</Callout>
+
+<Related>[Ch. 15: Full-Text Search with Elasticsearch](/backend/full-text-search/)</Related>
+
+## Object Storage and Direct Uploads
+
+<Lead>Files belong in object storage (S3, R2, GCS), not on app servers. Clients upload directly with pre-signed URLs; your database records which files exist.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["c","Browser",100,190,"client"],["api","API",380,80,"svc"],["db","Database",650,80,"db"],["s3","Object storage",380,310,"db"],["cdn","CDN",650,310,"cdn"]],"scenarios":[{"name":"Upload and serve","steps":[["c","api","POST /uploads","Ask permission to upload."],["api","db","insert pending","Record intent before any bytes move."],["api","c","pre-signed POST","A signed, short-lived URL with size and type limits."],["c","s3","upload bytes","Bytes go straight to storage; your servers never touch them."],["c","api","complete",""],["api","s3","HEAD","Verify the object exists with the right size."],["api","db","mark ready","","ok"],["cdn","s3","fetch once","Downloads go through a CDN in front of the private bucket."],["cdn","c","cached file","Served from the edge.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Objects are immutable key + bytes + metadata in flat buckets.
+- Multipart uploads for large files; lifecycle rules for cleanup.
+- Erasure coding gives very high durability.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Practically infinite, durable, cheap, HTTP-native.</Pro>
+  <Con>No in-place edits, millisecond latency, egress costs.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A bucket is a flat map from key to object. The slashes in `raw/2026/12/photo.jpg` are part of the key; "folders" are a `prefix` and `delimiter` on a list call that returns up to 1,000 keys per page. Since December 2020, S3 reads and lists are strongly consistent after writes.
+
+A single `PUT` can carry up to 5 GiB. Larger objects use a **multipart upload**: create the upload, send parts of 5 MiB to 5 GiB (up to 10,000 of them, in parallel and retried one by one), then complete it. The maximum object size is 48.8 TiB. Parts of an upload that is never completed or aborted stay stored, and billed, until you delete them.
+
+A **pre-signed URL** is an ordinary URL that carries a Signature Version 4 signature in its query string, made with your credentials. Anyone holding it can perform that one operation until it expires (at most 7 days, and never longer than the credentials that signed it). A **pre-signed POST** adds a policy with conditions, such as a size range or a content-type prefix, that S3 checks before it accepts the bytes; a plain pre-signed PUT URL has no such range.
+
+```wire label="PUT https://uploads-prod.s3.eu-west-1.amazonaws.com/raw/9f2c41d0.jpg" title="A pre-signed PUT URL, one query parameter per line"
+https://uploads-prod.s3.eu-west-1.amazonaws.com/raw/9f2c41d0.jpg  # Bucket endpoint and object key
+?X-Amz-Algorithm=AWS4-HMAC-SHA256  # Signature Version 4
+&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE/20261212/eu-west-1/s3/aws4_request  # Access key, date, region, service
+&X-Amz-Date=20261212T094107Z  # When it was signed
+&X-Amz-Expires=300  # Valid for 300 s from X-Amz-Date
+&X-Amz-SignedHeaders=host  # Headers covered by the signature
+&X-Amz-Signature=9b1c…e04d  # HMAC-SHA256 over the request: change anything and it fails
+```
+
+### Worked example: a 20 GiB video
+
+10,000 parts of 20 GiB would be 2 MiB each, below the 5 MiB minimum, so the part size is a choice. With **100 MiB parts** the upload has 205 parts (the last one 80 MiB). Four parallel streams keep a fast link busy, and a dropped connection costs one 100 MiB part, not the whole 20 GiB. For small files, a single pre-signed POST is enough, and its policy is where the limits live:
+
+```json title="The policy inside a pre-signed POST, decoded (abridged)"
+{
+  "expiration": "2026-12-12T09:46:07Z",
+  "conditions": [
+    {"bucket": "uploads-prod"},
+    {"key": "raw/9f2c41d0"},
+    ["content-length-range", 1, 10485760],
+    ["starts-with", "$Content-Type", "image/"]
+  ]
+}
+```
+
+The SDKs build and sign this for you: `createPresignedPost` in `@aws-sdk/s3-presigned-post` (Node.js), `generate_presigned_post` in boto3 (Python) and `PresignPostObject` in aws-sdk-go-v2 (Go). The browser then posts a form with the returned fields, its `Content-Type`, and the file last.
+
+### Common mistakes
+
+- Streaming uploads through your API servers: memory, timeouts and bandwidth you pay for twice.
+- A pre-signed PUT with no size limit: a client can upload 5 GiB to a slot meant for an avatar. Use a POST policy.
+- No lifecycle rule for `AbortIncompleteMultipartUpload`: abandoned parts are invisible in normal listings and billed forever.
+- Trusting the client's "upload complete" message. Check the object with `HeadObject` (size, type) and scan it before you use it.
+- Making the bucket public to serve files. Put a CDN in front with origin access control, or hand out pre-signed GET URLs.
+- Forgetting the bucket's CORS rule: a browser upload is a cross-origin request, so it fails in the browser while the same request works from `curl`.
+
+<UseWhen>Images, video, backups, logs, data lake files.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Keep only metadata (key, size, owner) in the database and reference the object key.
+
+</Callout>
+
+<Related>[Ch. 24: Object Storage, Part One](/backend/object-storage-part-1/) · [Ch. 25: Object Storage, Part Two](/backend/object-storage-part-2/)</Related>
+
+## Search and Inverted Indexes
+
+<Lead>Search engines map each term to the documents containing it, then rank matches. Type a query to see which documents the index returns.</Lead>
+
+<Viz kind="inverted" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Analysis: tokenize, lowercase, remove stop words, stem.
+- Inverted index: term → list of document IDs (postings).
+- Ranking with BM25 and boosts; filters and facets narrow results.
+- Keep the database as the source of truth and sync the index asynchronously (CDC or queues).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Fast relevance-ranked full-text search, typo tolerance, facets.</Pro>
+  <Con>Another system to sync; eventual consistency between DB and index.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Elasticsearch and OpenSearch are built on Lucene. Each shard is a Lucene index made of immutable **segments**, each holding a term dictionary, a postings list per term (document IDs delta-encoded and compressed, plus frequencies and positions for phrase queries) and column-oriented doc values for sorting. New documents become searchable when a **refresh** writes a new segment, every second by default: search is "near real time". Deletes only mark documents, an update is a delete plus an insert, and background merges combine segments and drop deleted documents.
+
+A query looks up each term's postings, intersects or unions them, scores the matches with **BM25** and keeps the top k in a heap. With several shards, each returns its top k and a coordinating node merges them. Analysis decides what the terms are, at index time and at query time:
+
+```wire json label="POST /_analyze" title="The english analyzer turns text into the terms that are indexed"
+{"analyzer": "english", "text": "The Running Shoes"}  # The request
+  # The response:
+{"tokens": [  # “The” is a stop word: dropped
+  {"token": "run",  # running → run (Porter stemmer)
+   "start_offset": 4, "end_offset": 11,  # ^
+   "position": 1},  # Position 0 was “the”: the gap is kept, so phrase queries still line up
+  {"token": "shoe",  # shoes → shoe
+   "start_offset": 12, "end_offset": 17,  # ^
+   "position": 2}  # ^
+]}
+```
+
+The real response also gives each token a `type` (`<ALPHANUM>`), left out above to save space.
+
+### Worked example: how BM25 weighs terms
+
+BM25's inverse document frequency in Lucene is ln(1 + (N − n + 0.5) ÷ (n + 0.5)), for N documents of which n contain the term. In a catalogue of 1,000,000 products:
+
+| Term | Documents containing it | IDF |
+| --- | --- | --- |
+| "trail" | 100 | 9.21 |
+| "shoe" | 10,000 | 4.61 |
+| "the" (if not removed) | 500,000 | 0.69 |
+
+Term frequency **saturates**. With the default k1 = 1.2, in a document of average length, two occurrences score 1.38 times as much as one, ten score 1.96 times, and no number of repetitions passes 2.2 times (k1 + 1). The other default, b = 0.75, scales scores down for longer-than-average documents. So a rare word matters far more than a repeated one, and keyword stuffing barely pays.
+
+### Common mistakes
+
+- Deep pagination with `from` and `size`: the default `index.max_result_window` stops at 10,000 hits. Use `search_after` with a point in time.
+- Leaving dynamic mapping on for user-supplied JSON: every new key becomes a field, until the default limit of 1,000 fields per index rejects documents.
+- Sending `refresh=true` with every write: thousands of tiny segments and constant merging. Use `refresh=wait_for` where a user must see their own write.
+- Changing an analyzer in place: existing documents keep their old terms. Build a new index, then switch an alias (`products`) to it in one atomic call.
+- Writing to the database and the index from the application in two steps. One of them will eventually fail; feed the index from CDC or an outbox.
+
+<UseWhen>Product search, logs, autocomplete, anything with free text.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Explain how the index stays in sync with the database and what happens when it lags.
+
+</Callout>
+
+<Related>[Ch. 15: Full-Text Search with Elasticsearch](/backend/full-text-search/)</Related>
+
+## Geospatial Indexing
+
+<Lead>To find nearby drivers or restaurants, divide the map into cells with short codes. Nearby points share code prefixes. Click anywhere on the grid to search the cell and its neighbours.</Lead>
+
+<Viz kind="geohash" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Geohash interleaves latitude and longitude bits into a base-32 string; longer strings mean smaller cells.
+- Quadtrees subdivide dense areas further, adapting to population density.
+- Always search the 8 neighbouring cells too; a point near a border can be close but in another cell.
+- PostGIS, Redis GEO commands and Elasticsearch geo queries implement this for you.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Turns 2-D proximity into fast prefix lookups.</Pro>
+  <Con>Edge effects at cell borders; uneven density needs adaptive cells.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A geohash halves the longitude range, then the latitude range, then longitude again, writing one bit for each choice (1 for the upper half). Every 5 bits become one base-32 character. A longer hash is a smaller cell, and a hash's prefix is the cell that contains it, so "points in this cell" is a prefix range scan on an ordinary sorted index. Cell sizes at the equator (cells get narrower towards the poles):
+
+| Length | Cell size |
+| --- | --- |
+| 5 | 4.9 km × 4.9 km |
+| 6 | 1.2 km × 0.61 km |
+| 7 | 153 m × 152 m |
+| 8 | 38 m × 19 m |
+
+Redis stores each member of a GEO set as a 52-bit interleaved geohash in a sorted-set score. `GEOSEARCH` works out the cells that cover the search area, range-scans each, and then filters the candidates by exact distance. PostGIS takes a different route: a GiST index (an R-tree of bounding boxes) on a `geography` column, queried with `ST_DWithin`. Uber's H3 uses hexagons, whose six neighbours are all the same distance away; Google's S2 orders cells along a Hilbert curve on the faces of a cube.
+
+### Worked example: near Westminster Bridge
+
+You stand at 51.5007, −0.1246 (geohash `gcpuvpmm2`). Driver 17 is 451 m away at `gcpuvrbum` and shares the 5-character cell `gcpuv`. Driver 42 is only 1.23 km away at `gcpvhcnkj`: a cell border runs between you, so you share just `gcp`. A search of your own `gcpuv` cell misses him; searching it **and its 8 neighbours** finds him. The geohash library does that for you:
+
+```wire title="redis-cli: three drivers, then everyone within 2 km (written from the command reference)"
+redis> GEOADD drivers -0.1196 51.5033 driver:17  # Longitude first, then latitude
+(integer) 1  # ^
+redis> GEOADD drivers -0.1340 51.5101 driver:42  # ^
+(integer) 1  # ^
+redis> GEOADD drivers -0.0922 51.5155 driver:88  # ^
+(integer) 1  # ^
+redis> GEOSEARCH drivers FROMLONLAT -0.1246 51.5007  # One command, wrapped here: everyone within 2 km, nearest first
+       BYRADIUS 2 km ASC WITHDIST  # ^
+1) 1) "driver:17"  # Distances in km (haversine)
+   2) "0.4511"  # ^
+2) 1) "driver:42"  # ^
+   2) "1.2315"  # ^
+  # driver:88, 2.78 km away, is filtered out
+```
+
+### Common mistakes
+
+- Swapping latitude and longitude. Redis `GEOADD`, GeoJSON and PostGIS `ST_MakePoint` all take **longitude first**.
+- Searching only the cell the user is in, so neighbours across a border are invisible.
+- Computing distance on raw degrees. A degree of longitude is 111 km at the equator but about 69 km in London (111 km × cos 51.5°).
+- Writing every GPS ping to the main database. 100,000 drivers reporting every 4 seconds is 25,000 writes per second; keep the latest position in memory (Redis) and sample history into a time-series store.
+
+<Callout kind="production" title="GEO members never expire on their own">
+
+A Redis GEO set is a sorted set, and members of a sorted set cannot have their own TTL. A driver whose app crashes stays "nearby" forever unless you remove them. Store a last-seen timestamp beside each driver (another sorted set scored by time works well) and prune stale members every few seconds.
+
+</Callout>
+
+<UseWhen>Ride sharing, delivery, maps, "near me" search.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention updating driver locations every few seconds in memory (Redis) rather than in the main database.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A store uses N = 3, W = 1, R = 1. A client writes a new value and gets success, then immediately reads the key. What is guaranteed?" options={["The read returns the new value, because the write succeeded", "Nothing: W + R = 2 is not greater than N, so the read may ask a replica that has not seen the write", "The read fails until all three replicas have the value", "The read returns the new value if the replicas use vector clocks"]} answer={1}>
+
+The replica that acknowledged the write and the replica the read asks need not be the same node. Only W + R \> N (for example 2 + 2 \> 3) forces the two sets to overlap. Vector clocks resolve conflicts between versions; they cannot tell a replica about a write it never received.
+
+</MCQ>
+
+<MCQ q="A Bloom filter was sized for 100 million keys at a 1% false-positive rate. The set has grown to 200 million keys. What happens?" options={["Some present keys are now reported absent", "The false-positive rate rises to about 16%, with no error anywhere", "Lookups get slower in proportion to the number of keys", "The filter resizes itself to keep 1%"]} answer={1}>
+
+A Bloom filter never produces false negatives, however full. But at twice the designed load the rate climbs from 1% to about 15.8% (83% at five times). Nothing reports it; you only see more expensive lookups behind the filter. A plain filter does not resize; scalable variants add sub-filters.
+
+</MCQ>
+
+<MCQ q="A table has an index on `orders (customer_id, created_at)`. Which query can a traditional B-tree index NOT serve efficiently?" options={["`WHERE customer_id = 7`", "`WHERE customer_id = 7 ORDER BY created_at DESC LIMIT 20`", "`WHERE created_at > now() - interval '1 day'`", "`WHERE customer_id = 7 AND created_at > '2026-01-01'`"]} answer={2}>
+
+The index is sorted by `customer_id` first, so rows from the last day are spread across every customer's slice of the index. Without a condition on the leading column, the database must read the whole index or the table. PostgreSQL 18 and MySQL 8.0.13+ can skip-scan when the leading column has few distinct values, but with many customers an index on `created_at` is the real fix.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does a lookup in a billion-row PostgreSQL B-tree usually cost only about one random read for the index?">
+
+A `bigint` index with about 366 entries per leaf needs 2.73 million leaf pages (22 GB) and three levels above them: 6,714 pages, 17 pages and a root, about 55 MB in all. Those upper levels are read on every lookup, so they stay in memory. Only the leaf, and then the heap page, usually come from disk.
+
+</Question>
+
+<Question q="What can an asynchronous failover lose, and how do you bound it?">
+
+Every commit the replica had not received when the primary died: at 5,000 commits per second and 200 ms of lag, up to 1,000 acknowledged transactions. Bound it by monitoring lag, by synchronous replication to at least one of two standbys (`ANY 1 (a, b)`), or by accepting a stated RPO.
+
+</Question>
+
+<Question q="In cache-aside, why delete the key on a write instead of setting the new value?">
+
+Two writers can commit to the database in one order and update the cache in the other, leaving the older value cached until its TTL runs out. A delete is the same whatever the order, and the next read loads the current row. A narrower race remains (a slow reader can put an old value back), which TTLs or leases bound.
+
+</Question>
+
+<Question q="A query that is not filtered by the shard key goes to 10 shards. Each shard is under 20 ms 99% of the time. How often is the query slower than 20 ms?">
+
+It waits for all 10, so it is slow when any one is: 1 − 0.99¹⁰ ≈ 9.6% of the time. The single-shard p99 has become roughly the fan-out query's p90.
+
+</Question>
+
+<Question q="How do you stop a client from uploading a 5 GB file to a slot meant for a 2 MB avatar?">
+
+Hand out a pre-signed POST whose policy has a `content-length-range` condition (and a `Content-Type` condition), not a bare pre-signed PUT URL. After the upload, check the object's real size and type with a HEAD request before marking it ready.
+
+</Question>
+
+<Question q="Why must a “drivers near me” search look at neighbouring geohash cells?">
+
+A cell border can run between two points that are close together. In the Westminster example, a driver 1.23 km away shares only a 3-character prefix with the user, so searching the user's 5-character cell alone misses him. Searching the cell and its 8 neighbours covers every point closer than the cell's shorter side.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Model from access patterns. Key-value and wide-column stores make every query name the partition key.
+- A B-tree over a billion keys is four levels deep, and the top three fit in memory.
+- Asynchronous replication loses whatever the replica had not received; synchronous replication makes every commit wait for it.
+- W + R \> N makes read and write sets overlap. It does not make concurrent writes safe.
+- Shard by the key of the dominant query: fan-out turns a p99 into a p90. Consistent hashing with virtual nodes moves about 1/N of the keys.
+- Delete on write, jitter TTLs and coalesce misses. Five points of hit ratio can double database load.
+- A Bloom filter needs about 9.6 bits per key for 1%, never says "definitely present", and degrades silently when overfilled.
+- Upload straight to object storage with a pre-signed POST that limits size and type, and clean up abandoned multipart uploads.
+- Search is an inverted index plus BM25; geo search is cells plus their 8 neighbours.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [PostgreSQL: Indexes](https://www.postgresql.org/docs/current/indexes.html): B-tree and other index types, multicolumn and covering indexes, index-only scans.
+- [PostgreSQL: Synchronous replication](https://www.postgresql.org/docs/current/warm-standby.html#SYNCHRONOUS-REPLICATION): what each `synchronous_commit` level waits for, and planning for standby failures.
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (SOSP 2007): consistent hashing with virtual nodes, sloppy quorums, hinted handoff, vector clocks and Merkle-tree anti-entropy in one paper.
+- [Redis: Key eviction](https://redis.io/docs/latest/develop/reference/eviction/): the `maxmemory` policies and how the approximated LRU and LFU work.
+- [Scaling Memcache at Facebook](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala) (NSDI 2013): look-aside caching, leases against stale sets and thundering herds.
+- [Less Hashing, Same Performance: Building a Better Bloom Filter](https://www.eecs.harvard.edu/~michaelm/postscripts/rsa2008.pdf) (Kirsch and Mitzenmacher): why two hash functions are enough.
+- [Amazon S3: Uploading objects using multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) and [sharing objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html).
+- [Elasticsearch: Near real-time search](https://www.elastic.co/docs/manage-data/data-store/near-real-time-search): segments, refresh and flush.
+- [Redis: Geospatial indexes](https://redis.io/docs/latest/develop/data-types/geospatial/): `GEOADD`, `GEOSEARCH` and how positions are encoded.
+
+</Reading>

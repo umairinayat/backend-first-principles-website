@@ -1,0 +1,910 @@
+---
+title: "Controllers, Services,"
+subtitle: "Repositories, Middleware and Context"
+navTitle: "Controllers, Services and Repositories"
+kind: chapter
+number: 10
+module: request-lifecycle
+summary: "In which we step inside the server and follow a request through every layer: what each layer is responsible for, how errors are translated on the way back, how middleware wraps around it all and why its order matters, and how request context carries the user, a request ID and a deadline safely from one layer to the next, with the same feature written in Node.js, Python and Go."
+epigraph:
+  quote: "Looking at a good service method, you should not be able to tell it is used in an API."
+  cite: "from this chapter"
+legacyId: 10
+---
+
+<Outcomes>
+
+- Follow one request from the port to the database and back, and name what each layer owns.
+- Write a handler that binds, validates, calls a service, and maps both results and errors to status codes.
+- Keep HTTP out of services and SQL out of everything but repositories, translating errors at each boundary.
+- Explain how middleware works in Express, FastAPI and Go, why its order matters, and choose a sensible order.
+- Use request context for the authenticated user, request IDs and deadlines, without ever trusting a client-sent identity.
+
+</Outcomes>
+
+## Three Topics, One Chapter
+
+I originally planned three separate lessons here: one on **handlers, services and repositories**, one on **middleware**, and one on **request context**. But they are so closely related that explaining them together avoids a lot of repetition. So let’s take them all at once.
+
+## The Life of a Request Inside the Server
+
+Earlier chapters covered what happens **outside** the server: sending a request, receiving a response. This chapter covers what happens **inside**.
+
+1. **Entry point.** The operating system forwards the HTTP request to the **port** your server is listening on: 3000, 4000, whatever you chose. Your framework parses the raw bytes into a request object.
+2. **Middleware.** Functions that run for many routes, such as logging, CORS and authentication, get the first look. Any of them may answer early.
+3. **Routing.** The routing algorithm matches the method and path (`GET /users`, `GET /users/123`, dynamic routes and so on) and maps them to a **handler**: the function defined for that API.
+4. **Handler → service → repository**, and then back up the chain to the response.
+
+```flow title="A request’s path through the server (the response retraces it)"
+port: Entry point [server] (the OS hands it to port 3000)
+mw: Middleware [gateway] (request ID, logging, CORS, auth)
+router: Router [code] (method + path → handler)
+h: Handler [code] (bind, validate, call, respond)
+svc: Service [service] (business logic)
+repo: Repository [code] (one query, one kind of data)
+db: Postgres [db]
+early: 401 or 429, answered early {warn}
+e404: 404 or 405 {warn}
+err: Global error handler [monitor] (any error → a clean 4xx or 5xx) {err}
+port -> mw {main}
+mw -> router {main}
+router -> h {main}
+h -> svc {main}
+svc -> repo {main}
+repo -> db {main}
+mw -> early: rejected
+router -> e404: no match
+svc --> err: throws
+```
+
+## Why Separate Layers?
+
+Let me be honest: there is **no hard requirement** for three components. One handler could do everything. This is a **design pattern**, and we follow it because it makes the codebase **scalable** and **maintainable**, makes it easier to **add features**, and makes it easier to **debug** and **test**. When every kind of logic has a known home, you always know where to look.
+
+## The Handler or Controller
+
+In every server I have worked with (Go, Node.js, Python, and very likely every other), the handler receives what it needs from the **runtime or framework**:
+
+- A **request object**, to read values from the HTTP request: `req` in Express, `r *http.Request` in Go.
+- A way to **send the response**, set headers, and so on: `res` in Express, `w http.ResponseWriter` in Go. FastAPI takes a different route: you declare the parameters you need, **return** a value, and the framework builds the response from it.
+
+The route has already told us **which API** is being called. Now we need the data to process it. The handler works in four steps, and each one is a place where the request may stop early:
+
+```flow title="What a handler does, and where it can stop"
+in: Request reaches the handler [gateway]
+bind: 1. Bind: JSON to native types [code]
+val: 2. Validate + transform [code]
+call: 3. Call the service [service]
+resp: 4. Respond: 200, 201 or 204 {ok}
+e400: 400 Bad Request (malformed) {err}
+e422: 400 or 422, with field errors {warn}
+emap: Map the error: 404, 409… {warn}
+in -> bind {main}
+bind -> val: ok {main}
+val -> call: ok {main}
+call -> resp: ok {main}
+bind -> e400: fails
+val -> e422: fails
+call -> emap: throws
+```
+
+### Step 1: extract and deserialize ("binding")
+
+First, take the data out of the request. It can live in four places: **path parameters** (the `42` in `/books/42`), **query parameters** (`?sort=date`, typical for GET), **headers**, and the **body** (typical for POST, PUT and PATCH; a DELETE usually has none). Then **deserialize** the JSON body into the language’s **native format**:
+
+- In **Node.js** this is often done upstream, by middleware such as `express.json()`, so it never appears in the handler.
+- In **Go**, the JSON becomes a native **struct**; in **Python**, a **dict** or a **class** (a Pydantic model in FastAPI); in **Rust**, a struct.
+
+Many frameworks call this **binding** the request body to native types. JavaScript has first-class JSON support (JSON was inspired by JavaScript objects, after all), while other languages need a little more processing. **If binding fails, respond with 400 Bad Request and stop the request there.**
+
+### Step 2: validate and transform
+
+**Validate everything** that comes from an external client (path parameters, body, query parameters) as specifically as you can, exactly as we discussed in [Chapter 9](/backend/validation-and-transformation/). Then transform. A good example of transformation here is **setting defaults**.
+
+Say `GET /books` accepts an optional `sort` parameter, either `name` or `date`. A good practice, which we will discuss more in the [REST chapter](/backend/rest-api-design/), is to make **all query parameters optional**. If the client sends no `sort`, validation passes, and the transformation step sets `sort = date` (or `name`). Without that default, your service layer would need `if sort was passed… else…` branches everywhere. Defaults keep code **readable** and make it follow one **expected path**.
+
+### Step 3: call the service
+
+Pass the validated, transformed data to the service layer, along with anything else it needs, such as **authentication information**: the user ID and permissions, taken from the request context (more on that below).
+
+### Step 4: send the response
+
+Based on whether the service succeeded or failed, the controller chooses an **appropriate status code** and message: **200**, **201** or **204** for success; **400** or **422** for bad input; **404** or **409** when the service reports that something doesn’t exist or conflicts; **500** for a failure nobody expected. For example, return the array of books with **200**, or a newly created book with **201** and a `Location` header.
+
+The controller, as its name says, **controls the flow of data** from client to server and back: bind, validate and transform, call the service, respond.
+
+## The Service Layer
+
+The service layer should **not deal with HTTP at all**. Think of it as a **plain function**. Here is my test of a good service method: **looking at it, you should not be able to tell that it is used in an API.** No status codes, no request validation, no response formats. Data goes in, gets processed, and data comes out.
+
+Some services don’t even need the database. A service that only **sends an email** takes an address, sends the email, and returns something like `{ success: true }`. Services that need to store or fetch data call the **repository** layer.
+
+A service can also **orchestrate**: call **several repository methods**, merge their results, pick out the fields it needs, call **external APIs**, send **notifications** and **emails**, whatever this API needs to do. **All the actual processing happens here.**
+
+What about failure? A service reports problems in **its own language**: it throws (or returns) a **domain error** such as `BookNotFound` or `DuplicateTitle`, never "404". It is the handler, or a global error handler, that **translates** domain errors into status codes. That way the same service can be called from a CLI script or a background job, where "404" means nothing.
+
+## The Repository Layer
+
+The repository takes what it needs (the data to insert, or the filter and sort parameters), **constructs the database query**, runs it, and returns the result.
+
+Keep each repository method to a **single responsibility**: one method returns **one kind of data**. Don’t write one method with an optional parameter that returns either a single book or all books. Write `getAllBooks()` and `getBookById(id)` separately.
+
+Two more habits of a good repository:
+
+- **Always pass values as query parameters** (`$1`, `$2`), never by gluing strings into SQL. That is the whole defence against **SQL injection**, which we meet again in the [security chapter](/backend/security/).
+- **Translate database errors** into errors the service understands. Postgres reports a duplicate with error code `23505`; the service should see a `DuplicateError`, not a driver-specific exception. If you ever switch databases, only the repository changes.
+
+| Layer | Responsible for | Never touches |
+| --- | --- | --- |
+| Handler / controller | Input and output **data formats**: binding, validation, transformation, status codes | SQL, business rules |
+| Service | The **actual processing**: business rules, orchestration, external calls | HTTP: requests, responses, status codes |
+| Repository | **Database calls** only | HTTP, business rules |
+
+## The Same Feature, Three Layers
+
+Here is `POST /books` written in the three-layer style, so you can see where each responsibility lands. A user may not own two books with the same title; the database enforces that with a `UNIQUE (owner_id, title)` constraint, and each layer handles the duplicate in its own terms:
+
+```sequence title="POST /books: what each layer hands to the next"
+H: Handler [code] (HTTP in, HTTP out)
+S: Service [service] (business rules)
+R: Repository [code] (SQL)
+D: Postgres [db]
+note over H: bind, validate; user from context
+H -> S: create(42, "Dune")
+S -> R: insert(42, "Dune")
+R -> D: INSERT … RETURNING id
+alt a new title
+D --> R: row, id 7 {ok}
+R --> S: Book(id 7)
+S --> H: Book(id 7)
+note over H: 201, Location: /books/7 {ok}
+else the title already exists
+D --> R: error 23505 {err}
+R --> S: DuplicateError
+S --> H: DuplicateTitleError
+note over H: 409 Conflict {warn}
+end
+```
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="books/repository.js (npm: pg)"
+import { pool } from '../db.js';
+
+export class DuplicateError extends Error {}
+
+export async function insertBook(ownerId, title) {
+  try {
+    const { rows } = await pool.query(
+      'INSERT INTO books (owner_id, title) VALUES ($1, $2) RETURNING id, owner_id AS "ownerId", title',
+      [ownerId, title],                                   // parameters, never string concatenation
+    );
+    return rows[0];
+  } catch (err) {
+    if (err.code === '23505') throw new DuplicateError(); // unique_violation: a database detail, translated
+    throw err;
+  }
+}
+```
+
+```js title="books/service.js: no HTTP anywhere"
+import { insertBook, DuplicateError } from './repository.js';
+import { notify } from '../notifications.js';
+
+export class DuplicateTitleError extends Error {}
+
+export async function createBook(ownerId, title) {
+  let book;
+  try {
+    book = await insertBook(ownerId, title.trim());
+  } catch (err) {
+    if (err instanceof DuplicateError) throw new DuplicateTitleError('You already have a book with this title');
+    throw err;
+  }
+  await notify(ownerId, `Added "${book.title}"`);
+  return book;
+}
+```
+
+```js title="books/handler.js (Express 5; npm: zod)"
+import * as z from 'zod';
+import { createBook, DuplicateTitleError } from './service.js';
+
+const CreateBook = z.object({ title: z.string().trim().min(1).max(200) });
+
+export async function createBookHandler(req, res) {
+  const parsed = CreateBook.safeParse(req.body);                     // bind + validate
+  if (!parsed.success) {
+    return res.status(422).json({ error: 'VALIDATION_FAILED', details: parsed.error.issues });
+  }
+  try {
+    const book = await createBook(req.user.id, parsed.data.title);   // user from auth, never the body
+    res.status(201).location(`/books/${book.id}`).json(book);
+  } catch (err) {
+    if (err instanceof DuplicateTitleError) return res.status(409).json({ error: err.message });
+    throw err;                                          // Express 5 forwards it to the error handler
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="books/repository.py (asyncpg)"
+import asyncpg
+
+
+class DuplicateError(Exception):
+    pass
+
+
+class BookRepository:
+    def __init__(self, pool: asyncpg.Pool):
+        self.pool = pool
+
+    async def insert(self, owner_id: int, title: str) -> dict:
+        try:
+            row = await self.pool.fetchrow(
+                "INSERT INTO books (owner_id, title) VALUES ($1, $2) RETURNING id, owner_id, title",
+                owner_id,
+                title,  # parameters, never string formatting
+            )
+        except asyncpg.exceptions.UniqueViolationError:  # a database detail, translated
+            raise DuplicateError()
+        return dict(row)
+```
+
+```python title="books/service.py: no HTTP anywhere"
+from books.repository import BookRepository, DuplicateError
+
+
+class DuplicateTitleError(Exception):
+    pass
+
+
+class BookService:
+    def __init__(self, repo: BookRepository, notifier: Notifier):
+        self.repo, self.notifier = repo, notifier
+
+    async def create(self, owner_id: int, title: str) -> dict:
+        try:
+            book = await self.repo.insert(owner_id, title)
+        except DuplicateError:
+            raise DuplicateTitleError("You already have a book with this title")
+        await self.notifier.send(owner_id, f'Added "{book["title"]}"')
+        return book
+```
+
+```python title="books/handler.py (FastAPI)"
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, StringConstraints
+
+from auth import User, current_user  # the dependency from the authentication chapter
+from books.service import BookService, DuplicateTitleError, get_book_service
+
+router = APIRouter()
+
+
+class CreateBook(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+@router.post("/books", status_code=201)
+async def create_book(
+    body: CreateBook,  # bind + validate: FastAPI answers 422 by itself
+    response: Response,
+    user: User = Depends(current_user),  # from auth, never from the body
+    books: BookService = Depends(get_book_service),
+):
+    try:
+        book = await books.create(user.id, body.title)
+    except DuplicateTitleError as e:
+        raise HTTPException(409, str(e))
+    response.headers["Location"] = f"/books/{book['id']}"
+    return book
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="books/repository.go (github.com/jackc/pgx/v5)"
+// package books; imports omitted: context, errors, pgconn, pgxpool
+
+var ErrDuplicate = errors.New("duplicate")
+
+type Book struct {
+	ID      int64  `json:"id"`
+	OwnerID int64  `json:"ownerId"`
+	Title   string `json:"title"`
+}
+
+type Repository struct{ db *pgxpool.Pool }
+
+func (r *Repository) Insert(ctx context.Context, ownerID int64, title string) (Book, error) {
+	var b Book
+	err := r.db.QueryRow(ctx,
+		`INSERT INTO books (owner_id, title) VALUES ($1, $2) RETURNING id, owner_id, title`,
+		ownerID, title, // parameters, never string formatting
+	).Scan(&b.ID, &b.OwnerID, &b.Title)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation, translated
+		return Book{}, ErrDuplicate
+	}
+	return b, err
+}
+```
+
+```go title="books/service.go: no HTTP anywhere"
+var ErrDuplicateTitle = errors.New("you already have a book with this title")
+
+type Service struct {
+	repo     *Repository
+	notifier Notifier
+}
+
+func (s *Service) Create(ctx context.Context, ownerID int64, title string) (Book, error) {
+	b, err := s.repo.Insert(ctx, ownerID, strings.TrimSpace(title))
+	if errors.Is(err, ErrDuplicate) {
+		return Book{}, ErrDuplicateTitle
+	}
+	if err != nil {
+		return Book{}, err
+	}
+	s.notifier.Send(ctx, ownerID, fmt.Sprintf("Added %q", b.Title))
+	return b, nil
+}
+```
+
+```go title="books/handler.go (net/http, Go 1.22+)"
+func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil { // bind
+		writeError(w, http.StatusBadRequest, "body must be JSON")
+		return
+	}
+	if n := utf8.RuneCountInString(strings.TrimSpace(in.Title)); n < 1 || n > 200 { // validate
+		writeError(w, http.StatusUnprocessableEntity, "title must be 1 to 200 characters")
+		return
+	}
+	userID, _ := auth.UserID(r.Context()) // from auth, never from the body
+	book, err := h.books.Create(r.Context(), userID, in.Title)
+	switch {
+	case errors.Is(err, ErrDuplicateTitle):
+		writeError(w, http.StatusConflict, err.Error())
+	case err != nil:
+		slog.Error("create book", "err", err) // details go to the logs, not the client
+		writeError(w, http.StatusInternalServerError, "internal error")
+	default:
+		w.Header().Set("Location", fmt.Sprintf("/books/%d", book.ID))
+		writeJSON(w, http.StatusCreated, book)
+	}
+}
+
+// mux.HandleFunc("POST /books", h.Create)  (imports and the small writeJSON helpers omitted)
+```
+
+</Tab>
+</Tabs>
+
+Notice that you could call the service’s `create` from a command-line script, a test or a background job, and it would work unchanged. That is the payoff of keeping HTTP out of the service. And in a unit test, you can hand the service a fake repository and test its rules without a database at all.
+
+<MCQ q="A service method discovers that the requested book doesn’t exist. What should it do?" options={["Send a 404 response itself", "Throw or return a domain error such as BookNotFound, which the handler maps to 404", "Return an empty object and let the client guess", "Log the problem and return null with status 200"]} answer={1}>
+
+The service speaks the domain’s language, not HTTP’s. The handler (or a global error handler) owns the translation to status codes, which keeps the service reusable from scripts, jobs and tests.
+
+</MCQ>
+
+<Ornament />
+
+## Middleware
+
+Between the entry point and the response there are many **function boundaries**: middleware before routing, the routing itself, middleware after routing, the handler, service and repository, and more middleware before the response leaves. We call these functions **middleware** because they run **in the middle** of those execution contexts. **All middleware is optional.**
+
+In Express, a middleware receives the same things a handler does, the **request** and **response** objects, plus a third: the **next** function. Calling `next` passes execution to the **next context**, which might be another middleware, the router or the handler. (I say "next context" rather than "next middleware" because it isn’t always a middleware.) Other stacks spell the same idea differently: in FastAPI a middleware receives the request and a `call_next` function and **returns** the response; in Go a middleware is a function that takes the next `http.Handler` and returns a new one that wraps it.
+
+Because a middleware can respond, it can **send a response itself** and **stop** the request before it ever reaches routing or a handler. It can also **read and modify** values on the request. And since control comes back to it after `next` returns, it gets a second look at the response on the way out: that is how a logging middleware knows the final status code and how long the request took.
+
+```sequence title="Each middleware calls next(), or answers by itself"
+C: Client [browser]
+L: Logging [monitor] (middleware)
+A: Auth [auth] (middleware)
+H: Handler [code]
+C -> L: GET /books
+L -> A: next()
+alt valid token
+A -> H: next(), with req.user = 42
+H --> A: 200 OK + books
+A --> L: passes back out
+L --> C: 200 OK {ok}
+note over L: logs method, path, status, duration
+else missing or bad token
+A --> L: 401, the chain stops here {err}
+L --> C: 401 Unauthorized {err}
+note over L: the rejected request is logged too
+end
+```
+
+Here is that logging middleware for real, in each stack. It also gives every request an ID, which we will need for request context:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="middleware/request-log.js (Express 5)"
+import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+export const requestContext = new AsyncLocalStorage();
+
+export function requestLog(req, res, next) {
+  // Reuse the ID your load balancer set, if any, so one ID follows the request everywhere.
+  const id = req.get('X-Request-ID') ?? crypto.randomUUID();
+  res.set('X-Request-ID', id);
+  const start = performance.now();
+
+  res.on('finish', () => {                                // runs once the response has been sent
+    console.log(JSON.stringify({
+      id, method: req.method, path: req.path, status: res.statusCode,
+      ms: Math.round(performance.now() - start),
+    }));
+  });
+  requestContext.run({ id }, next);                       // everything downstream can read the ID
+}
+
+// app.use(requestLog);   // first, so even rejected requests are logged
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="middleware.py (FastAPI)"
+import logging
+import time
+import uuid
+from contextvars import ContextVar
+
+from fastapi import FastAPI, Request
+
+request_id: ContextVar[str] = ContextVar("request_id", default="-")
+log = logging.getLogger("http")
+app = FastAPI()
+
+
+@app.middleware("http")
+async def request_log(request: Request, call_next):
+    # Reuse the ID your load balancer set, if any, so one ID follows the request everywhere.
+    rid = request.headers.get("x-request-id") or str(uuid.uuid4())
+    token = request_id.set(rid)  # readable downstream with request_id.get()
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)  # "next": the rest of the chain runs here
+    finally:
+        request_id.reset(token)
+    response.headers["X-Request-ID"] = rid
+    log.info("%s %s %s %d %.0fms", rid, request.method, request.url.path,
+             response.status_code, (time.perf_counter() - start) * 1000)
+    return response
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="middleware/requestlog.go (net/http)"
+type ctxKey int
+
+const requestIDKey ctxKey = iota
+
+// statusRecorder remembers the status code the handler wrote, so we can log it afterwards.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) { s.status = code; s.ResponseWriter.WriteHeader(code) }
+
+func RequestLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reuse the ID your load balancer set, if any, so one ID follows the request everywhere.
+		id := r.Header.Get("X-Request-ID")
+		if id == "" {
+			b := make([]byte, 16)
+			rand.Read(b) // crypto/rand
+			id = hex.EncodeToString(b)
+		}
+		w.Header().Set("X-Request-ID", id)
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		start := time.Now()
+
+		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), requestIDKey, id))) // "next"
+
+		slog.Info("request", "id", id, "method", r.Method, "path", r.URL.Path,
+			"status", rec.status, "ms", time.Since(start).Milliseconds())
+	})
+}
+
+// http.ListenAndServe(":3000", RequestLog(mux))   // the outermost wrapper runs first
+```
+
+</Tab>
+</Tabs>
+
+## Why Middleware Exists
+
+For the same reason we write **functions**: to avoid repeating code. A backend might handle **thousands, or billions, of requests a day**, across **hundreds or thousands of endpoints**. Some operations apply to all of them: **security**, **logging**, **authentication**, **parsing data**, **compression**.
+
+You could write a shared function and call it at the top of every handler, but that is **still duplication**, and the one handler where someone forgets the call becomes the hole. Middleware moves these concerns into the **request lifecycle itself**, so they run automatically. And because middleware can respond early, rejecting a bad request before it goes any further, you **don’t waste server resources** on requests that were never going to succeed.
+
+One crucial point: since each middleware hands off to the next through `next`, **the order in which you register them determines how the request is processed**.
+
+## The Common Middlewares
+
+### CORS
+
+From the [HTTP chapter](/backend/http/): the browser’s same-origin policy hides responses from other origins unless the server sends the right headers. The CORS middleware reads the request’s **Origin**. If it is your allowed frontend, it **adds the CORS headers** to the response and calls `next`. If not, it adds nothing, and the browser hides the response from the page. It also **answers preflight `OPTIONS` requests** by itself, with a 204, without running any handler. It is ideal as middleware because it runs for **every request** and needs **both** the request and response objects.
+
+### Security headers
+
+Headers such as **Content-Security-Policy**, **Strict-Transport-Security** and **X-Content-Type-Options** belong on every response, so a middleware adds them once for all routes. (In Express, the `helmet` package is the usual choice.)
+
+### Authentication
+
+It reads the credential (a session ID from a cookie, or a JWT from the `Authorization` header) and verifies it, exactly as we built in the [authentication chapter](/backend/authentication-and-authorization/). On failure, it responds **401 Unauthorized** immediately, and the request ends. On success, it extracts the **user ID** and the **role and permissions** (admin, for example), stores them in the **request context**, and calls `next`.
+
+### Rate limiting
+
+It limits how many requests a client can make in a given period, usually identified by **IP address** (or by user or API key, once authentication has run): for example, no more than **30 calls in 2 seconds**. You choose the thresholds, 30 or 500 or whatever suits you. Over the limit: **429 Too Many Requests**, ideally with a `Retry-After` header. Otherwise: `next`. With several server instances, the counters must live in a shared store such as Redis, or each instance only sees its own share of the traffic.
+
+### Logging and monitoring
+
+It logs the path (`/users`), method (GET), status, duration and request ID, to the terminal, a file or a log service, for **debugging**, **reports** and **auditing**. Be careful with bodies and query strings: they can contain passwords, tokens and personal data that must never reach your logs.
+
+### Global error handling
+
+**Every backend should have one.** It catches errors thrown from **anywhere**: a handler, a service, any middleware. It works out whether the error is a **client error (4xx)** or a **server error (5xx)**, using fields you define on your error types, and returns a **structured error**: a **message**, a **code or ID** (so the frontend can show a friendly message), and the **status**. For anything unexpected it answers a generic 500 and keeps the details, such as the stack trace, in the logs. The [error-handling chapter](/backend/error-handling/) goes deeper.
+
+Where does it go? It must **surround everything that can fail**, and frameworks express that in two ways:
+
+- In **Express**, errors travel **forward** through the chain to the next error handler, a middleware with four parameters `(err, req, res, next)`. So it must be registered **last**, after every route: an error handler registered in the middle cannot see errors that happen after it. Express 5 also forwards rejected promises from `async` handlers to it automatically.
+- In **onion-style** stacks such as Go’s wrapped handlers or FastAPI’s middleware, each layer wraps the next, and errors travel **back out**. There, the error or panic-recovery layer is the **outermost** wrapper, the first one you apply.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="errors.js (Express 5)"
+import { requestContext } from './middleware/request-log.js';
+
+export class AppError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+// Registered after every route. Express recognises an error handler by its four parameters.
+export function errorHandler(err, req, res, next) {
+  if (err instanceof AppError) {
+    return res.status(err.status).json({ error: err.code, message: err.message });
+  }
+  console.error({ id: requestContext.getStore()?.id, err });      // the details stay in your logs
+  res.status(500).json({ error: 'INTERNAL', message: 'Something went wrong' });
+}
+
+// app.use(errorHandler);   // last
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="errors.py (FastAPI)"
+import logging
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+log = logging.getLogger("app")
+app = FastAPI()
+
+
+class AppError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+
+@app.exception_handler(AppError)
+async def app_error(request: Request, exc: AppError):
+    return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    log.exception("unhandled error on %s %s", request.method, request.url.path)  # details stay in logs
+    return JSONResponse({"error": "INTERNAL", "message": "Something went wrong"}, status_code=500)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="errors.go (net/http)"
+type AppError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *AppError) Error() string { return e.Message }
+
+// HandlerFunc lets handlers return an error instead of writing it themselves.
+type HandlerFunc func(w http.ResponseWriter, r *http.Request) error
+
+func (h HandlerFunc) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	err := h(w, r)
+	var appErr *AppError
+	switch {
+	case err == nil:
+		return
+	case errors.As(err, &appErr):
+		writeJSON(w, appErr.Status, map[string]string{"error": appErr.Code, "message": appErr.Message})
+	default:
+		slog.Error("unhandled error", "path", r.URL.Path, "err", err) // details stay in your logs
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "INTERNAL", "message": "Something went wrong"})
+	}
+}
+
+// Recover is the outermost wrapper: a panic anywhere inside becomes a 500, not a dropped connection.
+func Recover(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				slog.Error("panic", "path", r.URL.Path, "value", v)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "INTERNAL"})
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// http.ListenAndServe(":3000", Recover(RequestLog(mux)))
+```
+
+</Tab>
+</Tabs>
+
+### Compression
+
+It compresses large responses, typically with **gzip** or **Brotli**; browsers decompress them automatically. We saw the size difference in the HTTP chapter. Often your reverse proxy or CDN already does this, so check before adding it twice.
+
+### Data parsing
+
+Serialization and deserialization, binding, even validation and transformation can be delegated to middleware, depending on your codebase’s standards. A body parser should also **cap the body size**, answering **413 Content Too Large** instead of reading a gigabyte into memory.
+
+## Ordering Your Middleware
+
+Think of the middleware as layers of an onion around your handler. A request passes through them from the outside in, and the response passes back out:
+
+```stack variant=nested title="A sensible order: each layer wraps everything inside it"
+Error handler | catches anything thrown inside
+Request ID + logging | sees every request
+CORS + security headers | answers preflights
+Rate limiting | 429 before costly work
+Body parsing | 400 or 413
+Authentication | 401, or user to context
+Router → handler | your code {accent}
+```
+
+The reasons behind that order:
+
+1. **Errors** wrap everything, so nothing escapes as a raw stack trace. (In Express that means registering the error handler **last**; in onion-style stacks, wrapping it **outermost**. Same idea.)
+2. **Request ID and logging** come next, so that even requests rejected by later layers are logged, with an ID.
+3. **CORS** before authentication. A browser’s preflight `OPTIONS` request **never carries cookies or an `Authorization` header**, so if authentication ran first it would answer the preflight with 401, and the browser would never send the real request.
+4. **Rate limiting** before the expensive parts, so a flood of requests is turned away cheaply. Limits per user or per API key must come after authentication, of course; many APIs have both.
+5. **Body parsing** with a size limit, then **authentication**, then the router and your handlers.
+
+Spend some time thinking about the right order for your own application’s requirements. It affects both performance and security.
+
+<MCQ q="Your authentication middleware is registered before the CORS middleware. The browser’s preflight for `PUT /items/9` gets a 401, and the real request is never sent. Why?" options={["The user’s token expired between the two requests", "Preflight requests never carry credentials, so authentication rejects them before CORS can answer", "CORS only works over HTTP/2", "Preflights skip middleware and go straight to the router"]} answer={1}>
+
+Browsers send preflights without cookies or `Authorization`. Put CORS first, so it answers the `OPTIONS` request with a 204 before authentication ever sees it.
+
+</MCQ>
+
+## Request Context
+
+**Request context** is an abstract concept with concrete implementations in every language and framework: Node.js, Go, Python and the rest. It is **storage scoped to a single request**. Every request from every client gets its **own** context. It is usually a set of **key–value pairs**, accessible to **every middleware and handler** that touches that request. It lets one middleware set a value and a later one read it, **without passing it explicitly** and **without tightly coupling** the components. When the request ends, its context is thrown away.
+
+### Use case 1: the authenticated user
+
+The authentication middleware verifies the credential and stores the **user ID**, **role** (user, admin, sales) and **permissions** (read, write) in the context. (We covered RBAC in [Chapter 8](/backend/authentication-and-authorization/).)
+
+Now a `POST /books` handler needs a `userId` for the new book’s owner. It takes that ID **from the context**, **never from the client’s payload**. Why? Because a **malicious client** could send someone else’s user ID. Always derive identity from the result of authentication, and use it for permission checks in the database or RBAC layers.
+
+### Use case 2: request IDs for tracing
+
+An early middleware generates a unique ID, a **UUID** or similar, and stores it in the context, as the logging middleware above does. It is used everywhere afterwards: in every **log** line, and passed on to other services, for example in an **X-Request-ID** header between microservices. When you debug, you can **trace** one request from where it started through every service it touched. The standardised version of this idea is the W3C **`traceparent`** header, which tracing tools such as OpenTelemetry propagate for you; we use it in the [observability chapter](/backend/observability/).
+
+### Use case 3: cancellation and deadlines
+
+Context also carries **cancellation signals** and **deadlines** to downstream calls, so that if an external service hangs, your service **doesn’t hang forever** with it, and if the client gives up and disconnects, you stop doing work nobody will read. In Go, `r.Context()` is cancelled automatically when the client disconnects, and you can add a deadline with `context.WithTimeout`; in Node.js the equivalent tool is an `AbortSignal`, such as `AbortSignal.timeout(2000)` passed to `fetch`; in Python’s asyncio, `asyncio.timeout(2)` cancels the work inside it.
+
+## Context in Go and Node.js
+
+Go builds request context into its standard library. Each request carries a `context.Context`, which middleware can extend with values and deadlines, and every function that does I/O takes it as its first argument:
+
+```go title="Authentication middleware storing the user in Go’s context"
+type userKey struct{} // an unexported type: no other package can collide with this key
+
+func Auth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userID, err := verify(r.Header.Get("Authorization"))
+		if err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(r.Context(), userKey{}, userID)
+		next.ServeHTTP(w, r.WithContext(ctx)) // "next"
+	})
+}
+
+// UserID is how handlers read it back: typed, and in one place.
+func UserID(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(userKey{}).(int64)
+	return id, ok
+}
+
+// A deadline travels the same way: this query gives up after 2 s, or when the client disconnects.
+//   ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+//   defer cancel()
+//   row := pool.QueryRow(ctx, "SELECT …")
+```
+
+The Go documentation is explicit about keys: they should be your own unexported type, never a plain string, so two packages can’t accidentally overwrite each other’s values. And context values are for **request-scoped data** such as the user and the request ID, not a back door for passing ordinary function arguments.
+
+In Node.js, frameworks typically attach values to the request object (`req.user`, or `res.locals` in Express), and `AsyncLocalStorage`, as in the logging middleware above, provides true per-request storage that follows asynchronous calls, so even a repository function deep in the stack can read the request ID without it being passed down. Python has the same tool in `contextvars`. Different mechanics, same idea: per-request state, set once, read anywhere downstream, discarded when the request ends.
+
+## Looking Back
+
+Once you have seen a few codebases organised this way, you can open any new one and find your way around in minutes: the routes tell you which handler runs, the handler tells you which service it calls, and the service tells you which queries it needs.
+
+<KeyPoints title="Remember">
+
+- The flow: entry → middleware → routing → handler → service → repository → back up the chain → response, with a global error handler around it all.
+- **Handler**: bind, validate, transform, call the service, choose the status code, and map domain errors to 4xx.
+- **Service**: business logic and orchestration, with no trace of HTTP; it reports failures as **domain errors**.
+- **Repository**: one query, one kind of data, always parameterised; it translates database errors.
+- **Middleware**: reusable cross-cutting logic around `next`. It can answer early, and it sees the response on the way out. **Order matters**: errors outermost, logging early, CORS before auth.
+- **Request context**: per-request state for the user, request IDs, cancellation and deadlines. **Never** trust a user ID sent by the client.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Handler / controller | The function that handles a route’s HTTP concerns. |
+| Binding | Extracting request data and deserializing it into native types. |
+| Service | HTTP-free business logic and orchestration. |
+| Domain error | An error in the business’s own terms, such as BookNotFound, translated to a status code by the handler. |
+| Repository | Code that builds and runs database queries. |
+| Middleware | A function in the request pipeline that can act before and after the rest of the chain. |
+| next() | Passes control to the next middleware, router or handler. |
+| Onion model | Middleware as nested layers: the request goes in through each, the response comes back out. |
+| Global error handler | The layer that turns any error into a structured response. |
+| Rate limiting | Capping how many requests a client can make in a period. |
+| Request context | Key–value state scoped to one request. |
+| Request ID | A unique ID per request, used in logs and tracing. |
+| traceparent | The W3C standard header that carries a trace ID between services. |
+| AsyncLocalStorage | Node.js’s per-request storage that follows asynchronous calls. |
+
+## Check Your Understanding
+
+<MCQ q="Where should `POST /books` get the user ID of the new book’s owner?" options={["The `ownerId` field in the JSON body", "A query parameter, such as `?userId=42`", "The request context, set by the authentication middleware", "A header the frontend adds, such as `X-User-ID`"]} answer={2}>
+
+Everything the client sends can be forged. The only trustworthy identity is the one the authentication middleware established and stored in the request context.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Is the three-layer split required? Why use it?">
+
+No, it is a design pattern. It makes code scalable, maintainable, easier to extend, easier to test and easier to debug.
+
+</Question>
+
+<Question q="What does every handler receive?">
+
+A way to read the request and a way to send the response: `req` and `res` in Express, `r` and `w` in Go. In FastAPI you declare the parameters you need and return a value.
+
+</Question>
+
+<Question q="List the four steps of a handler, and the status code for a failure at each.">
+
+Bind (400 if the body can’t be parsed), validate and transform (400 or 422 with field errors), call the service (map domain errors, such as 404 or 409), and send the response (200, 201 or 204).
+
+</Question>
+
+<Question q="What is my test for a good service method?">
+
+Looking at it, you should not be able to tell it is used in an API: no HTTP concerns at all.
+
+</Question>
+
+<Question q="How should a service report that a book title is already taken?">
+
+With a domain error such as DuplicateTitleError. The handler, or the global error handler, translates it into 409 Conflict.
+
+</Question>
+
+<Question q="Why should repositories avoid one method that returns &quot;one or all&quot;?">
+
+Single responsibility: one method should return one kind of data, such as getAllBooks and getBookById.
+
+</Question>
+
+<Question q="Name two habits of a good repository besides single responsibility.">
+
+Always pass values as query parameters (never by string concatenation), and translate database errors, such as Postgres’s 23505, into errors the service understands.
+
+</Question>
+
+<Question q="What does a middleware receive, and what can it do with them?">
+
+In Express: request, response and next. It can read and modify the request, respond early and stop the chain, or call next and then act on the response on its way out.
+
+</Question>
+
+<Question q="Why is the error handler registered last in Express but applied first in Go?">
+
+Both must surround everything that can fail. Express passes errors forward to the next error handler, so it goes after every route. In Go, each wrapper encloses the next, and errors and panics travel back out, so the recovery layer must be the outermost.
+
+</Question>
+
+<Question q="Why must CORS run before authentication?">
+
+Browser preflight requests carry no cookies or Authorization header. If authentication runs first, it rejects the preflight with 401 and the browser never sends the real request.
+
+</Question>
+
+<Question q="Where should a handler get the current user’s ID from, and why?">
+
+From the request context, set by the authentication middleware, never from the payload, because a malicious client could send someone else’s ID.
+
+</Question>
+
+<Question q="Name three uses of request context.">
+
+Authenticated user data, request IDs for tracing, and cancellation signals or deadlines.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Express: Using middleware](https://expressjs.com/en/guide/using-middleware.html) and [Express: Error handling](https://expressjs.com/en/guide/error-handling.html): the forward-flowing chain, and how error handlers are found.
+- [FastAPI: Middleware](https://fastapi.tiangolo.com/tutorial/middleware/): `call_next` and the request–response round trip.
+- [Go blog: Go Concurrency Patterns: Context](https://go.dev/blog/context): why `context.Context` exists, from the people who designed it.
+- [Node.js: Asynchronous context tracking](https://nodejs.org/api/async_context.html): `AsyncLocalStorage` in depth.
+- [W3C Trace Context](https://www.w3.org/TR/trace-context/): the `traceparent` header.
+- [Martin Fowler: Repository](https://martinfowler.com/eaaCatalog/repository.html): the original description of the pattern.
+
+</Reading>
+
+## Chapter Summary
+
+| Concept | In short |
+| --- | --- |
+| Lifecycle | Port → middleware → router → handler → service → repository → response. |
+| Handler | Bind, validate, transform, call service, respond with the right code; map domain errors. |
+| Service | Plain functions; all real processing and orchestration; domain errors, never status codes. |
+| Repository | Database queries only; one method, one kind of data; parameterised; translates DB errors. |
+| Middleware | Cross-cutting concerns: CORS, security headers, auth, rate limits, logging, compression, parsing, errors. |
+| Order | Errors outermost, request ID and logging, CORS, rate limits, parsing, auth, then handlers. |
+| Context | Per-request key–value state: user, request ID, deadlines; never trust client-sent identity. |

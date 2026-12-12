@@ -1,0 +1,522 @@
+---
+title: "Distributed Lock Service"
+kind: case
+number: 22
+level: medium
+module: cases-medium
+summary: "Let many workers agree that only one of them does a job at a time: leases that expire, consensus that survives node loss, and fencing tokens, the part most designs forget, that keep a paused ex-holder from corrupting data."
+---
+
+On one machine, a mutex is simple: the kernel knows exactly who holds it, and a process that dies releases it. Across machines none of that is true. The lock service cannot tell a crashed worker from a slow one, so it must grant locks for a limited time, a **lease**. And the worker cannot know for certain that its lease is still valid at the moment its write lands, because a process can stop for seconds at any point: a garbage-collection pause, a page fault, a paused VM. This case is about what a lock can and cannot promise, and the one extra mechanism, the **fencing token**, that turns "probably exclusive" into "safe".
+
+<Outcomes>
+
+- Explain why a lock across machines is really a lease, and why a lease alone cannot guarantee mutual exclusion.
+- Make the protected resource reject stale holders with fencing tokens, in code and in SQL.
+- Compare a single Redis `SET NX PX`, Redlock and consensus stores (etcd, ZooKeeper), and choose based on whether the lock is for efficiency or correctness.
+- Pick a lease length and renewal interval, and size the write load they create.
+- Describe what happens when holders pause, networks partition and the lock service's own leader fails.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Acquire a named lock with a lease; renew it; release it.
+- A lock frees itself when its holder stops renewing.
+- Every grant comes with a **fencing token** that increases with every grant.
+- Optionally wait for a lock, in order, without polling.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Safety:** the protected resource never accepts work from two holders of the same lock out of order.
+- **Liveness:** a crashed holder blocks the lock for at most one lease.
+- Survives the loss of a minority of lock servers.
+- A few milliseconds to acquire, inside one region.
+
+</div>
+</Columns>
+
+Out of scope: cross-region locks (every acquire would pay an intercontinental round trip), read/write locks and counting semaphores. They are variations on the same design.
+
+## 2. Estimates
+
+The assumptions: **10,000 worker processes**, each holding up to **10 locks**, with a **15-second lease** renewed every 5 seconds (a third of the lease, so two renewals can fail before it expires). Jobs last about 30 seconds.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Live locks     10,000 workers × 10 locks                       = 100,000
+Renewals       if every lock has its own lease: 100,000 ÷ 5 s  = 20,000 writes/s
+               if a worker's locks share one lease: 10,000 ÷ 5 s = 2,000 writes/s
+Acquire        100,000 locks ÷ 30 s per job                    ≈ 3,300 /s
+  + release    the same again                                  ≈ 6,700 writes/s together
+State          100,000 locks × ~200 bytes                      = 20 MB
+Recovery       a crashed holder blocks its lock for at most one lease = 15 s
+```
+
+What the numbers say:
+
+1. **The state is tiny; writes are the cost.** 20 MB fits in memory on every replica, so there is no reason to shard by size. But every acquire, renewal and release is a write through consensus: appended to a replicated log and flushed to disk on a majority of servers.
+2. **Attach many locks to one lease.** A worker renews its session once and all its locks stay alive, which cuts renewals tenfold here. etcd works this way: keys are attached to a lease, and one keep-alive refreshes them all.
+3. **The lease length is a trade-off.** Shorter leases free a crashed holder's locks sooner but cost more renewals, and they expire more often by mistake during a long pause. Ten to thirty seconds is common.
+
+## 3. API
+
+Acquiring is an ordinary request. The body says how long the lease should last and how long the caller is willing to wait if someone else holds the lock:
+
+```wire http label="POST https://locks.internal/v1/locks/invoice-run/acquire" dir="worker → lock service" title="Acquire a lock"
+POST /v1/locks/invoice-run/acquire HTTP/1.1  # The lock's name is in the path
+Host: locks.internal  # Internal only
+Content-Type: application/json  # How to read the body
+Content-Length: 51  # ^
+  # Empty line: headers end
+{"owner":"worker-17","leaseMs":15000,"waitMs":5000}  # Exactly 51 bytes
+```
+
+```wire http label="Response" dir="lock service → worker" title="Granted, with a fencing token"
+HTTP/1.1 200 OK  # The caller holds the lock
+Content-Type: application/json  # How to read the body
+Content-Length: 49  # ^
+  # Empty line: headers end
+{"token":34,"lease":"7f3a9c","expiresInMs":15000}  # Token to send with every write; lease to keep alive
+```
+
+The expiry is a **duration**, not a timestamp: the two machines' clocks disagree, but both can measure 15 seconds. The worker starts its own countdown from the moment it *sent* the request, so its estimate always errs on the early side.
+
+The token goes with every write to the protected resource. When a stale holder tries to write, the resource refuses:
+
+```wire http label="Response from the storage service" dir="storage → worker 1" title="A write with an old token is rejected"
+HTTP/1.1 409 Conflict  # Refused, not queued
+Content-Type: application/json  # How to read the body
+Content-Length: 47  # ^
+  # Empty line: headers end
+{"error":"stale_token","token":33,"highest":34}  # A newer holder has already written
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/locks/{name}/acquire` | Acquire, waiting up to `waitMs` | `200` with token and lease | `409` still held after `waitMs` |
+| `POST /v1/leases/{lease}/keepalive` | Renew a lease and every lock on it | `200` | `404` lease expired: stop work now |
+| `POST /v1/locks/{name}/release` | Release; body carries the token | `204` | `409` token is not the current holder |
+| `GET /v1/locks/{name}` | Who holds it, which token | `200` | `404` not held |
+
+Release checks the token so that a stale holder cannot release a lock that now belongs to someone else.
+
+## 4. Data model
+
+The lock service is a small **replicated state machine**: every replica applies the same log of commands (acquire, keepalive, release, expire) in the same order and ends with the same state:
+
+```go title="Replicated state, applied in log order on every replica"
+type Lease struct {
+	ID    string
+	Owner string        // worker id, for debugging and audit
+	TTL   time.Duration // the leader times leases out; followers just replicate
+}
+
+type Lock struct {
+	Name    string   // e.g. "invoice-run"
+	LeaseID string   // the lock dies when its lease does
+	Token   uint64   // fencing token: the log index of the grant, so it only grows
+	Waiters []string // workers queued for this lock, in arrival order
+}
+```
+
+Using the **log index** as the token is the neat part: consensus already numbers every command in one total order, so the grant's position in the log is a token that can never repeat or go backwards. etcd exposes exactly this as the key's revision, a cluster-wide counter that increases with every change; ZooKeeper gives each sequential node an increasing number.
+
+The protected resource keeps one more column, the highest token it has accepted, and checks it in the same statement that does the write:
+
+```sql title="Fencing in the database: one conditional UPDATE"
+ALTER TABLE invoice_runs ADD COLUMN fence bigint NOT NULL DEFAULT 0;
+
+UPDATE invoice_runs
+SET    status = 'sent', fence = 34
+WHERE  run_id = '2026-12'
+  AND  fence <= 34;      -- 0 rows updated: a newer holder exists, so abort
+```
+
+## 5. Architecture
+
+```arch title="A consensus group grants leases; the resource checks tokens"
+direction down
+w: Workers × N [worker] (hold leases)
+group raft "Lock service (Raft, 5 nodes)" [lock] {
+  leader: Leader [server] (grants, times leases)
+  fol: Followers × 4 [server] (replicate, vote)
+}
+res: Protected resource [db] (rejects old tokens)
+w -> leader: acquire / keepalive
+leader -> fol: append + fsync
+w -> res: write + token
+```
+
+Five nodes spread over three availability zones tolerate two failures. Only the leader answers requests: it appends each command to the log, waits for a majority to persist it, then replies. Followers that receive a request redirect the worker to the leader. Press Play to watch fencing stop a paused worker:
+
+<Viz kind="flow" spec={{"nodes":[["w1","Worker 1",80,90,"svc"],["w2","Worker 2",80,290,"svc"],["lk","Lock service (Raft)",330,190,"lb"],["st","Storage service",600,190,"db"]],"scenarios":[{"name":"Fencing saves the day","steps":[["w1","lk","acquire job-7",""],["lk","w1","granted, token 33","","ok"],["!","w1","down","Worker 1 pauses (long GC) past its lease."],["w2","lk","acquire job-7","Lease expired, so the lock is free."],["lk","w2","granted, token 34","","ok"],["w2","st","write (token 34)","Storage remembers the highest token seen.","ok"],["!","w1","reset","Worker 1 wakes, unaware it lost the lock."],["w1","st","write (token 33)","Rejected: 33 < 34. Without fencing this stale write would corrupt data.","err"]]}]}} />
+
+### The pause, step by step
+
+```sequence title="A paused holder wakes up and is fenced off"
+W1: Worker 1 [worker]
+W2: Worker 2 [worker]
+L: Lock service [lock]
+S: Storage [db]
+W1 -> L: acquire invoice-run
+L --> W1: token 33, lease 15 s {ok}
+... worker 1 pauses for 20 s (GC) ...
+note over L: Lease expired: lock is free
+W2 -> L: acquire invoice-run
+L --> W2: token 34 {ok}
+W2 -> S: PUT … Fencing-Token: 34
+S --> W2: 200 OK {ok}
+W1 -> S: PUT … Fencing-Token: 33
+S --> W1: 409 stale_token {err}
+W1 -> L: keepalive
+L --> W1: 404 lease expired {err}
+```
+
+Worker 1 did nothing wrong by its own reckoning: it checked its lease, it was valid, and then the process froze before the write left the machine. No amount of checking on the worker can close that gap, because the pause can happen between any check and the write. Only the resource, which sees the writes in the order they arrive, can refuse the stale one.
+
+## 6. Leases, fencing and Redis
+
+### Why a lease alone is not enough
+
+A lease promises one thing: the lock service will not grant the lock to anyone else until the lease has expired **by the service's clock**. The holder learns about expiry only by watching time pass on **its own** clock, and that clock can stall (a pause) or the write can sit in a network buffer after the check. So there are always moments when the service has moved on and the old holder still believes. That is not a bug in any lock implementation; it follows from having two machines and no shared clock.
+
+Fencing fixes it at the only place it can be fixed. The resource remembers the highest token it has accepted for each lock and rejects anything lower. The check and the update must be one atomic step: a conditional `UPDATE`, a compare-and-set, or a mutex inside the resource.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="fencing.mjs"
+// The lock service: grants leases with a fencing token that only ever increases.
+class LockService {
+  #locks = new Map();                 // name → { owner, token, expiresAt }
+  #lastToken = 0;                     // in a real service: the consensus log index
+  constructor(now) { this.now = now; } // the SERVICE's clock decides expiry
+
+  acquire(name, owner, leaseMs) {
+    const cur = this.#locks.get(name);
+    if (cur && cur.expiresAt > this.now()) return null;    // held, lease still running
+    const token = ++this.#lastToken;
+    this.#locks.set(name, { owner, token, expiresAt: this.now() + leaseMs });
+    return token;
+  }
+  renew(name, token, leaseMs) {
+    const cur = this.#locks.get(name);
+    if (!cur || cur.token !== token || cur.expiresAt <= this.now()) return false; // lost it
+    cur.expiresAt = this.now() + leaseMs;
+    return true;
+  }
+  release(name, token) {
+    if (this.#locks.get(name)?.token === token) this.#locks.delete(name); // only the holder
+  }
+}
+
+// The protected resource: rejects any token older than the newest it has seen.
+class Storage {
+  #highest = new Map();               // lock name → highest token accepted
+  write(name, token, value) {
+    const seen = this.#highest.get(name) ?? 0;
+    if (token < seen) return `rejected token ${token} (seen ${seen})`;
+    this.#highest.set(name, token);   // check and update must be one atomic step
+    this.value = value;
+    return `accepted token ${token}`;
+  }
+}
+
+let t = 0;                            // a fake clock, in milliseconds
+const locks = new LockService(() => t), store = new Storage();
+
+const a = locks.acquire('job-7', 'worker-1', 15_000);       // token 1
+t += 20_000;                                                // worker 1 pauses for 20 s (GC)
+const b = locks.acquire('job-7', 'worker-2', 15_000);       // token 2: lease had expired
+console.log(store.write('job-7', b, 'from worker 2'));      // accepted token 2
+console.log(store.write('job-7', a, 'from worker 1'));      // rejected token 1 (seen 2)
+console.log(locks.renew('job-7', a, 15_000));               // false: worker 1 must stop
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="fencing.py"
+class LockService:
+    """Grants leases with a fencing token that only ever increases."""
+
+    def __init__(self, now):
+        self.now = now                # the SERVICE's clock decides expiry
+        self.locks = {}               # name -> (owner, token, expires_at)
+        self.last_token = 0           # in a real service: the consensus log index
+
+    def acquire(self, name, owner, lease_ms):
+        cur = self.locks.get(name)
+        if cur and cur[2] > self.now():
+            return None               # held, lease still running
+        self.last_token += 1
+        self.locks[name] = (owner, self.last_token, self.now() + lease_ms)
+        return self.last_token
+
+    def renew(self, name, token, lease_ms):
+        cur = self.locks.get(name)
+        if not cur or cur[1] != token or cur[2] <= self.now():
+            return False              # lost it
+        self.locks[name] = (cur[0], token, self.now() + lease_ms)
+        return True
+
+    def release(self, name, token):
+        if name in self.locks and self.locks[name][1] == token:
+            del self.locks[name]      # only the holder may release
+
+
+class Storage:
+    """The protected resource: rejects tokens older than the newest seen."""
+
+    def __init__(self):
+        self.highest = {}             # lock name -> highest token accepted
+
+    def write(self, name, token, value):
+        seen = self.highest.get(name, 0)
+        if token < seen:
+            return f"rejected token {token} (seen {seen})"
+        self.highest[name] = token    # check and update must be one atomic step
+        self.value = value
+        return f"accepted token {token}"
+
+
+t = 0                                 # a fake clock, in milliseconds
+locks, store = LockService(lambda: t), Storage()
+
+a = locks.acquire("job-7", "worker-1", 15_000)   # token 1
+t += 20_000                                      # worker 1 pauses for 20 s (GC)
+b = locks.acquire("job-7", "worker-2", 15_000)   # token 2: lease had expired
+print(store.write("job-7", b, "from worker 2"))  # accepted token 2
+print(store.write("job-7", a, "from worker 1"))  # rejected token 1 (seen 2)
+print(locks.renew("job-7", a, 15_000))           # False: worker 1 must stop
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="fencing.go"
+package lock
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+type entry struct {
+	owner     string
+	token     uint64
+	expiresAt time.Time
+}
+
+// LockService grants leases with a fencing token that only ever increases.
+type LockService struct {
+	mu        sync.Mutex
+	now       func() time.Time // the SERVICE's clock decides expiry
+	locks     map[string]*entry
+	lastToken uint64 // in a real service: the consensus log index
+}
+
+func NewLockService(now func() time.Time) *LockService {
+	return &LockService{now: now, locks: map[string]*entry{}}
+}
+
+// Acquire returns a token, or false while someone else's lease is running.
+func (s *LockService) Acquire(name, owner string, lease time.Duration) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.locks[name]; ok && cur.expiresAt.After(s.now()) {
+		return 0, false
+	}
+	s.lastToken++
+	s.locks[name] = &entry{owner: owner, token: s.lastToken, expiresAt: s.now().Add(lease)}
+	return s.lastToken, true
+}
+
+// Renew extends the lease; false means the caller has lost the lock and must stop.
+func (s *LockService) Renew(name string, token uint64, lease time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.locks[name]
+	if !ok || cur.token != token || !cur.expiresAt.After(s.now()) {
+		return false
+	}
+	cur.expiresAt = s.now().Add(lease)
+	return true
+}
+
+func (s *LockService) Release(name string, token uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.locks[name]; ok && cur.token == token {
+		delete(s.locks, name) // only the holder may release
+	}
+}
+
+// Storage is the protected resource: it rejects tokens older than the newest seen.
+type Storage struct {
+	mu      sync.Mutex
+	highest map[string]uint64
+	value   string
+}
+
+func NewStorage() *Storage { return &Storage{highest: map[string]uint64{}} }
+
+func (st *Storage) Write(name string, token uint64, value string) error {
+	st.mu.Lock() // check and update in one atomic step
+	defer st.mu.Unlock()
+	if seen := st.highest[name]; token < seen {
+		return fmt.Errorf("rejected token %d (seen %d)", token, seen)
+	}
+	st.highest[name] = token
+	st.value = value
+	return nil
+}
+```
+
+</Tab>
+</Tabs>
+
+If the resource cannot check tokens (a third-party API, an email gateway), fencing is impossible. The fallback is to make the operation itself idempotent, for example by sending an idempotency key the other side deduplicates on, so that a second execution is harmless.
+
+### Redis locks: efficiency or correctness?
+
+<Compare left="Single Redis: SET key value NX PX 15000" right="Consensus store: etcd or ZooKeeper">
+<div>
+
+- One round trip; the value is a random string so only the holder can delete the key (with a small Lua script that compares before deleting).
+- If that Redis node fails over, the replica may not have the key yet, and a second client can acquire the lock.
+- No fencing token: the random value is unique but not ordered.
+- **Good for efficiency locks**, where a rare double execution only wastes work.
+
+</div>
+<div>
+
+- Every grant is committed by a majority, so a leader failure loses no locks.
+- Tokens come free: etcd revisions and ZooKeeper sequence numbers only increase.
+- Sessions and leases expire holders automatically; watches wake waiters.
+- A few milliseconds per write and an extra cluster to run.
+- **Use it for correctness locks**, together with fencing.
+
+</div>
+</Compare>
+
+**Redlock** tries to make Redis locks safe by acquiring the same key on a majority of five independent Redis masters, and treating the lock as valid only for the lease minus the time spent acquiring it. Martin Kleppmann's well-known analysis makes two points, and both matter in an interview. First, Redlock produces no fencing token, so even a perfect Redlock cannot protect a resource from a paused holder; the problem in the sequence above remains. Second, its safety depends on timing assumptions: bounded pauses, bounded network delay, and clocks on the Redis nodes that run at roughly the right rate. A clock that jumps forward on one node can expire a key early and let a second client assemble a majority. The Redis documentation links both that analysis and a counterpoint from Redis's author. The practical rule does not depend on who wins the argument: if correctness matters, use a lock that issues monotonic tokens and make the resource check them.
+
+### Waiting without a herd
+
+If every waiter polls, or every waiter watches the lock key, a release wakes them all and they stampede. The ZooKeeper lock recipe avoids this: each waiter creates an **ephemeral sequential** node under the lock's path, and watches only the node immediately before its own. A release wakes exactly one waiter, and the queue is first-come, first-served. In etcd the same idea uses each waiter key's creation revision.
+
+### When the lock service's leader fails
+
+A new leader does not know how much of each lease had elapsed on the old one. The safe choice is to restart every lease's timer at its full length after an election. Locks then stay held slightly longer after a failover, never shorter: availability pays, not safety.
+
+### On the worker
+
+- Renew at a third of the lease, and treat a failed renewal as "I have lost the lock".
+- Keep a local deadline measured with a **monotonic** clock from the moment the acquire was sent, and stop issuing writes before it passes.
+- Still send the token with every write. The local deadline reduces how often fencing has to act; it does not replace it.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Holder crashes | Lock stays held until the lease expires (up to 15 s) | Shorter leases where recovery time matters |
+| Holder pauses past its lease | Two workers believe they hold the lock | Fencing tokens checked by the resource |
+| Partition cuts the holder off | It cannot renew; someone else acquires | Holder stops at its local deadline; fencing catches late writes |
+| Lock leader dies | Acquires stall for an election (seconds) | Raft elects a new leader; leases restart at full length |
+| Two of five lock nodes lost | Nothing visible | Majority quorum; nodes spread over three zones |
+| Three of five lock nodes lost | No grants or renewals; work stops as leases run out | Fails safe: no lock is better than two holders |
+| Redis failover or clock jump (Redis locks) | Lock granted twice | Use Redis only for efficiency locks |
+| Resource cannot check tokens | Fencing impossible | Idempotency keys on the operation itself |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Say early that a distributed lock is a lease, and that a lease cannot stop a paused holder: "the holder can freeze between checking its lease and its write landing, so the resource must reject stale writes with a fencing token." Then build the service on a consensus store and get the token from the log index or revision. Distinguish efficiency locks (Redis `SET NX PX` is fine) from correctness locks (consensus plus fencing), and mention Redlock's missing token. Sizing the renewal load and sharing one lease per worker shows you have run one of these.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Worker A holds a lock with token 41, then pauses for 30 seconds. Its lease expires, worker B acquires the lock with token 42 and writes. A wakes up and sends its write. What prevents corruption?" options={["The lock service closes A's connection when the lease expires", "A checks its lease just before writing", "The storage rejects token 41 because it has already accepted 42", "The lock key expires in Redis"]} answer={2}>
+
+A may well have checked its lease just before the pause, so a check on the worker cannot help. The lock service has no way to reach into A's process either. Only the resource sees both writes, and it can order them by token: 41 is lower than 42, so A's write is refused.
+
+</MCQ>
+
+<MCQ q="Two cron hosts must not both send the same daily digest email. A rare duplicate is annoying but harmless. What is the most reasonable lock?" options={["A five-node etcd cluster with fencing tokens", "A single Redis SET key value NX PX with a random value", "Redlock across five Redis masters", "Two-phase commit between the hosts"]} answer={1}>
+
+This is an efficiency lock: a duplicate costs a little, not correctness. One Redis `SET NX PX` is cheap and almost always works. A consensus store with fencing is the right tool when a second holder would corrupt data, and Redlock adds cost without providing a fencing token.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why can't a lease alone guarantee that only one worker acts at a time?">
+
+The lock service decides expiry by its own clock; the holder can only estimate it by its own. A process can stop at any point, for example in a GC pause, between checking its lease and its write arriving. Meanwhile the lease expires and someone else acquires the lock, so two holders act. Only the resource can resolve this, by rejecting stale tokens.
+
+</Question>
+
+<Question q="What makes a good fencing token, and where do etcd and ZooKeeper get one?">
+
+It must strictly increase with every grant of a lock and never repeat, even across leader failovers. A consensus log gives this for free: etcd's revision is a cluster-wide counter that grows with every change, and ZooKeeper's sequential nodes get increasing numbers. A random value is unique but not ordered, so it cannot fence.
+
+</Question>
+
+<Question q="Ten thousand workers hold ten locks each, with a 15-second lease renewed every 5 seconds. Why attach a worker's locks to one lease?">
+
+With one lease per lock there are 100,000 ÷ 5 = 20,000 renewals per second, each a consensus write. With one lease per worker there are 10,000 ÷ 5 = 2,000. The state is tiny; the write rate is the cost.
+
+</Question>
+
+<Question q="How should a worker decide when to stop working under a lease?">
+
+Start a countdown on a monotonic clock from the moment it sent the acquire request (not when the reply arrived), stop before the lease length minus a safety margin, and treat any failed renewal as loss of the lock. Keep sending the fencing token anyway: the deadline reduces risk but cannot remove it.
+
+</Question>
+
+<Question q="How do waiters avoid a thundering herd when a popular lock is released?">
+
+Each waiter registers in order (ZooKeeper ephemeral sequential nodes, or etcd keys ordered by creation revision) and watches only the waiter just ahead of it. A release wakes exactly one process, and the order is first-come, first-served.
+
+</Question>
+
+<Question q="A new leader is elected in the lock service. What should it do with existing leases, and why?">
+
+Restart every lease at its full length. It cannot know how much time had elapsed on the old leader, and expiring a lease early could hand a lock to a second worker while the first is still active. Holding locks a little too long only costs availability.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- A distributed lock is a lease: it expires so a crashed holder cannot block forever.
+- A lease cannot stop a paused holder. The resource must check a fencing token, atomically, on every write.
+- Consensus stores give monotonic tokens for free: the log index, the etcd revision, the ZooKeeper sequence number.
+- Redis `SET NX PX` is fine for efficiency locks; Redlock has no fencing token, so it is not enough for correctness.
+- Writes through consensus are the cost: share one lease per worker and renew at a third of the lease.
+- When in doubt, fail safe: no lock holder is better than two.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Martin Kleppmann, How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html): fencing tokens, process pauses and the analysis of Redlock.
+- [Burrows, The Chubby lock service for loosely-coupled distributed systems (OSDI 2006)](https://research.google/pubs/the-chubby-lock-service-for-loosely-coupled-distributed-systems/): Google's lock service, including sequencers, its version of fencing tokens.
+- [Redis: distributed locks with Redis](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/): single-instance locks and Redlock, with links to the critique and the reply.
+- [Apache ZooKeeper recipes: locks](https://zookeeper.apache.org/doc/r3.9.3/recipes.html): ephemeral sequential nodes and watching only your predecessor.
+- [etcd API: leases and revisions](https://etcd.io/docs/v3.5/learning/api/): how keys attach to leases and how revisions order every change.
+
+</Reading>

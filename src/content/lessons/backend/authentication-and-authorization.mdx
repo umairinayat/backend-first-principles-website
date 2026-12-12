@@ -1,0 +1,1285 @@
+---
+title: "Authentication"
+subtitle: "and Authorization"
+navTitle: "Authentication and Authorization"
+kind: chapter
+number: 8
+module: request-lifecycle
+summary: "In which we travel from village elders and wax seals to passkeys, store passwords the way OWASP recommends, build session cookies and JWTs correctly, walk through OAuth 2.0 with PKCE and OpenID Connect, decide which to use when, control what users may do, and close the security holes most beginners leave open."
+epigraph:
+  quote: "Who are you? And what can you do?"
+  cite: "the two questions of this chapter"
+legacyId: 8
+---
+
+<Outcomes>
+
+- Tell authentication from authorization, and answer **401** or **403** on purpose.
+- Store passwords with **argon2id** or **bcrypt** at current OWASP settings, and keep the login endpoint from leaking which accounts exist.
+- Build session-based login with a cookie whose `HttpOnly`, `Secure` and `SameSite` flags you can justify one by one.
+- Read a JWT byte by byte, verify one safely, and pair short-lived access tokens with refresh tokens.
+- Walk through the OAuth 2.0 authorization code flow with **PKCE**, and say what `state`, `nonce` and `code_verifier` each protect.
+- Choose between sessions, JWTs, API keys and OAuth for a given client, and authorise requests with roles and ownership checks.
+
+</Outcomes>
+
+## Two Questions
+
+This is my favourite topic, and one you meet every day through **login and sign-up flows**. Let me define the two halves in a sentence each.
+
+- **Authentication** assigns an **identity** to a subject. It answers **"Who are you?"** within a given **context**: a platform, an operating system, your phone.
+- **Authorization** finds out **"What can you do?"** in that context: your **capabilities** and **permissions**.
+
+They always happen in that order, because you can’t decide what someone may do before you know who they are. And they fail differently, which HTTP expresses with two different status codes:
+
+```flow title="Two questions, two different failures"
+in: Request arrives [gateway]
+who: Who are you? [decision]
+what: Are you allowed to do this? [decision]
+ok: Run the handler {ok}
+e401: 401 + WWW-Authenticate {err}
+e403: 403 Forbidden {err}
+in -> who {main}
+who -> what: known {main}
+what -> ok: yes {main}
+who -> e401: unknown
+what -> e403: no
+```
+
+- **401 Unauthorized** means **unauthenticated**, despite its name: no credentials, or credentials that are invalid or **expired**. The client should log in (or refresh its token) and try again. The specification asks a 401 to carry a `WWW-Authenticate` header naming the scheme, such as `Bearer`.
+- **403 Forbidden** means the server **knows exactly who you are**, and the answer is still **no**. Logging in again won’t help.
+
+Keep that pair in mind; it comes back in every section of this chapter.
+
+## A Short History of Proving Who You Are
+
+Before the technology, I want to give you the context, because every modern mechanism is an answer to a problem the previous one couldn’t solve.
+
+```stack title="From recognition to cryptography"
+Pre-industrial | Recognition | an elder vouches for you
+Medieval | Wax seals | something you have
+1800s | Passphrases | something you know
+1960s | Passwords | plain text first, then one-way hashes
+1970s–80s | Public-key crypto | Diffie–Hellman, RSA, Kerberos tickets
+1990s | MFA | know + have + are
+2000s–10s | Tokens | OAuth, JWT, OpenID Connect, zero trust
+Today | Passkeys | WebAuthn: no shared secret to steal {accent}
+Next | Post-quantum | new algorithms, decentralised identity {muted}
+```
+
+### Pre-industrial societies: implicit trust
+
+In small communities, identity was simply **recognition**. A respected person, a **village elder**, could **vouch** for someone, and deals were sealed with a **handshake**, a symbol of mutual recognition. It was authentication based on **human, contextual trust**. The problem: it **couldn’t scale**. As populations grew and people dealt with strangers, the elder meant nothing in another village, country or continent. That started the search for **explicit** authentication: proof of identity that didn’t depend on knowing someone personally.
+
+### The medieval period: seals, or something you have
+
+**Wax seals**, pressed with unique patterns on letters and agreements, acted as **signatures**, an early cryptographic mechanism. They were the first widely adopted **authentication tokens**: a physical representation of identity, based on **possession**. Their weakness was that seals could be **forged**. Those were the first recorded **authentication bypass** attacks, skipping authentication with malicious intent. The response was **watermarks** and **encrypted codes** in trade documents: the foundation of **cryptographic thinking**.
+
+### The Industrial Revolution: passphrases, or something you know
+
+Communication systems advanced, and the **telegraph** became critical infrastructure that needed secure message validation. Operators used **pre-agreed passphrases**, **shared secrets**, which are essentially **static passwords**. The principle shifted from **something you possess** to **something you know**: a secret can’t be pickpocketed or copied from a wax impression, and it is the ancestor of today’s passwords.
+
+### Mainframes: the first digital phase
+
+In the early 1960s, at MIT, the **Compatible Time-Sharing System (CTSS)** introduced passwords so that **multiple users** could share one computer without sharing their data. CTSS was first demonstrated in 1961 and later became the workhorse of MIT’s **Project MAC**. But the passwords were stored in **plain text**. That critical vulnerability was exposed in 1962, when a researcher who wanted more than his allotted computer time simply had the **password file printed out**.
+
+Incidents like that were the **genesis of secure password storage**, and they led to **hashing**. A hash function turns plain text into a **fixed-length** string, the same length whether the input is three characters or a hundred. It gives the **same output for the same input** every time, and it is **irreversible**: you cannot get the original back from the hash. By the 1970s, systems such as Unix stored only one-way hashes of passwords, so a printed password file no longer gave the passwords away. Authentication began to align with the core tenets of information security, **confidentiality, integrity and availability (CIA)**.
+
+### The 1970s: asymmetric cryptography
+
+The 1970s brought an explosion of cryptographic research. In 1976 **Whitfield Diffie** and **Martin Hellman** published the **Diffie–Hellman key exchange**, which introduced **asymmetric cryptography**: two parties can establish a **shared secret over an untrusted medium**, and keys come in public and private pairs. **RSA** followed in 1977. Asymmetric cryptography is the backbone of modern authentication, in the form of **PKI (public key infrastructure)**: it is how your browser checks a TLS certificate, and how a JWT signed with a private key can be verified by anyone holding the public one. A decade later, in the 1980s, MIT’s **Kerberos**, built on the 1978 Needham–Schroeder protocol, introduced **ticket-based authentication**, using a **trusted third party** to issue tickets that verify both the user and the service: the **precursor of token-based authentication**.
+
+### The 1990s: the internet and multi-factor authentication
+
+With the internet, simple username-and-password systems were no longer strong enough against **brute-force** and **dictionary** attacks. **Multi-factor authentication (MFA)** combined:
+
+- **Something you know**: a password or PIN.
+- **Something you have**: a smart card or an **OTP generator**.
+- **Something you are**: **biometrics**, such as fingerprints or retina scans.
+
+Biometric authentication uses pattern recognition and statistical models, but it has its own challenges, such as **false positives and negatives** and keeping the stored **templates** secure. It is not a one-stop solution.
+
+### The 21st century
+
+**Cloud computing**, **mobile devices** and **API-based architectures** demanded more advanced frameworks. The key components that emerged: **OAuth** and **OAuth 2.0**, **JWTs**, **OpenID Connect**, **zero-trust architecture** (never trust a request because of where it comes from on the network; authenticate every one), and **passwordless authentication** with **WebAuthn**.
+
+WebAuthn replaces the shared secret with a **key pair**. Your device creates a private key that never leaves it (or leaves only inside your platform’s encrypted password manager), and the server stores only the **public key**. To log in, the device signs a fresh challenge from the server. Since 2022 the big platforms have shipped this as **passkeys**, synced across your devices. There is no password database to leak and nothing for a phishing page to collect, because the signature is bound to the real site’s domain.
+
+### The future
+
+Looking ahead: **decentralised identity**, for example blockchain-based (early and experimental, but promising); **behavioural biometrics**; and **post-quantum cryptography**. A large enough quantum computer could run **Shor’s algorithm**, which factors numbers and computes discrete logarithms efficiently. That would break RSA and elliptic-curve cryptography, the public-key schemes behind TLS certificates and signed tokens. (Symmetric ciphers and hash functions are much less affected.) Post-quantum algorithms are designed to remain secure against such machines, and they are no longer hypothetical: NIST published its first post-quantum standards in August 2024.
+
+<Ornament />
+
+## Sessions
+
+Now the three building blocks every authentication system uses: **sessions**, **JWTs** and **cookies**. First, sessions.
+
+Remember from the [HTTP chapter](/backend/http/): **HTTP is stateless by design**. Each request is isolated, with no memory of earlier ones. That was fine for the early web of **static pages** that people just read. But when the web became **dynamic**, statelessness became a **bottleneck**. An **e-commerce** site has to remember what is in your **cart**. Users have to **stay logged in** as they move between pages. **Sessions** solved this by giving the server **temporary, server-side context** about each user.
+
+1. **Creation.** When you log in, the server creates a **unique session ID** and stores it, together with relevant data (your user ID, role, cart items, authenticated status), in a **persistent store**: a **database**, or an in-memory store such as **Redis**. The ID must be **unguessable**: OWASP asks for at least 64 bits of entropy, and in practice we use 128 or more from a cryptographically secure random generator.
+2. **Sending.** The session ID goes to the browser as a **cookie**, and every subsequent request **includes it automatically**. The server uses it to look up your data.
+3. **Expiry.** Sessions don’t live forever. An **idle timeout** ends a session after a period of inactivity: OWASP suggests 2 to 5 minutes for high-value applications such as banking, and 15 to 30 minutes for low-risk ones. An **absolute timeout** ends it after a maximum lifetime, however active you are. After either one, you must **log in again**.
+
+Session storage itself evolved. Early sessions were stored in **files** on the server, which was simple but didn’t scale with users. Then **databases**, giving faster lookups and persistence across **server restarts**. Then, in the distributed era, **in-memory stores** such as **Redis** and **Memcached**, which keep data in RAM rather than on disk and are faster still. Sessions are still widely used today, and for good reason, as you will see.
+
+## JWTs
+
+By the mid-2000s, web applications were **globally distributed**, and stateful sessions caused bottlenecks. **Memory**: storing sessions for millions of users became **costly**. **Replication**: syncing session data across servers in different regions added **latency** and **consistency** problems. Developers wanted to **take state off the server**, while keeping security and integrity.
+
+**JSON Web Tokens (JWTs)**, standardised in **2015** as RFC 7519, are a **stateless** mechanism for transferring **claims** between parties. Their key innovation is the **self-contained token**: it carries the user’s data (ID, role) together with a **cryptographic signature**. A JWT is three parts, each **base64url-encoded** (Base64 with URL-safe characters and no padding) and joined with dots. If you paste one into **jwt.io**, or decode it yourself, you see this:
+
+```wire json label="eyJhbGciOiJSUzI1NiIs… . eyJpc3MiOiJodHRwczov… . O3KHeuArZP-J…js1qrw" title="A real JWT, decoded: header, payload and signature"
+// Part 1, the header: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6IjIwMjYtMTIifQ
+{
+  "alg": "RS256",  # Signed with an RSA private key and SHA-256
+  "typ": "JWT",
+  "kid": "2026-12"  # Which key signed it, so a verifier can pick the right public key
+}
+// Part 2, the payload: eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20vIi…
+{
+  "iss": "https://auth.example.com/",  # Issuer: who created the token
+  "sub": "42",  # Subject: the user ID
+  "aud": "notes-api",  # Audience: the API that should accept it
+  "iat": 1797066000,  # Issued at: 2026-12-12 09:00:00 UTC, in Unix seconds
+  "exp": 1797066900,  # Expires 900 seconds later
+  "jti": "b7e4c1d2-9a3f-4e8b-8c1d-5f2a6e9b0c3d",  # A unique token ID, handy for revocation lists
+  "role": "admin"  # A private claim: anything your app needs
+}
+// Part 3, the signature: 256 bytes, base64url-encoded
+O3KHeuArZP-JiDRs69QmQJSVKPfDFEJO83ZFRA_1Lh-ueKtNwhJp…js1qrw  # RSA signature over "part1.part2"
+```
+
+- **Header**: metadata, such as the **signing algorithm** (`alg`) and the **key ID** (`kid`).
+- **Payload**: the data, or **claims**. `sub` is the **subject**, typically the **user ID** (from your database, an auth provider, any context). `iat` is the **issued-at** time and `exp` the **expiry**. `iss` and `aud` say who issued the token and for whom; a verifier must check both, or a token minted for another app would be accepted. Optional fields can carry a name or a **role**: admin, member, editor, viewer, writer.
+- **Signature**: proves that **the issuer** created the token and that it **hasn’t been tampered with**. It is computed over the first two parts with a **key only the issuer holds**. Change one character of the header or payload and verification fails.
+
+<Callout kind="warning" title="Encoded is not encrypted">
+
+Base64url is an **encoding**, not encryption. Anyone holding the token can read every claim. Never put secrets in a JWT: no passwords, no API keys, no personal data you wouldn’t show the user. The signature protects the token’s **integrity**, not its **confidentiality**.
+
+</Callout>
+
+<Callout kind="try" title="Try it yourself">
+
+You don’t need a website to read a JWT. Split it on the dots and decode the middle part:
+
+```text title="Decoding the payload of the token above" frame="terminal"
+$ node -e "console.log(Buffer.from(process.argv[1].split('.')[1], 'base64url').toString())" "$TOKEN"
+{"iss":"https://auth.example.com/","sub":"42","aud":"notes-api","iat":1797066000,"exp":1797066900,"jti":"b7e4c1d2-9a3f-4e8b-8c1d-5f2a6e9b0c3d","role":"admin"}
+```
+
+</Callout>
+
+### One shared secret, or a key pair
+
+There are two families of signing algorithms, and the choice matters more than it looks.
+
+- **HS256** (HMAC with SHA-256) uses **one shared secret** to both sign and verify. Simple, and fine when a single service issues and checks its own tokens. But every service that can verify a token can also **mint** one, so sharing that secret across ten microservices means ten places that can forge an admin token.
+- **RS256** (RSA) and **ES256** or **EdDSA** (elliptic curves) use a **key pair**. Only the auth service holds the **private key** and signs; every API verifies with the **public key**, which is safe to publish. Issuers usually serve their public keys as a **JWKS** (JSON Web Key Set) at a well-known URL such as `/.well-known/jwks.json`, and the token’s `kid` says which key to use. Rotating keys then means publishing a new one, not redeploying every service.
+
+For anything beyond a single service, prefer a key pair.
+
+### Advantages
+
+- **Statelessness**: no server-side storage costs, and lightweight verification on every request: a signature check and a few comparisons, with no database round trip.
+- **Scalability**: in **microservices** and distributed systems, a session cookie belongs to one domain and one session store. A JWT can be sent to many services, and each one that holds the **public key** can verify identity on its own. Servers can scale to many instances without a shared session store.
+- **Portability**: it is a compact, **URL-safe** string that can move between systems, through headers or cookies. "URL-safe" describes its alphabet, not an invitation: **never put tokens in URLs**, where they end up in server logs, browser history and `Referer` headers.
+
+### Challenges
+
+- **Token theft**: anyone who has your JWT can **impersonate** you until it expires. The server checks the signature, not who is holding the token.
+- **Revocation**: a pure JWT has no server-side state, so the server has nothing to delete. If a token leaks, or an admin demotes a user, the token stays valid until `exp`. Rotating the signing key does invalidate tokens, but it logs out **every** user.
+
+The industry’s answer is not to give up on JWTs but to make them **short-lived**, and to keep one small piece of state elsewhere.
+
+### Access tokens and refresh tokens
+
+Production systems issue two tokens at login:
+
+- An **access token**: a JWT that lives for minutes (5 to 15 is common). APIs verify it on every request with no lookup. If it leaks, the damage window is short.
+- A **refresh token**: a long, random, opaque string that lives for days or weeks. It is **stored on the server** (as a hash), so it **can be revoked**, and it is only ever sent to one endpoint, whose job is to issue a new access token.
+
+```sequence title="Short-lived access tokens, renewed with a refresh token"
+C: Mobile app [mobile]
+A: API [server]
+D: Token store [db]
+C -> A: GET /notes
+    Authorization: Bearer eyJhbGci… (expired)
+A --> C: 401 Unauthorized {err}
+    WWW-Authenticate: Bearer
+C -> A: POST /auth/refresh
+    {"refresh_token": "rt_8Hq…"}
+A -> D: find rt_8Hq…, mark used
+D --> A: valid, user 42 {ok}
+A -> D: store rt_Zk1… (rotated)
+A --> C: 200 OK {ok}
+    {"access_token": "eyJhbGci…",
+     "expires_in": 900,
+     "refresh_token": "rt_Zk1…"}
+C -> A: GET /notes (retried)
+    Authorization: Bearer eyJhbGci… (new)
+A --> C: 200 OK {ok}
+```
+
+Revocation now works at the refresh step: log a user out everywhere by deleting their refresh tokens, and within one access-token lifetime they are gone. You pay one lookup every 15 minutes instead of one on every request.
+
+<Callout kind="production" title="Rotate refresh tokens, and watch for reuse">
+
+Issue a **new refresh token on every refresh** and invalidate the old one. If an old, already-used refresh token ever comes back, someone copied it: revoke the whole family of tokens for that login and make the user sign in again. For public clients such as browser and mobile apps, the OAuth security best-practice document (RFC 9700) requires either this rotation or tokens bound to the client’s key. In a browser, keep the refresh token in an `HttpOnly` cookie scoped to the refresh endpoint (`Path=/auth/refresh`), never in `localStorage`.
+
+</Callout>
+
+### The hybrid approach, and the question it raises
+
+In the normal JWT flow, you verify the signature, read the user ID, and do **no storage lookup**. In a **hybrid** flow, after verifying, you also check a **denylist** of revoked token IDs (`jti`) in a database or in Redis or Memcached, so you can **block** or **revoke** users immediately, for example a hacked account or someone acting maliciously.
+
+That raises a question the industry still debates: **if you are doing a storage lookup on every request anyway, why not just use the stateful approach**, which gives you the same control and is simpler to get right? I think it is a fair question, and for most web apps my answer is: use sessions.
+
+<Callout kind="tip" title="My advice on building your own auth">
+
+For **medium-to-large production systems**, use an **external authentication provider**: **Auth0**, for example, or a modern alternative like **Clerk**, or a self-hosted open-source server such as **Keycloak**. Choosing algorithms, hashing, salting, MFA, account recovery and every other secure component becomes **their headache**, not yours.
+
+While you are **learning**, do implement authentication yourself, so you understand its parts, its trade-offs, its advantages and disadvantages. But in production, use a provider **unless you are very confident** in your authentication workflows.
+
+</Callout>
+
+## Cookies
+
+A **cookie** is a way for the **server** to store a small piece of information, any string, **in the user’s browser**. The server sets it with a `Set-Cookie` response header, and from then on the browser **automatically attaches it** to every matching request in a `Cookie` header.
+
+"Matching" is the important word. Browsers scope cookies by **domain and path**, not by server or port: a cookie set by `api.example.com` is sent back to `api.example.com`, and a site on another domain can neither read it nor receive it. Unlike the same-origin policy from the HTTP chapter, cookies **ignore the port**, and, unless marked `Secure`, the scheme too. The attributes on the `Set-Cookie` header decide everything else:
+
+```wire label="Set-Cookie, one attribute per line" dir="server → client" title="Anatomy of a session cookie (on the wire it is a single line)"
+Set-Cookie: __Host-sid=k7Qp2vX9…Rz4  # Name and value: an unguessable random ID, nothing else
+Path=/  # Sent with requests to every path on this host
+Secure  # Only ever sent over HTTPS
+HttpOnly  # JavaScript cannot read it, so an XSS bug cannot steal it
+SameSite=Lax  # Not sent on cross-site POSTs, fetches or iframes: blunts CSRF
+Max-Age=604800  # The browser drops it after 7 days; the server enforces its own expiry too
+```
+
+- **HttpOnly** hides the cookie from `document.cookie`. A cross-site scripting (XSS) bug can still make requests while the page is open, but it can’t copy the session ID and use it from elsewhere.
+- **Secure** keeps the cookie off plain HTTP, where anyone on the network could read it.
+- **SameSite** controls whether the cookie travels on requests started by **other sites**. `Strict`: never. `Lax`: only when the user navigates to your site with a top-level GET, such as clicking a link, so they arrive logged in. `None`: always, and then it must also be `Secure`. Chrome treats a cookie without `SameSite` as `Lax`, but not every browser does, so always set it yourself.
+- **Domain** (left out above) widens the cookie to subdomains: `Domain=example.com` sends it to every `*.example.com`. Leave it out unless you need that.
+- The **`__Host-` prefix** is a promise the browser enforces: such a cookie is only accepted if it is `Secure`, has `Path=/` and has **no** `Domain`, so a sibling subdomain can’t overwrite it. OWASP recommends it for session IDs.
+
+In authentication, that automatic sending is exactly what we need. The user logs in; the server sets a cookie containing the **session ID** (or, less often, a JWT); the browser sends it with every request; and the server validates it and identifies the user. Cookies **automate** the token exchange entirely from the server side.
+
+<Callout kind="warning" title="Automatic sending is also a weakness: CSRF">
+
+Because the browser attaches cookies by itself, a malicious page can make your browser send a request to your bank **with your cookies attached**: a hidden form that POSTs to `/transfer`. That is **cross-site request forgery (CSRF)**. `SameSite=Lax` stops most of it, since cross-site POSTs no longer carry the cookie. For defence in depth, never change state on a GET, and check the `Origin` header (or a CSRF token) on state-changing requests. Watch out for one subtlety: **same-site is not same-origin**. `app.example.com` and `evil.example.com` are the *same site*, so `SameSite` doesn’t protect you from a compromised sibling subdomain. We return to this in the [security chapter](/backend/security/).
+
+</Callout>
+
+<MCQ q="An XSS bug lets an attacker run JavaScript on your page. Which cookie attribute stops that script from reading the session ID?" options={["Secure", "HttpOnly", "SameSite=Strict", "The __Host- prefix"]} answer={1}>
+
+`HttpOnly` hides the cookie from JavaScript. `Secure` only keeps it off plain HTTP, `SameSite` governs requests started by other sites, and `__Host-` restricts where the cookie can be set. Note that the injected script can still make requests from the page while it is open; `HttpOnly` stops it from stealing the ID to use elsewhere.
+
+</MCQ>
+
+## Stateful Authentication
+
+Now let’s put the building blocks together into the **four types** of authentication. The first is **stateful** authentication.
+
+1. The client sends a **username or email and a password**.
+2. The server **validates** them against the stored **password hash**.
+3. The server generates a **new, random session ID**, bundles it with the user’s data, and stores it in **Redis** (sometimes a database, but Redis is preferred for **fast reads**), with an expiry.
+4. The server sends the session ID back in an **HttpOnly, Secure, SameSite cookie**, which JavaScript **cannot** read.
+5. Every later request includes the cookie. The server checks the session exists in Redis and hasn’t expired, loads the user’s data, and identifies and authorises the user.
+6. **Logout** deletes the session from Redis. That request, and every one after it, finds nothing: access is gone **instantly**.
+
+The session ID can be any **cryptographically random string**. Always generate a **fresh** one at login, never reuse an ID the browser already had: otherwise an attacker who planted a known ID in your browser before you logged in (**session fixation**) would share your logged-in session.
+
+```sequence title="Stateful authentication: the session lives in Redis"
+B: Browser [browser]
+A: API [server]
+R: Redis [cache] (session store)
+B -> A: POST /login (email, password)
+note over A: verify the password hash
+A -> R: SET session:k7Qp… EX 1800
+    {"userId":42,"role":"user"}
+A --> B: 204 No Content {ok}
+    Set-Cookie: __Host-sid=k7Qp…; Path=/;
+      Secure; HttpOnly; SameSite=Lax
+... later, every request carries the cookie ...
+B -> A: GET /notes
+    Cookie: __Host-sid=k7Qp…
+A -> R: GET session:k7Qp…
+R --> A: {"userId":42,"role":"user"} {ok}
+A --> B: 200 OK, your notes {ok}
+... the user clicks Log out ...
+B -> A: POST /logout
+A -> R: DEL session:k7Qp…
+A --> B: 204 No Content
+    Set-Cookie: __Host-sid=; Max-Age=0
+```
+
+Here is that flow in code. Each version creates the session at login, reads it in a middleware that also slides the idle timeout forward, and deletes it at logout.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="auth/sessions.js (Express 5; npm: redis, cookie-parser)"
+import crypto from 'node:crypto';
+import express from 'express';
+import cookieParser from 'cookie-parser';
+import { createClient } from 'redis';
+import { checkLogin } from './passwords.js';             // shown later in this chapter
+
+const redis = await createClient({ url: process.env.REDIS_URL }).connect();
+const IDLE = 30 * 60;                                     // idle timeout in seconds
+const COOKIE = { httpOnly: true, secure: true, sameSite: 'lax', path: '/' };
+
+const app = express();
+app.use(express.json(), cookieParser());
+
+app.post('/login', async (req, res) => {
+  const user = await checkLogin(req.body?.email ?? '', req.body?.password ?? '');
+  if (!user) return res.status(401).json({ error: 'Invalid email or password' });
+
+  const sid = crypto.randomBytes(32).toString('base64url');          // 256 random bits
+  await redis.setEx(`session:${sid}`, IDLE, JSON.stringify({ userId: user.id, role: user.role }));
+  res.cookie('__Host-sid', sid, COOKIE).sendStatus(204);
+});
+
+async function requireSession(req, res, next) {
+  const sid = req.cookies['__Host-sid'];
+  const data = sid && (await redis.get(`session:${sid}`));
+  if (!data) return res.status(401).json({ error: 'Not logged in' });
+  await redis.expire(`session:${sid}`, IDLE);           // slide the idle timeout forward
+  req.session = { ...JSON.parse(data), sid };
+  next();
+}
+
+app.post('/logout', requireSession, async (req, res) => {
+  await redis.del(`session:${req.session.sid}`);         // revoked, instantly
+  res.clearCookie('__Host-sid', COOKIE).sendStatus(204);
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="auth/sessions.py (FastAPI; pip: redis)"
+import json
+import secrets
+
+import redis.asyncio as redis
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel
+
+from .passwords import check_login  # shown later in this chapter
+
+app = FastAPI()
+store = redis.from_url("redis://localhost:6379")
+IDLE = 30 * 60  # idle timeout in seconds
+COOKIE = dict(httponly=True, secure=True, samesite="lax", path="/")
+
+
+class Credentials(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/login", status_code=204)
+async def login(creds: Credentials, response: Response):
+    # Password hashing is deliberately slow CPU work: keep it off the event loop.
+    user = await run_in_threadpool(check_login, creds.email, creds.password)
+    if user is None:
+        raise HTTPException(401, "Invalid email or password")
+    sid = secrets.token_urlsafe(32)  # 256 random bits
+    await store.set(f"session:{sid}", json.dumps({"user_id": user.id, "role": user.role}), ex=IDLE)
+    response.set_cookie("__Host-sid", sid, **COOKIE)
+
+
+async def require_session(sid: str | None = Cookie(None, alias="__Host-sid")) -> dict:
+    data = await store.get(f"session:{sid}") if sid else None
+    if data is None:
+        raise HTTPException(401, "Not logged in")
+    await store.expire(f"session:{sid}", IDLE)  # slide the idle timeout forward
+    return json.loads(data) | {"sid": sid}
+
+
+@app.post("/logout", status_code=204)
+async def logout(response: Response, session: dict = Depends(require_session)):
+    await store.delete(f"session:{session['sid']}")  # revoked, instantly
+    response.delete_cookie("__Host-sid", **COOKIE)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="auth/sessions.go (net/http; github.com/redis/go-redis/v9)"
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+const idle = 30 * time.Minute
+
+type App struct{ Redis *redis.Client }
+type Session struct {
+	UserID int64  `json:"userId"`
+	Role   string `json:"role"`
+}
+type sessionKey struct{}
+
+func (a *App) Login(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Email, Password string }
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		http.Error(w, "body must be JSON", http.StatusBadRequest)
+		return
+	}
+	user, ok := CheckLogin(r.Context(), in.Email, in.Password) // shown later in this chapter
+	if !ok {
+		http.Error(w, "invalid email or password", http.StatusUnauthorized)
+		return
+	}
+	b := make([]byte, 32)
+	rand.Read(b) // 256 random bits from crypto/rand
+	sid := base64.RawURLEncoding.EncodeToString(b)
+	data, _ := json.Marshal(Session{UserID: user.ID, Role: user.Role})
+	if err := a.Redis.Set(r.Context(), "session:"+sid, data, idle).Err(); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: "__Host-sid", Value: sid, Path: "/",
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *App) RequireSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie("__Host-sid")
+		if err != nil {
+			http.Error(w, "not logged in", http.StatusUnauthorized)
+			return
+		}
+		// GETEX reads the session and slides the idle timeout forward in one call.
+		data, err := a.Redis.GetEx(r.Context(), "session:"+c.Value, idle).Bytes()
+		var s Session
+		if errors.Is(err, redis.Nil) || (err == nil && json.Unmarshal(data, &s) != nil) {
+			http.Error(w, "not logged in", http.StatusUnauthorized)
+			return
+		} else if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey{}, s)))
+	})
+}
+
+func (a *App) Logout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie("__Host-sid"); err == nil {
+		a.Redis.Del(r.Context(), "session:"+c.Value) // revoked, instantly
+	}
+	http.SetCookie(w, &http.Cookie{Name: "__Host-sid", Path: "/", MaxAge: -1,
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	w.WriteHeader(http.StatusNoContent)
+}
+```
+
+</Tab>
+</Tabs>
+
+Frameworks also ship session middleware that does this for you (`express-session` with a Redis store, for example). It is worth writing once by hand, though: there is nothing magic in it, just a random ID, a key in Redis and a well-flagged cookie.
+
+## Stateless Authentication
+
+1. The client sends its credentials.
+2. The server validates them and generates a **signed JWT** using its **signing key**, which must be stored securely: whoever holds it can mint tokens for any user. The JWT contains the user ID, role, issuer, audience and a short expiry.
+3. The server returns the JWT.
+4. On later requests the client sends it, by standard practice in the **Authorization header**: `Authorization: Bearer <token>`.
+5. The server verifies the signature and the `exp`, `iss` and `aud` claims, reads the user ID, and responds. A missing, invalid or expired token gets **401** with a `WWW-Authenticate` header; a valid token whose user lacks permission gets **403**.
+
+It is called **stateless** because **everything needed is in the token**. There is no lookup in a persistent store.
+
+```sequence title="Stateless authentication: the token carries the identity"
+C: Mobile app [mobile]
+A: API [server]
+D: Users table [db]
+C -> A: POST /login
+    {"email": "ada@…", "password": "…"}
+A -> D: SELECT user by email
+D --> A: user 42 + password hash
+note over A: hash matches: sign a JWT, exp in 15 min
+A --> C: 200 OK {ok}
+    {"access_token": "eyJhbGci…",
+     "token_type": "Bearer",
+     "expires_in": 900}
+C -> A: GET /admin/dead-zone
+    Authorization: Bearer eyJhbGci…
+note over A: check signature, exp, iss, aud: no lookup {info}
+alt valid token, role is admin
+A --> C: 200 OK {ok}
+else bad signature or expired
+A --> C: 401 Unauthorized {err}
+else valid token, role is user
+A --> C: 403 Forbidden {err}
+end
+```
+
+Verifying a JWT properly takes more than checking the signature. Here is a middleware in each stack that does it right, and a role check that turns "authenticated but not allowed" into a 403:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="auth/jwt.js (Express 5; npm: jose)"
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+
+const ISSUER = 'https://auth.example.com/';
+// The issuer publishes its public keys here; jose fetches and caches them, and picks one by "kid".
+const JWKS = createRemoteJWKSet(new URL('.well-known/jwks.json', ISSUER));
+
+export async function authenticate(req, res, next) {
+  const [scheme, token] = (req.get('Authorization') ?? '').split(' ');
+  if (scheme !== 'Bearer' || !token) {
+    return res.set('WWW-Authenticate', 'Bearer').status(401).json({ error: 'authentication_required' });
+  }
+  let payload;
+  try {
+    ({ payload } = await jwtVerify(token, JWKS, {
+      issuer: ISSUER,
+      audience: 'notes-api',
+      algorithms: ['RS256'],               // never let the token choose its own algorithm
+      requiredClaims: ['exp', 'sub'],
+    }));
+  } catch {
+    return res.set('WWW-Authenticate', 'Bearer error="invalid_token"')
+      .status(401).json({ error: 'invalid_token' });
+  }
+  req.user = { id: payload.sub, role: payload.role };
+  next();
+}
+
+export const requireRole = (role) => (req, res, next) =>
+  req.user.role === role ? next() : res.status(403).json({ error: 'forbidden' });
+
+// app.get('/admin/dead-zone', authenticate, requireRole('admin'), listDeadZone);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="auth/jwt.py (FastAPI; pip: pyjwt[crypto])"
+import jwt
+from fastapi import Depends, HTTPException, Request
+
+ISSUER = "https://auth.example.com/"
+# The issuer publishes its public keys here; PyJWKClient fetches and caches them, and picks one by "kid".
+jwks = jwt.PyJWKClient(ISSUER + ".well-known/jwks.json")
+
+
+def current_user(request: Request) -> dict:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme != "Bearer" or not token:
+        raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
+    try:
+        key = jwks.get_signing_key_from_jwt(token).key
+        return jwt.decode(
+            token,
+            key,
+            algorithms=["RS256"],  # never let the token choose its own algorithm
+            audience="notes-api",
+            issuer=ISSUER,
+            options={"require": ["exp", "sub"]},
+        )
+    except jwt.PyJWTError:
+        raise HTTPException(
+            401, "Invalid or expired token", headers={"WWW-Authenticate": 'Bearer error="invalid_token"'}
+        )
+
+
+def require_role(role: str):
+    def check(user: dict = Depends(current_user)) -> dict:
+        if user.get("role") != role:
+            raise HTTPException(403, "Forbidden")
+        return user
+
+    return check
+
+
+# @app.get("/admin/dead-zone")
+# def dead_zone(user: dict = Depends(require_role("admin"))): ...
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="auth/jwt.go (net/http; github.com/golang-jwt/jwt/v5)"
+package auth
+
+import (
+	"context"
+	"crypto/rsa"
+	"net/http"
+	"strings"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+type userKey struct{}
+
+// Loaded at startup, for example with jwt.ParseRSAPublicKeyFromPEM.
+// (A JWKS client library can fetch it from the issuer's key-set URL instead.)
+var publicKey *rsa.PublicKey
+
+func Authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || raw == "" {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "authentication required", http.StatusUnauthorized)
+			return
+		}
+		token, err := jwt.Parse(raw, func(*jwt.Token) (any, error) { return publicKey, nil },
+			jwt.WithValidMethods([]string{"RS256"}), // never let the token choose its own algorithm
+			jwt.WithIssuer("https://auth.example.com/"),
+			jwt.WithAudience("notes-api"),
+			jwt.WithExpirationRequired(),
+		)
+		if err != nil {
+			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+			http.Error(w, "invalid or expired token", http.StatusUnauthorized)
+			return
+		}
+		ctx := context.WithValue(r.Context(), userKey{}, token.Claims.(jwt.MapClaims))
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func RequireRole(role string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		claims, _ := r.Context().Value(userKey{}).(jwt.MapClaims)
+		if claims["role"] != role {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// mux.Handle("GET /admin/dead-zone", Authenticate(RequireRole("admin", listDeadZone)))
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="warning" title="The classic JWT mistakes">
+
+- **Trusting the header’s `alg`.** Early libraries accepted `"alg": "none"` (no signature at all), or let an attacker switch RS256 to HS256 and "sign" with the *public* key as an HMAC secret. Always pin the algorithms you accept, as every example above does.
+- **Decoding instead of verifying.** Every library has a function that decodes without checking the signature. It is for debugging, never for authentication.
+- **Skipping `aud` and `iss`.** Without them, a valid token your identity provider issued for a *different* application is accepted by yours.
+- **Long-lived access tokens.** A 30-day JWT is a 30-day impersonation window if it leaks. Keep access tokens short and use refresh tokens.
+
+</Callout>
+
+## Which One Should You Use?
+
+|   | Stateful | Stateless |
+| --- | --- | --- |
+| Pros | **Centralised control**; a real-time view of active sessions; **instant revocation** and logout; good for moderate traffic and strict session requirements | **Scalability**; no lookup on each request; no dependency on a session store; ideal for **distributed** architectures, mobile apps and calls between services |
+| Cons | A store lookup on every request; more operational complexity in **multi-region** systems, because of latency | **Revocation is hard**: a JWT stays valid until it expires, so you need short lifetimes plus refresh tokens or a denylist, which bring state back |
+
+My opinion: **most applications should use stateful authentication**. It is simpler to get right, and it makes **revocation** and real-time access control convenient. Here is why revocation matters: a user’s account is **compromised**, and they ask your support team to kill all their sessions. With sessions, you delete their rows in Redis and you are done. With pure JWTs, you wait for every token to expire.
+
+There is also a **hybrid** approach. Use **stateful** authentication for your **browser-based web app**, and **stateless** tokens for **mobile apps** and **third-party or server integrations**, where there is no browser to manage cookies and where scalability and simplicity matter more.
+
+## API Keys
+
+API keys serve a different set of use cases. In a platform’s UI, you click **"Generate API key"** and receive a **cryptographically secure random string**. With it, you can access the **server** behind that UI **directly**.
+
+Take **ChatGPT**. Normally you use its UI, which talks to many servers in the cloud. But **OpenAI also offers API keys** to people who want **programmatic access** to its models, to build their own UI or use the responses inside their own servers. Providers typically attach **permissions**, **rate limits** and **quotas** to each key. You attach the key to your requests, usually in the `Authorization` header, and you can do what the native platform does.
+
+The advantages: API keys are **easy to generate**, with one click, and **ideal for machine-to-machine communication**.
+
+<Callout kind="production" title="Issuing API keys properly">
+
+- **Show the key once, then store only its hash.** Keys are 256 random bits, nothing like a human password, so a fast hash such as SHA-256 is enough: there is no dictionary to guess from. Look keys up by their hash, and a database leak reveals no usable keys.
+- **Give keys a recognisable prefix.** Stripe’s secret keys start with `sk_live_` or `sk_test_`. A prefix tells a human which environment a key belongs to, and lets secret scanners spot a key that was pasted into a public repository.
+- **Scope them and let them rotate.** Read-only versus read-write, one project versus all, an optional expiry, and the ability to have two keys active at once so customers can rotate without downtime.
+- **Send them in a header, never in the URL**, for the same reason as tokens: URLs end up in logs.
+
+</Callout>
+
+### Machine-to-machine versus client-to-server
+
+In **client-to-server** interaction, a human uses a UI with a mouse and keyboard; the UI sends requests, and the responses are rendered for them. In **machine-to-machine** interaction there is no human in the loop. Say a user of your note-taking app asks your server to **summarise a paragraph**. Your server, which is pure code with no UI, calls the OpenAI API using **your API key**. OpenAI identifies you from the key (your plan, your remaining quota, your access) and returns the summary, which your server sends back.
+
+The stateful and stateless flows need **human triggers**: someone typing credentials, a browser storing tokens. For a program, you simply give it a **secret key**, stored in an **environment variable** or a secrets manager, and it sends the key with every request. (Between your own services, OAuth’s **client credentials** flow, below, is the more structured alternative: short-lived tokens instead of a key that never expires.)
+
+## OAuth 2.0 and OpenID Connect
+
+### The problems that led to OAuth
+
+As the web grew, people had more and more sites, and more and more credentials to remember. That created a **security risk**: **password reuse** (`12345`, `password`) was common, so one breach compromised many accounts. It created **fatigue**: too many accounts to manage. And it created the **delegation problem**: one site needing access to another site’s resources. A **travel app** wants to read your **Gmail** to find your flight tickets. A **social media app** wants to **import your contacts** from Google.
+
+The first solution was a disaster: **sharing passwords**. Giving the travel app your Google password gave it **full access** to everything, with **no way to limit permissions**, and it was **impossible to revoke** without changing your password everywhere, since people reused them.
+
+### OAuth 1.0 (2007)
+
+**OAuth**, Open Authorization, was a revolutionary idea, not just a protocol. Engineers from companies such as **Twitter** and **Google** worked it out together. Its core idea: **share tokens, not passwords**. A token carries **specific, limited permissions**, for example *read* your Google contacts but not add or delete them, whereas a password gives away everything: photos, Maps history, contacts, calendar.
+
+It has four roles. The **resource owner** is the user who owns the data: you. The **client** is the app requesting access, say Facebook. The **resource server** is where the data lives, such as Google’s servers holding your contacts. The **authorization server** issues tokens after authenticating the user. The flow: the client **redirects** you to the authorization server; you **authenticate and grant permissions**; the authorization server issues a **token** to the client; and the client uses the token to **access the resources**.
+
+### OAuth 2.0 (2012)
+
+OAuth 1.0 was **complex to implement** and relied on **error-prone cryptographic signatures** on every request. OAuth 2.0, published as RFC 6749 in 2012, simplified it with **bearer tokens** (whoever holds one can use it, so they must only travel over TLS) and introduced **different flows, called grants, for different kinds of apps**. A decade of attacks has since pruned the list; RFC 9700, the OAuth security best-practice document published in January 2025, is the current word:
+
+| Grant | Used for | Status today |
+| --- | --- | --- |
+| Authorization code + **PKCE** | Any app acting for a user: server-rendered web apps, single-page apps, mobile and desktop apps | **The default.** PKCE is required for public clients and recommended for all |
+| Client credentials | Machine-to-machine, with no user involved | Fine |
+| Device authorization | Devices with limited input, such as **smart TVs** and command-line tools | Fine |
+| Refresh token | A new access token without asking the user again | Fine; public clients must rotate or bind them |
+| Implicit | Browser apps, before PKCE existed | **Should not be used**: the token arrives in the URL |
+| Resource owner password | The app collects your password itself | **Must not be used** |
+
+But there was a gap. OAuth handles **authorization** (delegating access), **not authentication** (proving identity). An access token says "the bearer may read these contacts", not "this is Ada". Apps that used "I got an access token from Google" as proof of login were tricked by tokens issued to *other* apps.
+
+### OpenID Connect (2014)
+
+**OpenID Connect (OIDC)** is built on top of OAuth 2.0 and adds **authentication**. It introduces the **ID token**, a **JWT** with your user ID (`sub`), the **issuing authority** (`iss`), the app it was issued **for** (`aud`), the **issued-at** and **expiry** times, plus your name, email and whatever profile information the app asked for. That `aud` claim closes the gap: an ID token issued to another app is rejected. This is what powers **"Sign in with Google"**, **Facebook** and **Discord** logins: the app learns who you are without running its own password system.
+
+Here is the flow for a note-taking app with "Sign in with Google", using the **authorization code flow with PKCE** (Proof Key for Code Exchange). It starts with a redirect whose URL carries everything Google needs:
+
+```wire label="302 Found → Location:" dir="notes app → browser → Google" title="The authorization request, one query parameter per line"
+https://accounts.google.com/o/oauth2/v2/auth  # Google's authorization endpoint
+  ?response_type=code  # Send me back a one-time code, not a token
+  &client_id=812…apps.googleusercontent.com  # Which app is asking: public, not a secret
+  &redirect_uri=https://notes.example.com/callback  # Must exactly match a URI registered with Google
+  &scope=openid%20email%20profile  # openid turns on OpenID Connect: you will get an ID token
+  &state=af0ifjsldkj  # Random, tied to this browser's session: stops login CSRF
+  &nonce=n-0S6_WzA2Mj  # Random, echoed inside the ID token: stops token replay
+  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM  # SHA-256 of a secret code_verifier, base64url
+  &code_challenge_method=S256  # ^
+```
+
+```sequence title="Sign in with Google: the authorization code flow with PKCE"
+autonumber
+B: Browser [browser]
+N: Notes app [server] (notes.example.com)
+G: Google [auth] (authorization server)
+B -> N: GET /login/google
+note over N: new state, nonce, code_verifier, kept in the session
+N --> B: 302 to Google
+    ?state=af0if…&code_challenge=E9Mel…
+B -> G: GET /o/oauth2/v2/auth?…
+note over B,G: You sign in on Google's own page and approve: email, profile
+G --> B: 302 to notes.example.com/callback
+    ?code=SplxlOBeZQ…&state=af0if…
+B -> N: GET /callback?code=…&state=…
+note over N: state matches the session? {ok}
+N => G: POST /token
+    grant_type=authorization_code
+    code=SplxlOBeZQ…
+    code_verifier=dBjftJeZ4CVP…
+    client_id, client_secret
+G --> N: 200 OK {ok}
+    {"access_token": "ya29…",
+     "id_token": "eyJhbGci…",
+     "expires_in": 3599}
+note over N: verify the ID token: signature, iss, aud, exp, nonce
+N --> B: 302 to /notes {ok}
+    Set-Cookie: __Host-sid=…; HttpOnly
+```
+
+1. The note app generates three random values, **`state`**, **`nonce`** and a **`code_verifier`**, keeps them in your (not yet logged-in) session, and **redirects** you to Google’s authorization endpoint with `state`, `nonce` and `code_challenge`, the SHA-256 hash of the verifier.
+2. You **log in to Google**, on Google, not on the note app, and **grant permissions**: email, name, picture, perhaps read access to your Google Calendar. The note app never sees your Google password.
+3. Google **redirects your browser** back to the app’s registered `redirect_uri` with a short-lived, single-use **authorization code** and the same `state`.
+4. The app checks that `state` matches the one in your session, then **exchanges the code** at Google’s token endpoint, **server to server**, sending the `code_verifier` and its own client credentials. Google hashes the verifier and checks it against the challenge from step 1. Only then does it return an **access token** and an **ID token**.
+5. The app **validates the ID token**: the signature (with Google’s published keys), `iss`, `aud` (must be the app’s own client ID), `exp`, and `nonce` (must match the session). Now it knows who you are, from `sub`, Google’s stable ID for you; email addresses can change. It creates **its own session** for you, and from here on it is the stateful flow you already know.
+6. With the access token, the app can act **on your behalf**, for example reading your **calendar events**, but **only** within the scopes you approved, and only until the token expires.
+
+Why the code and the exchange, instead of handing the token straight to the browser? Because the redirect passes through the browser, its history and possibly other apps; the code that travels there is single-use, short-lived and **useless without the verifier**, which never left the note app. That is PKCE’s job. It was designed for mobile apps, where a malicious app registered for the same redirect URL could intercept the code, and it is now recommended for every client. `state` protects you from an attacker logging you into **their** account (login CSRF), and `nonce` ties the ID token to this particular login.
+
+I like to think of OAuth 2.0 and OpenID Connect as the **security guards and key makers of the digital age**. They make sure no user or platform gets more access than was requested and granted. Together they turned the internet from **password-sharing chaos** into a secure, interconnected system.
+
+<Callout kind="interview" title="Interview question">
+
+"What is the difference between OAuth 2.0 and OpenID Connect?" OAuth 2.0 is for **authorization**: it gives an app an **access token** to call an API on the user’s behalf, and the app is not supposed to read anything into it. OpenID Connect adds **authentication** on top: an **ID token**, a JWT addressed to the app (`aud`), that says who the user is. Rule of thumb: access tokens are for APIs, ID tokens are for the client.
+
+</Callout>
+
+## Choosing the Right Type
+
+| Type | Best for |
+| --- | --- |
+| Stateful (session ID + store) | Web apps, which means most **SaaS** products; user-specific session data on the server |
+| Stateless (JWT access + refresh tokens) | APIs called by mobile apps and other services; globally distributed systems |
+| OAuth / OpenID Connect | Third-party integrations; logging in with Google, Facebook, Discord |
+| API keys | Server-to-server and machine-to-machine; developers calling your public API |
+
+These are not exclusive. "Sign in with Google" (OIDC) is how a user **logs in**; a session or a token pair is how they **stay** logged in afterwards. A quick way to pick:
+
+```flow title="Which authentication fits this client?"
+start: A client calls your API [gateway]
+q1: A person, in your web app? [decision]
+q2: A person, in a mobile app or CLI? [decision]
+q3: One of your own services? [decision]
+cookie: Session ID in a cookie {ok}
+tokens: Access + refresh tokens {ok}
+cc: OAuth client credentials {info}
+key: API key, scoped and hashed {info}
+start -> q1 {main}
+q1 -> q2: no {main}
+q2 -> q3: no {main}
+q3 -> key: no, a customer's code {main}
+q1 -> cookie: yes
+q2 -> tokens: yes
+q3 -> cc: yes
+```
+
+In my experience, when you build APIs you will mostly use **stateful** and **stateless** authentication.
+
+<Ornament />
+
+## Authorization
+
+Now the second question: **what can you do?** Let me show you why we need authorization with an example. Imagine a **note-taking platform**. Users can create, update and delete notes. Deleted notes go to a **trash bin**, and after **30 days** they move to a hidden **"dead zone"**; they are not permanently deleted from the database. You, the creator, want an **admin UI** to manage dead-zone notes: special capabilities **not given to every user**.
+
+A naive solution would be a secret **"god mode" string** sent with your API calls. That is a **security risk**: if intercepted, an attacker could wipe your database or tamper with other users’ data. And it **doesn’t scale**: to give friends or maintainers the same access, you would have to share the string or add more strings, which gets messy and error-prone.
+
+**Authorization** means giving **specific permissions to specific users**. Not everyone has the same access; some have more, some less, some different. In a **multi-tenant** app, users create **organisations**, and the admin gives **read and write** access to some members and **read-only** access to others.
+
+## Role-Based Access Control
+
+The most famous technique, still widely used, is **RBAC (role-based access control)**. You define **roles** (user, admin, moderator, or custom ones) and give each a **set of permissions** for each resource. Users are given roles, never permissions directly, so changing what every moderator can do is one edit. It can be as **granular** as you need:
+
+| Permission | user | moderator | admin |
+| --- | --- | --- | --- |
+| Read notes | Yes | Yes | Yes |
+| Write and delete **their own** notes | Yes | Yes | Yes |
+| Hide other people’s notes | No | Yes | Yes |
+| Manage **dead-zone** notes | No | No | Yes |
+| Manage users and roles | No | No | Yes |
+
+1. A user signs up, and the server assigns them a **role**, user or admin depending on the case.
+2. On each request, the user sends a credential: a **session ID** or a **JWT**.
+3. Early in the request cycle, the server determines the **role**, from the session, the token or a **database lookup**, and **attaches it** to the request for later middleware and handlers. (We cover [middleware chains in Chapter 10](/backend/controllers-services-repositories/).) A role inside a JWT is a snapshot: if you demote someone, the change only takes effect when their token expires, one more reason to keep access tokens short.
+4. Later logic checks the role. An admin may access dead-zone notes; a user gets **403 Forbidden**: "not enough permission."
+
+Roles answer "may this kind of user delete notes?", but not "may **this** user delete **this** note?". That second check, **ownership**, is where real APIs most often fail. If `DELETE /notes/318` only checks that you are logged in, any user can delete anyone’s note by changing the number. OWASP ranks this, **broken object level authorization**, as the number one API security risk. Every request that names a resource must check that the caller may touch that particular resource:
+
+```flow title="Authorising DELETE /notes/318"
+in: DELETE /notes/318 [gateway]
+authn: Valid session or token? [decision]
+perm: Role may delete notes? [decision]
+exists: Note 318 exists? [decision]
+own: Owner, or an admin? [decision]
+ok: Delete it: 204 No Content {ok}
+e401: 401 Unauthorized {err}
+e403: 403 Forbidden {err}
+e404: 404 Not Found {warn}
+in -> authn {main}
+authn -> perm: yes {main}
+perm -> exists: yes {main}
+exists -> own: yes {main}
+own -> ok: yes {main}
+authn -> e401: no
+perm -> e403: no
+exists -> e404: no
+own -> e404: no, hide it
+```
+
+Notice the last branch answers **404**, not 403. Telling a stranger "forbidden" confirms that note 318 exists; "not found" reveals nothing. GitHub does exactly this for private repositories you can’t see.
+
+RBAC isn’t the only model. **Attribute-based access control (ABAC)** decides from attributes of the user, the resource and the context ("editors may publish articles in their own department during business hours"), and **relationship-based access control (ReBAC)** follows relationships ("you may view this file because you are a member of a team the folder is shared with"), the model behind Google Drive-style sharing. Start with roles plus ownership checks; reach for the others when your rules outgrow them.
+
+## Security Essential 1: Say Less
+
+Helpful error messages such as **"user not found,"** **"incorrect password"** or **"account locked due to too many failed attempts"** help real users, but they also **give attackers clues**.
+
+- "User not found" tells the attacker this email doesn’t exist, so they move on to the next one on their list.
+- "Incorrect password" tells them the username **is** valid, so they can focus on **brute-forcing** or a **dictionary attack** on the password.
+
+**The rule:** in authentication flows, always return a **generic message**, such as **"Invalid email or password,"** for every failure. Friendly, specific messages are fine elsewhere, in validation and other APIs, but **not in authentication**.
+
+The same leak hides in the other account flows. "This email is already registered" on sign-up, or "no account with that email" on password reset, enumerates your users just as well. Answer password-reset requests with "If an account exists, we have sent an email", and handle the duplicate sign-up by email rather than in the response. Pair all of this with **rate limiting** on login and reset endpoints, per account and per IP address, so guessing is slow no matter what the messages say.
+
+## Security Essential 2: Timing Attacks
+
+A typical login check goes like this:
+
+1. Find the user by username or email.
+2. Check whether the account is **locked** or **suspended**. Servers lock accounts for a few minutes, or a day, after too many failed attempts.
+3. **Compare the password.** Passwords are never stored in plain text; they are **hashed** at sign-up. At login, the provided password is hashed the same way, with the same salt, and compared with the stored hash.
+
+If the **username is invalid**, the process stops at step one: a **fast** response. If the **password is wrong**, it reaches step three, and **hashing takes extra time**: a **slower** response, say about 200 milliseconds. By measuring the difference, an attacker can tell **which step failed**, and therefore which emails have accounts, even when your error messages are identical.
+
+```timeline title="Two failed logins, two very different response times (illustrative)" unit="ms"
+Unknown email | 0-5 io "find ✗"
+Wrong password | 0-5 io "find ✓", 5-8 cpu, 8-200 cpu "argon2id verify ✗"
+Unknown email, fixed | 0-5 io "find ✗", 5-200 cpu "verify a dummy hash"
+```
+
+The defence is to **do the same work on every path**. When the user isn’t found, verify the password against a **dummy hash** made with the same algorithm and settings, then fail. That costs as long as a real check, which a fixed `sleep` only approximates, since real hashing time varies with server load. The code in the next section does exactly this.
+
+**Constant-time comparison** is the other half. A normal string comparison returns at the first differing byte, so its timing reveals how much of a guess was right. Password-hashing libraries already compare in constant time inside `verify`, but whenever *you* compare secrets yourself (API keys, webhook signatures, CSRF tokens, reset codes) use `crypto.timingSafeEqual` in Node.js, `hmac.compare_digest` in Python, or `subtle.ConstantTimeCompare` in Go.
+
+## Storing Passwords Properly
+
+Since hashing came up so often, here is how it is done today. Fast general-purpose hashes such as **SHA-256** are the wrong tool for passwords: they are designed to be fast, and attackers with GPUs can try billions of guesses per second against a leaked table. Passwords are short and human, so a fast hash is guessed quickly. Instead we use **slow, salted password-hashing algorithms**:
+
+- A **salt** is a random value generated per password and stored next to the hash. Two users with the same password get different hashes, and precomputed "rainbow tables" become useless.
+- A **work factor** makes each hash deliberately expensive in time, and for **argon2id** and **scrypt** in **memory** too, which is what hurts GPUs most.
+- The current **OWASP** recommendations:
+
+| Algorithm | When | OWASP minimum settings |
+| --- | --- | --- |
+| **Argon2id** | The first choice for new systems | 19 MiB of memory, 2 iterations, 1 degree of parallelism |
+| **scrypt** | When Argon2id isn’t available | N = 2^17 (128 MiB), r = 8, p = 1 |
+| **bcrypt** | Existing systems | Work factor 10 or more; it only uses the first **72 bytes** of the password |
+| **PBKDF2** | When FIPS-140 compliance is required | 600,000 iterations of HMAC-SHA-256 |
+
+These are minimums: raise them as far as your login servers can afford, measured on your own hardware. You never need to store the salt or the settings separately, because the algorithm writes them into the hash string itself:
+
+```wire title="What argon2id stores: one string, split here for reading"
+$argon2id  # The algorithm
+$v=19  # Its version (0x13)
+$m=19456,t=2,p=1  # Cost: 19 MiB of memory, 2 passes, 1 lane
+$Fh3Bq…uX8g  # The salt: 16 random bytes, base64
+$cW9wZ…Yk0w  # The hash itself: 32 bytes, base64
+```
+
+That is why `verify` needs only the stored string and the attempt, and why you can **raise the costs later**: when a user logs in successfully, check whether their hash was made with old settings and, if so, rehash the password they just typed.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="auth/passwords.js (npm: argon2)"
+import argon2 from 'argon2';
+
+// OWASP's minimum for argon2id: 19 MiB of memory, 2 passes, 1 lane. Raise it if you can afford it.
+const OPTIONS = { type: argon2.argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 };
+
+// Verified when the email is unknown, so every failure does the same work (see timing attacks).
+const DUMMY_HASH = await argon2.hash('not-a-real-password', OPTIONS);
+
+export function hashPassword(password) {
+  return argon2.hash(password, OPTIONS);              // a random salt is generated for you
+}
+
+export async function checkLogin(email, password) {
+  const user = await users.findByEmail(email.trim().toLowerCase());
+  const ok = await argon2.verify(user?.passwordHash ?? DUMMY_HASH, password);
+  if (!user || !ok) return null;                      // one outcome for every failure
+
+  if (argon2.needsRehash(user.passwordHash, OPTIONS)) {   // made with older, cheaper settings
+    await users.updatePasswordHash(user.id, await hashPassword(password));
+  }
+  return user;
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="auth/passwords.py (pip: argon2-cffi)"
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+
+# OWASP's minimum for argon2id: 19 MiB of memory, 2 passes, 1 lane. argon2-cffi uses argon2id by default.
+ph = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+
+# Verified when the email is unknown, so every failure does the same work (see timing attacks).
+DUMMY_HASH = ph.hash("not-a-real-password")
+
+
+def hash_password(password: str) -> str:
+    return ph.hash(password)  # a random salt is generated for you
+
+
+def check_login(email: str, password: str) -> "User | None":
+    user = users.find_by_email(email.strip().lower())
+    try:
+        ph.verify(user.password_hash if user else DUMMY_HASH, password)
+    except VerifyMismatchError:
+        return None  # one outcome for every failure
+    if user is None:
+        return None
+
+    if ph.check_needs_rehash(user.password_hash):  # made with older, cheaper settings
+        users.update_password_hash(user.id, hash_password(password))
+    return user
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="auth/passwords.go (golang.org/x/crypto/bcrypt)"
+package auth
+
+import (
+	"context"
+	"strings"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+// golang.org/x/crypto/argon2 only exposes the raw key function, with no encoding or verify;
+// bcrypt ships a complete hash-and-compare API. Cost 12 means 2^12 rounds (OWASP minimum: 10).
+const cost = 12
+
+// Verified when the email is unknown, so every failure does the same work (see timing attacks).
+var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("not-a-real-password"), cost)
+
+func HashPassword(password string) ([]byte, error) {
+	return bcrypt.GenerateFromPassword([]byte(password), cost) // fails above bcrypt's 72-byte limit
+}
+
+func CheckLogin(ctx context.Context, email, password string) (*User, bool) {
+	user, err := users.FindByEmail(ctx, strings.ToLower(strings.TrimSpace(email)))
+	hash := dummyHash
+	if err == nil {
+		hash = user.PasswordHash
+	}
+	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || err != nil {
+		return nil, false // one outcome for every failure
+	}
+	return user, true
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="Three rules that never change">
+
+- **Hash, never encrypt.** Encryption is reversible by whoever holds the key, and that key will one day sit on the same server as the database.
+- **Don’t invent your own scheme.** Not `sha256(salt + password)`, not double hashing, not pre-hashing before bcrypt (OWASP warns that it can weaken it). Use a maintained library with the settings above.
+- **Consider a pepper.** A secret added on top of the per-user salt, kept outside the database (in a secrets manager), means a stolen database alone isn’t enough to start guessing. It is defence in depth, not a substitute for a slow hash.
+
+</Callout>
+
+## Where to Keep Tokens
+
+| Storage | Risk | Verdict |
+| --- | --- | --- |
+| HttpOnly, Secure, SameSite cookie | JavaScript cannot read it, so XSS cannot steal it, though injected script can still send requests while the page is open; needs CSRF protection | Best choice for browsers |
+| localStorage / sessionStorage | Any script on the page, including injected ones, can read it and send it anywhere | Avoid for auth tokens |
+| In memory (a JS variable) | Lost on refresh; harder, but not impossible, for injected script to reach | Fine for short-lived access tokens, with the refresh token in an HttpOnly cookie |
+| Mobile secure storage (Keychain, Keystore) | Protected by the operating system | Right choice on mobile |
+
+## Looking Back
+
+Authentication is one of those topics where every rule has a story behind it: a printed password file, a forged seal, a token that couldn’t be revoked. If you remember the stories, the rules follow.
+
+<KeyPoints title="Remember">
+
+- **Authentication** answers who you are; **authorization** answers what you can do. Failing the first is **401** (with `WWW-Authenticate`); failing the second is **403**, or **404** to hide a resource.
+- **Sessions** are server-side state found by a random ID; **JWTs** are signed, self-contained, readable-by-anyone tokens; **cookies** are the browser’s automatic transport.
+- Session cookies get **`HttpOnly`, `Secure`, `SameSite=Lax`** and ideally the **`__Host-`** prefix; regenerate the ID at login; expire sessions on idle and absolutely.
+- Verify JWTs with **pinned algorithms** and check **`exp`, `iss`, `aud`**; prefer **key pairs** across services; keep access tokens **short** and **rotate** refresh tokens.
+- Prefer **stateful** auth for web apps, **tokens** for mobile and APIs, **OIDC** for third-party login, **API keys** (hashed, prefixed, scoped) for machine-to-machine.
+- OAuth today means the **authorization code flow with PKCE**; `state` stops login CSRF, `nonce` stops replay, the verifier makes a stolen code useless.
+- Authorise with **roles** and **ownership checks** on every resource.
+- Store passwords with **argon2id** (or bcrypt), use **generic** errors, and make every failure path do the **same work**.
+- Use a trusted **auth provider** in production unless you are very confident.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Authentication | Establishing who a subject is. |
+| Authorization | Deciding what an authenticated subject may do. |
+| 401 / 403 | Not authenticated (log in and retry) / authenticated but not allowed. |
+| Hash | A fixed-length, irreversible fingerprint of some input. |
+| Salt | Random data stored with each password hash, unique per password, so equal passwords hash differently. |
+| Pepper | A secret added to every password before hashing, kept outside the database. |
+| Argon2id | The recommended memory-hard password-hashing algorithm. |
+| MFA | Multi-factor authentication: combining know, have and are. |
+| Passkey | A WebAuthn key pair: the server stores only the public key. |
+| Session | Server-side state for a logged-in user, found by a session ID. |
+| Session fixation | Planting a known session ID in a victim’s browser before they log in. |
+| JWT | A signed, self-contained token: header, payload and signature, each base64url-encoded. |
+| Claim | A piece of information inside a JWT, such as `sub`, `exp` or `aud`. |
+| JWKS | A JSON Web Key Set: the public keys an issuer publishes for verifying its tokens. |
+| Access token | A short-lived credential an API accepts on each request. |
+| Refresh token | A long-lived, revocable credential used only to obtain new access tokens. |
+| HttpOnly cookie | A cookie JavaScript cannot read. |
+| SameSite | A cookie attribute controlling whether it is sent on requests started by other sites. |
+| CSRF | Cross-site request forgery: making a victim’s browser send an authenticated request. |
+| API key | A secret string identifying a program calling an API. |
+| OAuth 2.0 | A framework for delegated, limited access using tokens. |
+| PKCE | Proof Key for Code Exchange: a one-time secret that makes an intercepted authorization code useless. |
+| OpenID Connect | An identity layer on OAuth 2.0 that adds the ID token. |
+| ID token | A JWT from the identity provider saying who the user is, addressed to one app. |
+| RBAC | Role-based access control: permissions granted through roles. |
+| BOLA | Broken object level authorization: failing to check access to the specific resource requested. |
+| Timing attack | Inferring secrets from differences in response time. |
+
+## Check Your Understanding
+
+<MCQ q="A request carries a valid, unexpired access token for a user whose role is `user`, and calls `DELETE /admin/users/7`. What should the API answer?" options={["401 Unauthorized, with `WWW-Authenticate: Bearer`", "403 Forbidden", "400 Bad Request", "500 Internal Server Error"]} answer={1}>
+
+The server knows exactly who is calling (the token is valid), and the answer is still no. That is 403. A 401 would tell the client to log in again, which wouldn’t help.
+
+</MCQ>
+
+<MCQ q="A malicious app on the same phone intercepts the authorization code from the OAuth redirect. With PKCE in place, why can’t it use the code?" options={["The code is encrypted with the user’s Google password", "Exchanging the code requires the `code_verifier`, which never left the real app", "Google refuses to issue codes to mobile devices", "The `state` parameter expires before the attacker can use it"]} answer={1}>
+
+The real app sent only the SHA-256 hash of the verifier (`code_challenge`) at the start. The token endpoint demands the verifier itself, which an interceptor of the redirect never sees.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Define authentication and authorization in one question each.">
+
+Authentication: who are you? Authorization: what can you do?
+
+</Question>
+
+<Question q="When should an API answer 401, and when 403?">
+
+401 when it doesn’t know who you are: no credentials, or invalid or expired ones. It should include `WWW-Authenticate`. 403 when it knows who you are and you still aren’t allowed. (404 is a deliberate alternative when even admitting the resource exists would leak information.)
+
+</Question>
+
+<Question q="What incident at MIT led to secure password storage?">
+
+CTSS stored passwords in plain text, and in 1962 a researcher had the password file printed out. Storing one-way hashes instead followed.
+
+</Question>
+
+<Question q="What are the three factors in multi-factor authentication?">
+
+Something you know, something you have, something you are.
+
+</Question>
+
+<Question q="Why did JWTs emerge, and what are their two main challenges?">
+
+Sessions became costly to store and hard to replicate across regions. Challenges: token theft (impersonation until expiry) and revocation (nothing on the server to delete).
+
+</Question>
+
+<Question q="Anyone can decode a JWT. So what does the signature protect?">
+
+Integrity and origin: it proves the token was created by the holder of the signing key and hasn’t been changed. It does not hide the contents, so never put secrets in a JWT.
+
+</Question>
+
+<Question q="Why must a server pin the JWT algorithms it accepts?">
+
+Otherwise an attacker can set `alg` to `none`, or switch RS256 to HS256 and sign with the public key as if it were an HMAC secret, and a naive library will accept the forgery.
+
+</Question>
+
+<Question q="Why pair a short-lived access token with a refresh token, and why rotate refresh tokens?">
+
+The access token is checked without any lookup, so it must expire quickly to limit the damage of a leak. The refresh token is stored server-side, so it can be revoked. Rotating it on every use means a stolen copy is detected the moment the old one is reused.
+
+</Question>
+
+<Question q="What does each of HttpOnly, Secure and SameSite=Lax protect against?">
+
+HttpOnly: JavaScript (an XSS bug) reading the cookie. Secure: the cookie travelling over plain HTTP, where it can be sniffed. SameSite=Lax: the cookie being sent on cross-site POSTs and subrequests, which blunts CSRF.
+
+</Question>
+
+<Question q="Walk through stateful authentication, including logout.">
+
+Send credentials; verify the password hash; create a new random session ID and store it with the user’s data in Redis with an expiry; return it in an HttpOnly, Secure, SameSite cookie; on each request, look up the session, check expiry, load the user. Logout deletes the session from Redis.
+
+</Question>
+
+<Question q="Which approach does the author recommend for most applications, and why?">
+
+Stateful, because it is simpler to get right and makes revocation and real-time access control easy.
+
+</Question>
+
+<Question q="Why are API keys suited to machine-to-machine communication, and why can they be stored with a fast hash like SHA-256?">
+
+Programs have no human to type credentials; they can send a stored secret key with every request. Keys are long random strings, so unlike human passwords there is no dictionary to guess from, and a fast hash is enough.
+
+</Question>
+
+<Question q="What gap in OAuth 2.0 does OpenID Connect fill?">
+
+OAuth 2.0 handles authorization (delegation) but not authentication. OIDC adds identity through the ID token, a JWT addressed to the app through its `aud` claim.
+
+</Question>
+
+<Question q="In the authorization code flow with PKCE, what do state, nonce and code_verifier each protect against?">
+
+`state`: login CSRF, an attacker completing the flow with their own code in your browser. `nonce`: replay of an old or stolen ID token. `code_verifier`: use of an intercepted authorization code by anyone but the app that started the flow.
+
+</Question>
+
+<Question q="Why is a &quot;god mode&quot; string a bad substitute for authorization?">
+
+If intercepted, it grants total power, and it can’t scale to more people or finer permissions.
+
+</Question>
+
+<Question q="A user is logged in and allowed to delete notes. Why isn’t that enough to let them call DELETE /notes/318?">
+
+The API must also check that note 318 belongs to them (or that they are an admin). Skipping that ownership check is broken object level authorization, the top API risk in OWASP’s list.
+
+</Question>
+
+<Question q="Why should a login error never say &quot;incorrect password&quot;?">
+
+It tells an attacker the username is valid, so they can focus on guessing the password.
+
+</Question>
+
+<Question q="How does a timing attack work, and how do you defend against it?">
+
+A wrong password takes longer (hashing) than an unknown user, so response time reveals which failed. Verify against a dummy hash when the user doesn’t exist, so every path does the same work, and compare secrets with constant-time functions.
+
+</Question>
+
+<Question q="Why is SHA-256 the wrong tool for passwords, and what are the current recommendations?">
+
+It is fast, so leaked hashes can be guessed billions of times per second. Use argon2id (at least 19 MiB, 2 iterations, parallelism 1), or scrypt, bcrypt (work factor 10 or more) or PBKDF2 (600,000 iterations) where needed.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html): login flows, error messages, MFA and account recovery.
+- [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html): the algorithm settings quoted in this chapter, and why.
+- [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html): session ID entropy, timeouts and cookie attributes.
+- [MDN: Set-Cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie): every cookie attribute, with browser support.
+- [RFC 7519: JSON Web Token](https://www.rfc-editor.org/rfc/rfc7519): the JWT specification and its registered claims.
+- [RFC 6749: The OAuth 2.0 Authorization Framework](https://www.rfc-editor.org/rfc/rfc6749) and [RFC 7636: PKCE](https://www.rfc-editor.org/rfc/rfc7636).
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700): what changed after a decade of attacks.
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html): the ID token and how to validate it.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Definitions | Authentication = who are you (401 on failure); authorization = what can you do (403). |
+| History | Recognition → seals → passphrases → hashed passwords → public-key crypto and Kerberos → MFA → OAuth/JWT → passkeys → post-quantum. |
+| Building blocks | Sessions (server state), JWTs (signed, readable tokens), cookies (automatic transport with HttpOnly, Secure, SameSite). |
+| JWTs | Base64url header, payload, signature; pin the algorithm; check exp, iss, aud; prefer key pairs; short access tokens plus rotated refresh tokens. |
+| Four types | Stateful, stateless, API keys, OAuth 2.0 + OIDC (authorization code with PKCE). |
+| Recommendation | Stateful for web apps; tokens for mobile and APIs; a provider (Auth0, Clerk, Keycloak) in production. |
+| Authorization | RBAC: roles with permissions; plus an ownership check on every resource; 403, or 404 to hide. |
+| Passwords | argon2id (19 MiB, t=2, p=1) or bcrypt (cost 10+); salt built in; rehash when costs rise. |
+| Security | Generic error messages; rate limits; dummy-hash verification and constant-time comparison. |

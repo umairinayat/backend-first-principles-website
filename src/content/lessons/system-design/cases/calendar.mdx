@@ -1,0 +1,477 @@
+---
+title: "Calendar App (Google Calendar)"
+kind: case
+number: 32
+level: medium
+module: cases-medium
+summary: "Store events and recurring meetings, show them correctly in every time zone through daylight-saving changes, answer free/busy queries, and fire millions of reminders on time and exactly once: local times with IANA zones, RRULEs expanded on read, overrides, range indexes and a bursty reminder queue."
+---
+
+A calendar looks like CRUD on rows with a start and an end. Three things make it a real design problem. **Time zones**: "10:00 every Monday in New York" is a different UTC instant in summer and winter, and storing the wrong one moves meetings by an hour twice a year. **Recurrence**: a daily standup with no end date has infinitely many occurrences, so you cannot store them as rows, and people edit single occurrences, or "this and all following". **Reminders**: tens of millions a day, most of them clustered in the minutes before the hour and the half hour, each of which must fire once and on time.
+
+<Outcomes>
+
+- Store future events as local time plus an IANA time zone, and explain why a UTC instant is wrong for them.
+- Represent recurrence with RFC 5545 rules and overrides, and expand them for a requested range.
+- Handle daylight-saving gaps and overlaps the way the standard specifies.
+- Index events by time range so a week view is one indexed query.
+- Schedule bursty reminders that fire on time and exactly once.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Create, edit and delete events; invite attendees, who can RSVP.
+- Recurring events with exceptions ("every Monday, except holidays"), editing one occurrence or all following.
+- Day, week and month views in the viewer's time zone.
+- Free/busy lookup to find a time that suits everyone.
+- Reminders by push and email.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Correct across time zones and daylight-saving changes, including rule changes by governments.
+- Reminders fire on time (within a few seconds) and once.
+- A week view loads in well under a second.
+- Sync with other clients and standard formats (iCalendar).
+
+</div>
+</Columns>
+
+Out of scope: room and resource booking (a calendar per room, same design), and the smart scheduling assistant beyond free/busy.
+
+## 2. Estimates
+
+Assumptions: **100 million users, 30 million daily active**. Each user creates about 10 events a month and has 5 open-ended recurring series. Daily users open a calendar view 10 times a day and receive 4 reminders.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Events      100 M users × 10 a month × 12 = 12 B event rows a year × ~500 B ≈ 6 TB a year
+Series      100 M × 5 open-ended series     = 500 M rule rows
+            stored as occurrences instead: a weekday standup is 260 rows a year, forever
+Reads       30 M × 10 views a day = 300 M    ≈ 3,500 /s (Monday morning ×3 ≈ 10,000 /s)
+Reminders   30 M × 4 = 120 M a day           ≈ 1,400 /s on average
+            busiest hour ×3 = 15 M; assume 40% fall in the 2 minutes before :00 and :30
+            6 M in 120 s                     ≈ 50,000 /s, about 36× the average
+```
+
+Two conclusions:
+
+1. **Store rules, not occurrences.** Open-ended series cannot be expanded, and "move all future standups to 10:30" should be one row update, not thousands.
+2. **Reminders are bursty, not big.** The daily total is moderate; the problem is a 36× spike every half hour. The scheduler must be designed for the spike, with work prepared before the minute arrives.
+
+## 3. API
+
+Creating a recurring event sends the local start time, the zone and the rule:
+
+```wire http label="POST https://cal.example.com/v1/calendars/primary/events" dir="client → server" title="A weekly standup, anchored in New York time"
+POST /v1/calendars/primary/events HTTP/1.1  # The user's main calendar
+Host: cal.example.com  # Our API
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Signed-in user
+Content-Type: application/json  # How to read the body
+Content-Length: 180  # ^
+  # Empty line: headers end
+{"title":"Standup","start":"2026-10-19T10:00","duration":"PT15M",  # Local wall time: no offset, no Z
+ "timeZone":"America/New_York","rrule":"FREQ=WEEKLY;BYDAY=MO",  # IANA zone and an RFC 5545 rule
+ "attendees":["ada@example.com","lin@example.com"]}  # 180 bytes in all, newlines included
+```
+
+Reading a range returns **expanded occurrences** in the viewer's zone. A viewer in Karachi sees the same standup at 20:00 after New York's clocks change on 1 November:
+
+```wire http label="GET /v1/calendars/primary/events?from=2026-11-02&to=2026-11-03&tz=Asia/Karachi" dir="server → client" title="Occurrences, computed on read"
+HTTP/1.1 200 OK  # One occurrence in this one-day range
+Content-Type: application/json  # How to read the body
+Content-Length: 120  # ^
+  # Empty line: headers end
+[{"id":"ev_7Gq2/2026-11-02","title":"Standup",  # Series ID plus the occurrence's original date
+  "start":"2026-11-02T20:00:00+05:00","end":"2026-11-02T20:15:00+05:00"}]  # Was 19:00 a week earlier
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/calendars/{id}/events` | Create an event or series | `201` | `400` bad rule or unknown zone |
+| `GET /v1/calendars/{id}/events?from=&to=&tz=` | Occurrences in a range | `200` | `400` range over a year |
+| `PATCH /v1/events/{id}?scope=this\|following\|all` | Edit one occurrence, the rest of the series, or all of it | `200` | `409` stale `version` |
+| `DELETE /v1/events/{id}?scope=…` | Cancel with the same scopes | `204` | `404` |
+| `POST /v1/events/{id}/rsvp` | Accept, decline, maybe | `200` | `403` not invited |
+| `POST /v1/freebusy` | Busy intervals for several people over a range | `200` | `403` calendar not shared |
+
+## 4. Data model
+
+```sql title="schema.sql (Postgres, sharded by calendar_id)"
+CREATE EXTENSION IF NOT EXISTS btree_gist;     -- lets one GiST index cover an integer and a range
+
+CREATE TABLE events (
+  id           bigint      PRIMARY KEY,
+  calendar_id  bigint      NOT NULL,           -- shard key: a calendar's events live together
+  title        text        NOT NULL,
+  start_local  timestamp   NOT NULL,           -- wall-clock time WITHOUT zone: 2026-10-19 10:00
+  duration     interval    NOT NULL,
+  time_zone    text        NOT NULL,           -- IANA name, 'America/New_York'; never '-04:00'
+  rrule        text,                           -- 'FREQ=WEEKLY;BYDAY=MO'; NULL for a one-off event
+  span         tstzrange   NOT NULL,           -- first start to last end; open-ended if no UNTIL/COUNT
+  version      int         NOT NULL DEFAULT 1  -- optimistic concurrency for edits
+);
+-- "What could appear between from and to?": one indexed range-overlap query.
+CREATE INDEX events_span ON events USING gist (calendar_id, span);
+
+-- Single-occurrence changes (RFC 5545's RECURRENCE-ID): moved, retitled or cancelled.
+CREATE TABLE event_overrides (
+  event_id         bigint    NOT NULL REFERENCES events,
+  original_start   timestamp NOT NULL,          -- which occurrence, in the series' local time
+  cancelled        boolean   NOT NULL DEFAULT false,
+  new_start_local  timestamp,
+  new_title        text,
+  PRIMARY KEY (event_id, original_start)
+);
+
+CREATE TABLE attendees (
+  event_id  bigint NOT NULL,
+  user_id   bigint NOT NULL,
+  rsvp      text   NOT NULL DEFAULT 'needs-action',
+  PRIMARY KEY (event_id, user_id)
+);
+
+-- Only the NEXT reminder of each series is stored; firing one schedules the following one.
+CREATE TABLE reminders_due (
+  fire_at     timestamptz NOT NULL,
+  event_id    bigint      NOT NULL,
+  occurrence  timestamp   NOT NULL,           -- local start of the occurrence
+  user_id     bigint      NOT NULL,
+  minutes     int         NOT NULL,           -- 10 minutes before, and so on
+  PRIMARY KEY (event_id, occurrence, user_id, minutes)   -- also the dedupe key
+);
+CREATE INDEX reminders_by_time ON reminders_due (fire_at);
+```
+
+The week view is `WHERE calendar_id = $1 AND span && tstzrange($from, $to)`: it returns one-off events in the range and every series whose lifetime overlaps it. The server expands those series for the range and applies overrides. Sharding by `calendar_id` keeps that whole query on one shard.
+
+## 5. Architecture
+
+```arch title="Calendar: rules in the database, occurrences computed on read, a separate reminder path"
+direction down
+user: Web and mobile apps [mobile]
+api: Calendar API × N [server] (expands rules on read)
+db: Events DB [db] (sharded by calendar)
+fb: Free/busy index [cache] (busy intervals, 90 days)
+sched: Reminder workers [cron] (claim due rows)
+push: Push and email [email]
+user -> api {main}
+api -> db: events in range {main}
+api -> fb: free/busy
+sched -> db: due reminders
+sched -> push: send
+```
+
+<Viz kind="flow" spec={{"nodes":[["u","User",80,190,"client"],["api","Calendar API",290,190,"svc"],["db","Events DB",500,90,"db"],["exp","Recurrence expander",500,290,"svc"],["rem","Reminder scheduler",720,190,"queue"],["push","Push / email",720,330,"ext"]],"scenarios":[{"name":"Weekly meeting","steps":[["u","api","create \"Standup\" weekly, 10:00 Asia/Karachi","Store local time + time zone + rule, not UTC instants: a DST change in the zone must keep 10:00 local."],["api","db","store rule (RRULE)","One row instead of thousands of copies."],["u","api","GET week view",""],["api","exp","expand rule for this week","Instances are computed on read for the requested range, with exceptions applied."],["exp","u","instances in the viewer’s time zone","","ok"],["api","rem","schedule next reminders","Only the next few occurrences are scheduled; each firing schedules the following one.","async"],["rem","push","\"Standup in 10 min\"","Deduplicated by (event, instance, reminder).","ok"]]}]}} />
+
+### A reminder, step by step
+
+```sequence title="Firing one reminder exactly once, then scheduling the next"
+W: Reminder worker [cron]
+D: Events DB [db]
+N: Push [email]
+P: Phone [mobile]
+W -> D: claim due rows
+    fire_at <= now() + 30 s
+D --> W: Standup, u_42, 09:50
+W -> N: send with idempotency key
+N -> P: Standup in 10 min {ok}
+W -> D: delete, insert next week
+```
+
+Workers claim rows a little ahead of time (here, up to 30 seconds early) and hold them until the exact second, so the burst at :50 is already in memory when the minute arrives. The idempotency key `(event, occurrence, user, minutes)` goes to the push provider too, so a worker that crashes after sending and before deleting cannot cause a duplicate.
+
+## 6. Time zones and recurrence
+
+### Store wall time and a zone, not an instant
+
+For something that happened (a message sent, a row created), store a UTC instant. For something that **will** happen at a local time, store the wall-clock time and the IANA zone name. The difference shows the first time daylight saving changes: 10:00 in New York is 14:00 UTC in October and 15:00 UTC in November. A series stored as "14:00 UTC every Monday" would drift to 09:00 local all winter. A fixed offset (`-04:00`) has the same bug, which is why the zone is a name like `America/New_York`: the name carries the rules.
+
+Governments also change those rules, sometimes at short notice. Because events are stored in local time, a time zone database update changes the UTC instants automatically, but anything derived from them, reminder times and free/busy intervals, must be recomputed when the database updates.
+
+### Expanding a rule
+
+RFC 5545 (iCalendar) defines the rule language (`FREQ=WEEKLY;BYDAY=MO;UNTIL=…`), exceptions and overrides. Production code should use a mature RRULE library. The core idea fits in a few lines: step through the local calendar, convert each local wall time to UTC with **that day's** offset, and keep what falls in the requested range. The one subtle part is the conversion around daylight-saving changes, where RFC 5545 says a time that happens twice means the first occurrence, and a time that does not exist (in the gap when clocks go forward) is read with the offset from before the gap.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="recur.js"
+// The zone's UTC offset (in minutes) at instant `ms`, from the runtime's time zone database.
+function offsetMinutes(ms, zone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', second: 'numeric',
+  }).formatToParts(new Date(ms));
+  const n = (type) => Number(parts.find((p) => p.type === type).value);
+  return (Date.UTC(n('year'), n('month') - 1, n('day'), n('hour'), n('minute'), n('second')) - ms) / 60_000;
+}
+
+const DAY = 86_400_000;
+
+// Wall-clock time in an IANA zone → the UTC instant, following RFC 5545: a time that happens
+// twice (clocks went back) means the first one; a time in the gap (clocks went forward)
+// is read with the offset from before the gap.
+export function zonedToUtc(y, mo, d, h, mi, zone) {
+  const wall = Date.UTC(y, mo - 1, d, h, mi);
+  const before = offsetMinutes(wall - DAY, zone), after = offsetMinutes(wall + DAY, zone);
+  const fits = [before, after]
+    .map((off) => wall - off * 60_000)
+    .filter((t) => wall - offsetMinutes(t, zone) * 60_000 === t);   // shows this wall time locally
+  return new Date(fits.length ? Math.min(...fits) : wall - before * 60_000);
+}
+
+// Expand FREQ=WEEKLY (one weekday, interval 1) into UTC instants inside [from, to).
+// The series is anchored in local time: "10:00 in New York", not "14:00 UTC".
+export function expandWeekly({ start, time, zone, count = Infinity, exdates = [] }, from, to) {
+  const [y, m, d] = start.split('-').map(Number);
+  const [hh, mm] = time.split(':').map(Number);
+  const out = [];
+  for (let i = 0; i < count; i++) {                    // COUNT includes excluded dates (RFC 5545)
+    const day = new Date(Date.UTC(y, m - 1, d + 7 * i)); // date arithmetic on the local calendar
+    const at = zonedToUtc(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hh, mm, zone);
+    if (at >= to) break;                               // a real expander jumps straight to `from`
+    const local = day.toISOString().slice(0, 10);
+    if (at >= from && !exdates.includes(local)) out.push({ local, utc: at.toISOString() });
+  }
+  return out;
+}
+
+// expandWeekly({ start: '2026-10-19', time: '10:00', zone: 'America/New_York',
+//                exdates: ['2026-11-09'] }, new Date('2026-10-19'), new Date('2026-11-17')) →
+//   2026-10-19 14:00Z, 2026-10-26 14:00Z, 2026-11-02 15:00Z, 2026-11-16 15:00Z
+// zonedToUtc(2026, 3, 8, 2, 30, 'America/New_York') → 07:30Z (02:30 does not exist that day)
+// zonedToUtc(2026, 11, 1, 1, 30, 'America/New_York') → 05:30Z (the first of the two 01:30s)
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="recur.py"
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+def expand_weekly(start: date, at: time, zone: str, start_utc: datetime, end_utc: datetime,
+                  count: int | None = None, exdates: frozenset[date] = frozenset()) -> list[tuple[str, str]]:
+    """Expand FREQ=WEEKLY (one weekday, interval 1) into UTC instants inside [start_utc, end_utc).
+    The series is anchored in local time: "10:00 in New York", not "14:00 UTC"."""
+    tz = ZoneInfo(zone)
+    out, i = [], 0
+    while count is None or i < count:              # COUNT includes excluded dates (RFC 5545)
+        day = start + timedelta(weeks=i)           # date arithmetic on the local calendar
+        # fold=0 (the default) matches RFC 5545: the first of two repeated times,
+        # and the offset from before the gap for a time that does not exist.
+        utc = datetime.combine(day, at, tzinfo=tz).astimezone(timezone.utc)
+        if utc >= end_utc:
+            break                                  # a real expander jumps straight to start_utc
+        if utc >= start_utc and day not in exdates:
+            out.append((day.isoformat(), utc.isoformat()))
+        i += 1
+    return out
+
+# expand_weekly(date(2026, 10, 19), time(10, 0), "America/New_York", ...,
+#               exdates=frozenset({date(2026, 11, 9)})) →
+#   ('2026-10-19', '2026-10-19T14:00:00+00:00'), ('2026-10-26', '2026-10-26T14:00:00+00:00'),
+#   ('2026-11-02', '2026-11-02T15:00:00+00:00'), ('2026-11-16', '2026-11-16T15:00:00+00:00')
+# zoneinfo needs a time zone database: the OS's, or the tzdata package on Windows.
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="recur.go"
+package calendar
+
+import "time"
+
+// ZonedToUTC follows RFC 5545: a wall time that happens twice means the first occurrence;
+// one in the spring-forward gap is read with the offset from before the gap.
+// (time.Date alone does not guarantee which side of a transition it picks.)
+func ZonedToUTC(y int, mo time.Month, d, h, mi int, loc *time.Location) time.Time {
+	wall := time.Date(y, mo, d, h, mi, 0, 0, time.UTC)
+	offsetAt := func(t time.Time) time.Duration {
+		_, secs := t.In(loc).Zone()
+		return time.Duration(secs) * time.Second
+	}
+	before, after := offsetAt(wall.Add(-24*time.Hour)), offsetAt(wall.Add(24*time.Hour))
+	var best time.Time
+	for _, off := range []time.Duration{before, after} {
+		t := wall.Add(-off)
+		if offsetAt(t) == off && (best.IsZero() || t.Before(best)) {
+			best = t // this offset is really in force at t, so t shows the wall time
+		}
+	}
+	if best.IsZero() {
+		best = wall.Add(-before) // in the gap
+	}
+	return best
+}
+
+type Weekly struct {
+	Start   time.Time       // first date; only year, month and day are used
+	Hour    int
+	Minute  int
+	Zone    string          // IANA name, e.g. "America/New_York"
+	Count   int             // 0: no limit
+	Exdates map[string]bool // local dates, "2026-11-09"
+}
+
+// Expand returns the series' UTC instants inside [from, to).
+func (w Weekly) Expand(from, to time.Time) ([]time.Time, error) {
+	loc, err := time.LoadLocation(w.Zone)
+	if err != nil {
+		return nil, err
+	}
+	var out []time.Time
+	for i := 0; w.Count == 0 || i < w.Count; i++ { // COUNT includes excluded dates
+		day := time.Date(w.Start.Year(), w.Start.Month(), w.Start.Day()+7*i, 0, 0, 0, 0, time.UTC)
+		at := ZonedToUTC(day.Year(), day.Month(), day.Day(), w.Hour, w.Minute, loc)
+		if !at.Before(to) {
+			break
+		}
+		if !at.Before(from) && !w.Exdates[day.Format(time.DateOnly)] {
+			out = append(out, at)
+		}
+	}
+	return out, nil
+}
+```
+
+</Tab>
+</Tabs>
+
+The output shows the point of the whole section: the standup stays at 10:00 in New York, so its UTC time moves from 14:00 to 15:00 after 1 November, and a colleague in Karachi (no daylight saving) sees it move from 19:00 to 20:00.
+
+### Editing a series
+
+<Compare left="Expand on read (rules + overrides)" right="Materialise occurrences">
+<div>
+
+- One row per series; "change all" is one update.
+- Infinite series are natural.
+- Every read pays for expansion, and range queries need the `span` index to find candidate series.
+
+</div>
+<div>
+
+- One row per occurrence, so queries and free/busy are plain range scans.
+- "Change all future occurrences" rewrites many rows; open-ended series need a rolling horizon.
+- Common compromise: keep the rule as the truth and materialise a bounded window (say, a year ahead) for indexing and free/busy.
+
+</div>
+</Compare>
+
+The three edit scopes map onto the model directly. **This occurrence**: insert an override keyed by its original start. **All**: update the series row. **This and following**: end the old series the day before (set `UNTIL`) and create a new series from this occurrence with the changed fields, which is how RFC 5545 clients represent it too.
+
+## 7. Deep dives
+
+### Free/busy
+
+"When are these eight people free next week?" must not expand eight calendars on every keystroke of the scheduling dialog. Keep a **free/busy index**: per user, the merged busy intervals for the next 90 days, recomputed when one of their events changes. Answering a query is then a merge of sorted interval lists: walk all lists together, union the busy intervals, and the gaps of at least the meeting's length within working hours are the candidate slots. Free/busy exposes only times, not titles, so it can be shared more widely than the calendar itself.
+
+### Invitations
+
+The organizer's event row is the source of truth; each attendee has an `attendees` row with their RSVP, and their calendar shows the event by reference. Attendees on other calendar systems receive iCalendar invitations by email (the iTIP and iMIP standards, RFCs 5546 and 6047), and their replies update the RSVP. Edits by the organizer bump `version`, notify attendees, and invalidate their free/busy intervals.
+
+### Sync
+
+Mobile apps and desktop clients sync incrementally: they keep a sync token, ask "what changed since this token?", and get back changed and deleted events plus a new token. CalDAV (RFC 4791) is the standard protocol for this, with collection synchronization defined in RFC 6578. The server needs a per-calendar change log or a monotonically increasing change number on each row.
+
+### Reminders at the burst
+
+Only the next reminder of each series is stored, so the table stays small (about one row per user per active series). Workers claim due rows with `FOR UPDATE SKIP LOCKED`, sorted by `fire_at`, a little ahead of time; they send at the exact moment, delete the row, and insert the next occurrence's reminder. Scale workers for the half-hour peak, not the average, and pre-warm connections to the push providers before :50 and :20. Changing an event or a tzdata update deletes and recomputes its pending rows.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Event stored as UTC or fixed offset | Meetings shift by an hour at DST changes | Local time + IANA zone for anything in the future |
+| Time zone rules change | Derived UTC times are wrong | Update tzdata everywhere; recompute reminders and free/busy for affected zones |
+| Reminder worker crashes after sending | Duplicate notification | Idempotency key per (event, occurrence, user, offset), passed to the provider |
+| Half-hour reminder burst | Reminders late by minutes | Claim ahead, send on the second, size workers for the peak |
+| Two people edit the same event | Lost update | `version` column; `409` and refetch on conflict |
+| Huge or infinite range requested | Expansion runs forever | Cap ranges (for example a year) and series expansion per request |
+| Shard down | Its calendars unavailable | Replicas with failover; other shards unaffected |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Lead with the time model: "Instants that happened are UTC; events that will happen are local time plus an IANA zone, because 10:00 New York is a different UTC time in winter." Then recurrence: store RRULEs with overrides, expand on read for the requested range, index series by their lifetime with a range type, and split the series for "this and following". Finish with reminders as a bursty scheduling problem: only the next occurrence stored, claimed ahead with `SKIP LOCKED`, an idempotency key per occurrence. Mentioning that governments change time zone rules is a sign you have shipped calendar code.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A weekly 10:00 meeting in New York was stored as 14:00 UTC in October. What happens after daylight saving ends?" options={["Nothing: UTC never changes", "It appears at 09:00 New York time all winter", "It appears at 11:00 New York time all winter", "It disappears from the calendar"]} answer={1}>
+
+In winter New York is UTC−5, so 14:00 UTC is 09:00 local. Storing the wall time (10:00) with the zone name lets each occurrence be converted with the offset in force on its own date: 14:00 UTC in October, 15:00 UTC in November.
+
+</MCQ>
+
+<MCQ q="A user changes the time of &quot;this and all following&quot; occurrences of a weekly series, starting with the 5th. How is that usually stored?" options={["Override rows for every future occurrence", "End the original series before the 5th (UNTIL) and create a new series from the 5th with the new time", "Change the original series and add overrides for the first four", "Delete the series and create one-off events"]} answer={1}>
+
+Splitting the series keeps both halves as compact rules: the past keeps its old time, the future gets the new one, and open-ended series stay open-ended. Overrides for every future occurrence would be infinite for a series with no end.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why can you not store every occurrence of a recurring event as its own row?">
+
+Open-ended series have infinitely many occurrences, and even bounded ones multiply rows (a weekday standup is 260 a year). Edits to the whole series would rewrite all of them. Store the rule and overrides, and expand for the requested range, optionally materialising a bounded window for indexing.
+
+</Question>
+
+<Question q="What does RFC 5545 say about 02:30 on the day clocks jump from 02:00 to 03:00?">
+
+That local time does not exist, so it is interpreted with the UTC offset from before the gap: in New York on 8 March 2026, 02:30 becomes 07:30 UTC, which displays as 03:30 local time.
+
+</Question>
+
+<Question q="How does a week view find recurring events that started years ago?">
+
+Each event row stores `span`, the range from its first start to its last end (open-ended if it never ends), with a GiST index on `(calendar_id, span)`. The query asks for spans overlapping the week, which returns both one-off events in the week and any series alive during it; the server then expands those series for the week.
+
+</Question>
+
+<Question q="Reminders average 1,400 per second. Why size for about 50,000?">
+
+Meetings start on the hour and half hour, so most reminders fire in the minutes just before :00 and :30. If 40% of the busiest hour's 15 million reminders fall in two minutes, that is about 50,000 per second.
+
+</Question>
+
+<Question q="How do you stop a reminder being sent twice when a worker crashes?">
+
+Give each reminder a natural key (event, occurrence, user, minutes before), use it as the table's primary key and as the idempotency key at the push provider, and claim rows with `FOR UPDATE SKIP LOCKED` so two workers never take the same one.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Past instants in UTC; future events as local wall time plus an IANA zone name.
+- Store RRULEs and overrides; expand on read for the range; split the series for "this and following".
+- Follow RFC 5545 at DST edges: first of two repeated times, pre-gap offset for missing ones.
+- Index series by lifetime with a range type so a week view is one query.
+- Reminders: only the next occurrence stored, claimed ahead, idempotent, sized for the half-hour burst.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [RFC 5545: iCalendar](https://www.rfc-editor.org/rfc/rfc5545): events, RRULE, EXDATE, RECURRENCE-ID and the DST rules for local times.
+- [RFC 5546: iTIP](https://www.rfc-editor.org/rfc/rfc5546): how invitations and replies are exchanged.
+- [RFC 4791: CalDAV](https://www.rfc-editor.org/rfc/rfc4791) and [RFC 6578: collection synchronization](https://www.rfc-editor.org/rfc/rfc6578).
+- [IANA time zone database](https://www.iana.org/time-zones): the source of zone names and rules, and its update history.
+- [PostgreSQL: range types](https://www.postgresql.org/docs/current/rangetypes.html): `tstzrange`, the overlap operator and GiST indexes.
+
+</Reading>

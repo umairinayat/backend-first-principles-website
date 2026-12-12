@@ -1,0 +1,2424 @@
+[
+ {
+  "term": "A record / CNAME",
+  "definition": "DNS records pointing a name to an IP address, or to another name.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "AbortMultipartUpload",
+  "definition": "Discards a staging area and its parts.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "Abstraction",
+  "definition": "A simpler surface that hides complicated details underneath.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Acknowledgement",
+  "definition": "A worker’s signal that a task is finished.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "ACME",
+  "definition": "The protocol for automated certificate issuance.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Adaptive bitrate",
+  "definition": "Switching quality per segment based on measured speed.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "Alert fatigue",
+  "definition": "Ignoring alerts because too many fire.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "Analyzer",
+  "definition": "The pipeline that tokenises and normalises text.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "Apache Lucene",
+  "definition": "The search library underneath Elasticsearch.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "API key",
+  "definition": "A secret string identifying a program calling an API.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Application layer",
+  "definition": "The top layer, where HTTP and JSON live.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "Argon2id / bcrypt",
+  "definition": "Slow, tunable password-hashing algorithms.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Assertion",
+  "definition": "A check that fails the test when false.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "At-least-once",
+  "definition": "Never lost, possibly duplicated.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Authentication",
+  "definition": "Establishing who a subject is.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Authorization",
+  "definition": "Deciding what an authenticated subject may do.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Backend",
+  "definition": "The part of a system that runs on servers: it receives requests, applies business rules, stores and retrieves data, and sends responses.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Background task",
+  "definition": "Work done outside the request–response cycle.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "BFLA",
+  "definition": "Calling functions above your privilege level.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Binding",
+  "definition": "Extracting request data and deserializing it into native types.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Block storage",
+  "definition": "Numbered fixed-size blocks; the lowest-level storage.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "BM25",
+  "definition": "The relevance-scoring algorithm Elasticsearch uses by default.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "Boilerplate",
+  "definition": "Standard setup code copied from template to template, often without being understood.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "BOLA / IDOR",
+  "definition": "Accessing another user’s objects by changing an ID.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Bottleneck",
+  "definition": "The component limiting overall performance.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Branch coverage",
+  "definition": "Whether each direction of each decision ran.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Broker / queue",
+  "definition": "Where tasks wait (RabbitMQ, Redis, SQS).",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "Bucket",
+  "definition": "A globally named container of objects.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Business logic layer",
+  "definition": "Services, domain models and business rules.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Cache eviction",
+  "definition": "Rules for which cached items to remove when space runs out (LRU, LFU, TTL, FIFO).",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Cache hit / miss",
+  "definition": "The requested data was / was not in the cache.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "Cache stampede",
+  "definition": "Many requests recomputing the same expired value at once.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "Cache-aside",
+  "definition": "Populate the cache on a read miss.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "camelCase",
+  "definition": "Naming style such as organizationId, standard for JSON keys.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "CAP theorem",
+  "definition": "Under a network partition, choose consistency or availability.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Casting / coercion",
+  "definition": "Forcing a value from one type into another.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "Catch-all route",
+  "definition": "A final wildcard route that handles anything unmatched.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "CDN",
+  "definition": "Content delivery network: servers that cache content near users.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "cgroup",
+  "definition": "A kernel folder of limits on CPU, memory and processes.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Change-detector test",
+  "definition": "One that breaks on refactors without catching bugs.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Channel",
+  "definition": "A Go primitive for passing messages between goroutines.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Circuit breaker",
+  "definition": "A guard that stops calling a failing dependency for a while.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Claim",
+  "definition": "A piece of information inside a JWT, such as sub or iat.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Cold start",
+  "definition": "The delay when a serverless platform starts a new instance.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Complex validation",
+  "definition": "Rules involving several fields or conditions.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "Composite / covering index",
+  "definition": "An index on several columns / one containing all needed columns.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Concurrency",
+  "definition": "Handling many tasks at overlapping times, such as thousands of simultaneous requests.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "Concurrency",
+  "definition": "Structuring work so tasks can pause and resume, interleaving on shared cores.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Conditional write",
+  "definition": "A PUT that succeeds only if a precondition holds (412 otherwise).",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Configuration",
+  "definition": "Settings that control how the same code behaves.",
+  "course": "backend",
+  "href": "/backend/configuration/",
+  "source": "Ch. 17"
+ },
+ {
+  "term": "Connection draining",
+  "definition": "Refusing new connections while finishing existing ones.",
+  "course": "backend",
+  "href": "/backend/graceful-shutdown/",
+  "source": "Ch. 19"
+ },
+ {
+  "term": "Connection pool",
+  "definition": "A set of reusable open database connections kept by a server.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Constant-time comparison",
+  "definition": "Comparison whose duration reveals nothing about where values differ.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Constraint violation",
+  "definition": "An operation that breaks a database rule (unique, foreign key…).",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Content negotiation",
+  "definition": "Client and server agreeing on format, language and encoding through headers.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Content-addressed key",
+  "definition": "A key derived from a hash of the content.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "Context switch",
+  "definition": "Saving one thread’s state and restoring another’s.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Contract test",
+  "definition": "A test that your wrapper matches the real provider.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Contract testing",
+  "definition": "Checking a real server’s responses against the description.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "Correlation ID",
+  "definition": "An ID that links all log lines of one request.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "CORS",
+  "definition": "The browser policy and headers controlling which origins may read responses from a server.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "CORS",
+  "definition": "The browser mechanism that lets servers permit cross-origin requests.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "CPU-bound",
+  "definition": "Limited by computation.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Crash-only design",
+  "definition": "Software whose crash path is its shutdown path.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Credential stuffing",
+  "definition": "Trying leaked email–password pairs on other sites.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Cron",
+  "definition": "A schedule for recurring jobs.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "CRUD",
+  "definition": "Create, Read, Update, Delete: the four basic data operations.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "CSP",
+  "definition": "A header restricting what a page may load and run.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "CSRF",
+  "definition": "Tricking a browser into sending authenticated requests.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "CTE",
+  "definition": "Common table expression: a named temporary result inside a query.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Custom action",
+  "definition": "A non-CRUD operation, exposed as POST /resource/:id/action.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Custom error type",
+  "definition": "An error class carrying a status, code and details.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Cyclomatic complexity",
+  "definition": "One plus the number of decision points.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Data access layer",
+  "definition": "Repositories that query and modify the database.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Data integrity",
+  "definition": "Keeping stored data correct and consistent.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "DBMS",
+  "definition": "Database management system.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "DDoS",
+  "definition": "Distributed denial of service: flooding a system from many machines.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Dead-letter queue",
+  "definition": "Where tasks go after their final failed attempt.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "Deadlock",
+  "definition": "Operations waiting on each other in a circle.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Defence in depth",
+  "definition": "Several independent layers of protection.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Deliberate practice",
+  "definition": "Focused practice on a specific skill just beyond your ability, with feedback.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "Delivery",
+  "definition": "One attempt to send an event.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Dependency injection",
+  "definition": "Passing dependencies in rather than creating them.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Deploy",
+  "definition": "One running instance of the codebase.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Deprecation",
+  "definition": "Announcing that a version will be removed, and giving clients time to migrate.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Deserialization",
+  "definition": "Turning received data back into the language’s native structures.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Deserialization",
+  "definition": "Converting data from the common format into the language’s native types.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "Design-first",
+  "definition": "Writing the contract before the code.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "DNS",
+  "definition": "The system that translates domain names into IP addresses.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Document",
+  "definition": "One JSON record in Elasticsearch.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "DORA metrics",
+  "definition": "Lead time, deploy frequency, change failure rate, recovery time.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Drift",
+  "definition": "Real infrastructure diverging from its code.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Driver",
+  "definition": "A library that lets a program talk to a database over its protocol.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Dynamic route",
+  "definition": "A route containing parameters, e.g. /api/users/:id.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "EC2 instance",
+  "definition": "A virtual machine rented from Amazon Web Services.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Ecosystem",
+  "definition": "A language with its tools, package registry, libraries and community.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Edge computing",
+  "definition": "Running logic on CDN nodes near users.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Edge server / PoP",
+  "definition": "A CDN server / a location housing several of them.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "Egress",
+  "definition": "Data leaving a provider, which is billed.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "ELK stack",
+  "definition": "Elasticsearch, Logstash and Kibana, for logs.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "Environment variable",
+  "definition": "A named value provided by the operating system to a process.",
+  "course": "backend",
+  "href": "/backend/configuration/",
+  "source": "Ch. 17"
+ },
+ {
+  "term": "epoll / kqueue",
+  "definition": "OS facilities to watch many connections efficiently.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Erasure coding",
+  "definition": "Data plus parity shards; any k of n rebuild the object.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Error boundary",
+  "definition": "The point where an error stops propagating.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Error budget",
+  "definition": "The failure an SLO allows, spent deliberately.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "ETag",
+  "definition": "An identifier (often a hash) for a specific version of a resource.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "ETag",
+  "definition": "A fingerprint of an object’s current version.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Event log",
+  "definition": "A provider’s ordered record of changes, readable by API.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Event loop",
+  "definition": "A loop running callbacks when I/O completes, usually on one thread.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Eviction policy",
+  "definition": "The rule for removing items when the cache is full.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "Exponential backoff",
+  "definition": "Retrying with waits that double each time.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "Fail fast",
+  "definition": "Stopping immediately on a detectable problem instead of failing later.",
+  "course": "backend",
+  "href": "/backend/configuration/",
+  "source": "Ch. 17"
+ },
+ {
+  "term": "Fault tolerance",
+  "definition": "Continuing to work, perhaps in a reduced way, when parts fail.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Fault-tolerant",
+  "definition": "Able to keep working, perhaps in a reduced way, when parts of the system fail.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Feature flag",
+  "definition": "A setting that turns a feature on or off, possibly for some users only.",
+  "course": "backend",
+  "href": "/backend/configuration/",
+  "source": "Ch. 17"
+ },
+ {
+  "term": "Field boosting",
+  "definition": "Weighting matches in some fields more than others.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "Firewall / security group",
+  "definition": "Rules deciding which traffic may reach a machine; AWS calls them security groups.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "First principles",
+  "definition": "The most basic, universal truths of a subject, from which everything else can be reasoned.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "Flaky test",
+  "definition": "One that passes and fails on the same code.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Foreign key",
+  "definition": "A column referencing another table’s primary key.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Framework",
+  "definition": "A structure that calls your code at the right moments (for example Express or Gin).",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Full-text search",
+  "definition": "Searching natural-language text by meaning-bearing terms, with ranking.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "Fuzzy search",
+  "definition": "Matching terms within a small edit distance, for typos.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "GitOps",
+  "definition": "Desired state in Git, pulled and enforced by an in-cluster agent.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Global error handler",
+  "definition": "The last middleware, turning any error into a structured response.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Global error handler",
+  "definition": "The last middleware, turning any error into a consistent response.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Goroutine",
+  "definition": "A lightweight thread managed by the Go runtime.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Grace period",
+  "definition": "How long a process may take to stop before being killed.",
+  "course": "backend",
+  "href": "/backend/graceful-shutdown/",
+  "source": "Ch. 19"
+ },
+ {
+  "term": "Graceful degradation",
+  "definition": "Reducing functionality instead of failing completely.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Graceful shutdown",
+  "definition": "Stopping a server without cutting off requests or leaving resources open.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Graceful shutdown",
+  "definition": "Stopping a process after finishing work and cleaning up.",
+  "course": "backend",
+  "href": "/backend/graceful-shutdown/",
+  "source": "Ch. 19"
+ },
+ {
+  "term": "Handler",
+  "definition": "The function that runs for a matched route.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Handler / controller",
+  "definition": "The function that handles a route’s HTTP concerns.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Hash",
+  "definition": "A fixed-length, irreversible fingerprint of some input.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "HATEOAS",
+  "definition": "Hypermedia as the engine of application state: responses link to possible next actions.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Head-of-line blocking",
+  "definition": "One slow or lost packet holding up everything queued behind it.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Header",
+  "definition": "A key–value pair of metadata on a request or response.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Headroom",
+  "definition": "Spare capacity kept for spikes.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Health check",
+  "definition": "An endpoint that reports whether a service is working.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Health check",
+  "definition": "A test request deciding whether an instance stays in rotation.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Hermetic test",
+  "definition": "One that brings and tears down its own environment.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "HLS / DASH",
+  "definition": "Segmented streaming formats with a manifest.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "HMAC",
+  "definition": "A keyed hash proving a message came from a secret holder.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Hot partition",
+  "definition": "One index partition overloaded by similar keys.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "HttpOnly cookie",
+  "definition": "A cookie JavaScript cannot read.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Hydration",
+  "definition": "Attaching JavaScript behaviour to HTML the browser has already received.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "I/O-bound",
+  "definition": "Limited by waiting on external resources.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Idempotent",
+  "definition": "Repeating the request has the same effect as doing it once.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Idempotent receiver",
+  "definition": "One whose side effects happen once however often an event arrives.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Idempotent task",
+  "definition": "A task that can safely run more than once.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "Image digest",
+  "definition": "The hash of an image’s manifest: its identity.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Immutable infrastructure",
+  "definition": "Servers replaced, never modified after starting.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "In-flight request",
+  "definition": "A request already being processed.",
+  "course": "backend",
+  "href": "/backend/graceful-shutdown/",
+  "source": "Ch. 19"
+ },
+ {
+  "term": "Index",
+  "definition": "An ordered lookup structure that speeds up reads.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Index (Elasticsearch)",
+  "definition": "A collection of documents, like a table.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "Injection",
+  "definition": "Input interpreted as code by another system.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Instrumentation",
+  "definition": "Adding measurements to code.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "Invalidation",
+  "definition": "Removing or updating cached data that has become stale.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "Inverted index",
+  "definition": "A map from each term to the documents (and positions) containing it.",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "IP address",
+  "definition": "The numeric address of a machine on a network.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Jitter",
+  "definition": "Random spread added to retry times.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "JSON",
+  "definition": "JavaScript Object Notation: a human-readable text format.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "JWT",
+  "definition": "A signed, self-contained token: header, payload and signature.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Language-agnostic",
+  "definition": "Not tied to any one programming language.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Latency",
+  "definition": "How long a single operation or request takes to complete.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "Latency",
+  "definition": "Time for one request, from start to finish.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Least privilege",
+  "definition": "Giving each person or system only the access it needs.",
+  "course": "backend",
+  "href": "/backend/configuration/",
+  "source": "Ch. 17"
+ },
+ {
+  "term": "Library",
+  "definition": "A collection of functions your code calls when it needs them.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Lifecycle rule",
+  "definition": "A bucket rule that expires or moves objects automatically.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Lifecycle rule",
+  "definition": "Automatic expiry or transition of objects or incomplete uploads.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "Load balancer",
+  "definition": "A middleman distributing requests across instances.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "localhost",
+  "definition": "The machine itself, as seen from programs running on it.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Lock file",
+  "definition": "Exact versions of all dependencies, including transitive ones.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Log",
+  "definition": "A recorded event with metadata.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "Log drain",
+  "definition": "A backing service receiving the log stream.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Logic error",
+  "definition": "Code that runs but produces wrong results.",
+  "course": "backend",
+  "href": "/backend/error-handling/",
+  "source": "Ch. 16"
+ },
+ {
+  "term": "Maintainability",
+  "definition": "How easily people can understand, fix and change a system over time.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Mapping",
+  "definition": "The declared type of each field (text, keyword…).",
+  "course": "backend",
+  "href": "/backend/full-text-search/",
+  "source": "Ch. 15"
+ },
+ {
+  "term": "Media type",
+  "definition": "The Content-Type of a body, mapped to its schema.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "Mental map",
+  "definition": "Your internal picture of how a codebase is organised and how its parts connect.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "Metric",
+  "definition": "A numeric measurement tracked over time.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "MFA",
+  "definition": "Multi-factor authentication: combining know, have and are.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Middleware",
+  "definition": "Functions that run in sequence around a request, each passing control to the next.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Middleware",
+  "definition": "A function in the request pipeline receiving request, response and next.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Migration",
+  "definition": "A versioned, repeatable change to a database’s structure.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Migration",
+  "definition": "A versioned, ordered schema change with up and down parts.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Mock server",
+  "definition": "A fake server answering from documented examples.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "Monolith / microservices",
+  "definition": "One deployable unit / many independently deployed services.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "MPA / SPA",
+  "definition": "Multi-page application / single-page application.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Multipart",
+  "definition": "A request body split into parts separated by a boundary; used for file uploads.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Multipart upload",
+  "definition": "Uploading an object as independent parts, then assembling them.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "Multiplexing",
+  "definition": "Sending many requests and responses at once over one connection.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Mutation score",
+  "definition": "The percentage of deliberately broken versions the tests catch.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Mutex",
+  "definition": "A lock allowing only one thread into a critical section.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "MVP",
+  "definition": "Minimum viable product: the smallest usable version of a product.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "N+1 problem",
+  "definition": "One query for a list plus one query per item.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Namespace",
+  "definition": "A kernel feature giving processes their own view of a resource.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Nested route",
+  "definition": "A route expressing a relationship, e.g. /users/123/posts/456.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "next()",
+  "definition": "Passes control to the next middleware, router or handler.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Normalisation",
+  "definition": "Putting data in a standard form, such as a lower-case email.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "OAS / OAD / OAI",
+  "definition": "The specification / your description file / the organisation.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "OAuth 2.0",
+  "definition": "A framework for delegated, limited access using tokens.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Object",
+  "definition": "Key, bytes, system metadata and user metadata, stored immutably.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Observability",
+  "definition": "Understanding a system’s internal state from its logs, metrics and traces.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Observability",
+  "definition": "Being able to infer internal state from external outputs.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "OCI",
+  "definition": "The standard for images, runtimes and registries.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "OIDC",
+  "definition": "Short-lived, claim-scoped credentials instead of stored secrets.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "OpenID Connect",
+  "definition": "An identity layer on OAuth 2.0 that adds the ID token.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "OpenTelemetry",
+  "definition": "An open standard and toolkit for instrumentation.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "Operation",
+  "definition": "One method on one path, with its inputs and outputs.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "operationId",
+  "definition": "A unique name per operation, used as a generated function name.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "Origin",
+  "definition": "The scheme, host and port a page was loaded from.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Origin server",
+  "definition": "The server holding the original content.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "ORM",
+  "definition": "Object-relational mapper: a library that maps database tables to objects in code.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "OSI model",
+  "definition": "A seven-layer model of how data moves across networks.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "Outbox",
+  "definition": "A table, written in the same transaction, recording events to send.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "OverlayFS",
+  "definition": "Read-only layers plus a writable layer, shown as one file system.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Pagination",
+  "definition": "Returning a large list in pages, with metadata to fetch the rest.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Pagination",
+  "definition": "Returning list results in pages, with metadata.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Parallelism",
+  "definition": "Executing several instructions at the same instant on several cores.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Parameterized query",
+  "definition": "A query with value slots filled safely by the driver.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Parameterized query",
+  "definition": "A query with separate value slots, never concatenated.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Parse",
+  "definition": "Read a serialized string and build native data structures from it.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "Part size",
+  "definition": "Bytes per part: your retry granularity.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "Password spraying",
+  "definition": "Trying one common password across many accounts.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Path item",
+  "definition": "Everything possible at one URL, one entry per method.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "Path parameter",
+  "definition": "A variable segment of the path identifying a resource.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Percentile (p99)",
+  "definition": "The value below which 99% of measurements fall.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "Percentile (P99)",
+  "definition": "The latency 99% of requests stay under.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Persistence",
+  "definition": "Data surviving after the program stops.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "PgBouncer",
+  "definition": "An external connection pooler for Postgres.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Pod",
+  "definition": "One or more containers scheduled together on one node.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Port",
+  "definition": "A number identifying which program on a machine should receive incoming traffic.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "POSIX",
+  "definition": "The standard describing rich file-system operations.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "PostgreSQL",
+  "definition": "A popular open-source relational database.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Postmortem",
+  "definition": "A blameless write-up of an incident and its prevention.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Pre-signed POST",
+  "definition": "A signed policy plus form fields, with conditions enforced by storage.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Pre-signed URL",
+  "definition": "A URL carrying an HMAC signature granting one scoped operation.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Prefix / delimiter",
+  "definition": "How listings simulate folders.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-1/",
+  "source": "Ch. 24"
+ },
+ {
+  "term": "Preflight",
+  "definition": "The OPTIONS request a browser sends to ask permission before a non-simple cross-origin request.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Presentation layer",
+  "definition": "Routing, middleware, validation and handlers: the layer dealing with incoming and outgoing data.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Primary / replica",
+  "definition": "The writable database / read-only copies.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Primary key",
+  "definition": "A unique, non-null identifier for a row.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Process formation",
+  "definition": "The process types and counts an app runs.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Process manager",
+  "definition": "A tool that keeps programs running and restarts them (for example PM2).",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Procfile",
+  "definition": "A file declaring process types and their commands.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Producer",
+  "definition": "The code that creates and enqueues tasks.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "Production",
+  "definition": "The live environment that real users depend on.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Production-grade",
+  "definition": "Built to production standards: secure, reliable, observable, tested and maintainable.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Profiler / flame graph",
+  "definition": "A tool measuring where time goes / its visualisation.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Protobuf",
+  "definition": "Protocol Buffers: a compact binary format with a shared schema.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "Query parameter",
+  "definition": "A key–value pair after ? in the URL, describing how to return results.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "QUIC",
+  "definition": "A modern transport over UDP, used by HTTP/3.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Race condition",
+  "definition": "A bug where the result depends on the timing of concurrent operations.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Rainbow table",
+  "definition": "Precomputed hashes of common passwords.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Range request",
+  "definition": "Asking for specific bytes; answered with 206 Partial Content.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "Rate limiting",
+  "definition": "Capping how many requests a client can make in a period.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "RBAC",
+  "definition": "Role-based access control: permissions granted through roles.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Readiness / liveness probe",
+  "definition": "Should it get traffic? / Is it stuck?",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Recursive resolver",
+  "definition": "The DNS server that chases an answer on your behalf.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "Redis / Kafka / MongoDB",
+  "definition": "An in-memory key-value store / an event-streaming platform / a document database.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "Referential integrity",
+  "definition": "Rules keeping foreign keys valid (RESTRICT, CASCADE, SET NULL…).",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Regression",
+  "definition": "A fixed bug that comes back.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Release",
+  "definition": "A build combined with one deploy’s config; immutable.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Replay attack",
+  "definition": "Resending a captured, genuinely signed message.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Replication lag",
+  "definition": "The delay before a write reaches a replica.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Repository",
+  "definition": "Code that builds and runs database queries.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Repository pattern",
+  "definition": "Keeping all database access in one layer, behind functions the rest of the code calls.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "Representation",
+  "definition": "A format a resource is expressed in, such as JSON or HTML.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Request context",
+  "definition": "Request-scoped state passed through the layers for one request’s lifetime.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Request context",
+  "definition": "Key–value state scoped to one request.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Request ID",
+  "definition": "A unique ID per request, used in logs and tracing.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Resource",
+  "definition": "A thing an API exposes, such as books or users.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Resource",
+  "definition": "A noun the API exposes, such as books or organizations.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Resource handle",
+  "definition": "The URL and credentials for a backing service.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "REST",
+  "definition": "Representational State Transfer: the web’s architectural style, named by Roy Fielding.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Reverse proxy",
+  "definition": "A server in front of other servers that forwards, redirects and manages traffic centrally (for example Nginx).",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Rotation",
+  "definition": "Replacing secrets periodically.",
+  "course": "backend",
+  "href": "/backend/configuration/",
+  "source": "Ch. 17"
+ },
+ {
+  "term": "Route",
+  "definition": "The path part of a request that, with the method, selects a handler.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Route group",
+  "definition": "Routes sharing a prefix and middleware.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Runtime",
+  "definition": "The program that executes your code and gives it access to the machine (for example Node.js).",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Salt",
+  "definition": "Random data added to a password before hashing, unique per user.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Salt",
+  "definition": "Random per-user data hashed with the password.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ },
+ {
+  "term": "Sandbox",
+  "definition": "An isolated environment that limits what code may access.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Sane defaults",
+  "definition": "Sensible values used when the client omits optional parameters.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Scalability",
+  "definition": "A system’s ability to handle growing load by adding resources.",
+  "course": "backend",
+  "href": "/backend/walk-the-path/",
+  "source": "Ch. 1"
+ },
+ {
+  "term": "Schema",
+  "definition": "A declaration of expected fields, types and rules.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "Schema",
+  "definition": "The structure of tables, columns, types and constraints.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Schema object",
+  "definition": "A JSON Schema description of data.",
+  "course": "backend",
+  "href": "/backend/openapi/",
+  "source": "Ch. 28"
+ },
+ {
+  "term": "Secrets manager",
+  "definition": "A service that stores and serves secrets securely (Vault, Parameter Store…).",
+  "course": "backend",
+  "href": "/backend/configuration/",
+  "source": "Ch. 17"
+ },
+ {
+  "term": "Seeding",
+  "definition": "Inserting test data into a development database.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Semantic validation",
+  "definition": "Checking that a value makes sense, such as an age range.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "Serialization",
+  "definition": "Turning in-memory data into a format that can be sent or stored (e.g. JSON).",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "Serialization",
+  "definition": "Converting in-memory data into a common format for transmission or storage.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "Server",
+  "definition": "A computer or program that listens for requests and serves content or accepts data.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "Service",
+  "definition": "HTTP-free business logic and orchestration.",
+  "course": "backend",
+  "href": "/backend/controllers-services-repositories/",
+  "source": "Ch. 10"
+ },
+ {
+  "term": "Service discovery",
+  "definition": "How components find each other in a deployment.",
+  "course": "backend",
+  "href": "/backend/graceful-shutdown/",
+  "source": "Ch. 19"
+ },
+ {
+  "term": "Session",
+  "definition": "Server-side state for a logged-in user, found by a session ID.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "Shard key",
+  "definition": "The rule deciding which shard holds a row.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Sharding",
+  "definition": "Splitting a table’s rows across database instances.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "SIGKILL",
+  "definition": "Immediate termination; cannot be handled.",
+  "course": "backend",
+  "href": "/backend/graceful-shutdown/",
+  "source": "Ch. 19"
+ },
+ {
+  "term": "Signal",
+  "definition": "A message from the operating system to a process (IPC).",
+  "course": "backend",
+  "href": "/backend/graceful-shutdown/",
+  "source": "Ch. 19"
+ },
+ {
+  "term": "SIGTERM / SIGINT",
+  "definition": "Polite requests to stop; can be handled.",
+  "course": "backend",
+  "href": "/backend/graceful-shutdown/",
+  "source": "Ch. 19"
+ },
+ {
+  "term": "Slug",
+  "definition": "A human-readable, URL-safe identifier, such as harry-potter.",
+  "course": "backend",
+  "href": "/backend/rest-api-design/",
+  "source": "Ch. 11"
+ },
+ {
+  "term": "Snowflake server",
+  "definition": "A hand-built, unreproducible machine.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Software erosion",
+  "definition": "Decay without code changes, through environmental drift.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "SSL/TLS certificate",
+  "definition": "Proof of a site’s identity that makes HTTPS encryption possible.",
+  "course": "backend",
+  "href": "/backend/what-is-a-backend/",
+  "source": "Ch. 2"
+ },
+ {
+  "term": "SSRF",
+  "definition": "Tricking a server into requesting internal addresses.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Stateless",
+  "definition": "The server keeps no memory between requests; each request is self-contained.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Stateless server",
+  "definition": "One whose results don’t depend on which instance served the request.",
+  "course": "backend",
+  "href": "/backend/scaling-part-2/",
+  "source": "Ch. 22"
+ },
+ {
+  "term": "Static route",
+  "definition": "A route with no variable parts, e.g. /api/books.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Sticky session",
+  "definition": "Routing a user to the same instance; a violation of factor VI.",
+  "course": "backend",
+  "href": "/backend/twelve-factor-app/",
+  "source": "Ch. 27"
+ },
+ {
+  "term": "Struct",
+  "definition": "A typed record in languages like Rust and Go.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "Structured log",
+  "definition": "A log entry in a machine-parseable format such as JSON.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "Syntactic validation",
+  "definition": "Checking structure, such as email or date format.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "Syntax fatigue",
+  "definition": "Exhaustion from learning a language’s syntax without knowing how to apply it to real problems.",
+  "course": "backend",
+  "href": "/backend/why-first-principles/",
+  "source": "Ch. 3"
+ },
+ {
+  "term": "Task queue",
+  "definition": "A system that hands slow work to background workers.",
+  "course": "backend",
+  "href": "/backend/roadmap/",
+  "source": "Ch. 4"
+ },
+ {
+  "term": "TCP / UDP",
+  "definition": "Transport protocols: TCP is reliable and connection-based; UDP is connectionless.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "TDD",
+  "definition": "Red, green, refactor: tests before code.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Terraform state",
+  "definition": "The mapping from code blocks to real cloud resources.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "Test double",
+  "definition": "A stand-in for a dependency: dummy, stub, spy, mock or fake.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Test runner",
+  "definition": "Finds tests, runs them, reports results.",
+  "course": "backend",
+  "href": "/backend/testing/",
+  "source": "Ch. 26"
+ },
+ {
+  "term": "Thread",
+  "definition": "An OS-managed unit of execution with its own stack.",
+  "course": "backend",
+  "href": "/backend/concurrency/",
+  "source": "Ch. 23"
+ },
+ {
+  "term": "Throughput",
+  "definition": "Requests handled per unit of time (RPS).",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Timing attack",
+  "definition": "Inferring secrets from differences in response time.",
+  "course": "backend",
+  "href": "/backend/authentication-and-authorization/",
+  "source": "Ch. 8"
+ },
+ {
+  "term": "TLS",
+  "definition": "The encryption protocol behind HTTPS; the successor to SSL.",
+  "course": "backend",
+  "href": "/backend/http/",
+  "source": "Ch. 5"
+ },
+ {
+  "term": "Trace / span",
+  "definition": "A request’s journey / one unit of work within it.",
+  "course": "backend",
+  "href": "/backend/observability/",
+  "source": "Ch. 18"
+ },
+ {
+  "term": "Transaction",
+  "definition": "Statements that succeed or fail together (ACID).",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Transformation",
+  "definition": "Converting incoming data into the form the server needs.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "Trigger",
+  "definition": "An action the database runs automatically on a condition.",
+  "course": "backend",
+  "href": "/backend/databases-postgres/",
+  "source": "Ch. 12"
+ },
+ {
+  "term": "Trunk-based development",
+  "definition": "Short-lived branches merged into main; releases from main.",
+  "course": "backend",
+  "href": "/backend/devops/",
+  "source": "Ch. 30"
+ },
+ {
+  "term": "TTL",
+  "definition": "Time to live: how long a cached item stays valid.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "Tunnel",
+  "definition": "A public HTTPS address forwarding to a local port.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Type validation",
+  "definition": "Checking data types, including each array element.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "Upload ID",
+  "definition": "The identifier of a multipart staging area.",
+  "course": "backend",
+  "href": "/backend/object-storage-part-2/",
+  "source": "Ch. 25"
+ },
+ {
+  "term": "Utilization",
+  "definition": "The share of capacity in use.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Validation",
+  "definition": "Checking that incoming data meets the expected rules.",
+  "course": "backend",
+  "href": "/backend/validation-and-transformation/",
+  "source": "Ch. 9"
+ },
+ {
+  "term": "Versioning",
+  "definition": "Running multiple versions of an API side by side, e.g. /v1 and /v2.",
+  "course": "backend",
+  "href": "/backend/routing/",
+  "source": "Ch. 6"
+ },
+ {
+  "term": "Vertical / horizontal scaling",
+  "definition": "A bigger machine / more machines.",
+  "course": "backend",
+  "href": "/backend/scaling-part-1/",
+  "source": "Ch. 21"
+ },
+ {
+  "term": "Visibility timeout",
+  "definition": "How long a task stays hidden while one worker handles it.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "Volatile memory",
+  "definition": "Memory that loses its contents when power is lost (RAM).",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "Webhook",
+  "definition": "An HTTP POST from a provider to a consumer’s URL when an event happens.",
+  "course": "backend",
+  "href": "/backend/webhooks/",
+  "source": "Ch. 29"
+ },
+ {
+  "term": "Worker / consumer",
+  "definition": "A separate process that dequeues and runs tasks.",
+  "course": "backend",
+  "href": "/backend/task-queues/",
+  "source": "Ch. 14"
+ },
+ {
+  "term": "Write-through",
+  "definition": "Update the cache on every write.",
+  "course": "backend",
+  "href": "/backend/caching/",
+  "source": "Ch. 13"
+ },
+ {
+  "term": "XML / YAML",
+  "definition": "Other text-based formats; XML uses tags, YAML uses indentation.",
+  "course": "backend",
+  "href": "/backend/serialization/",
+  "source": "Ch. 7"
+ },
+ {
+  "term": "XSS",
+  "definition": "Running attacker JavaScript in a victim’s browser on your site.",
+  "course": "backend",
+  "href": "/backend/security/",
+  "source": "Ch. 20"
+ }
+]

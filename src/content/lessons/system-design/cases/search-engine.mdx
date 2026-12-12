@@ -1,0 +1,595 @@
+---
+title: "Web Search Engine (Google Search)"
+kind: case
+number: 44
+level: hard
+module: cases-hard
+summary: "Crawl the web, build an inverted index, and answer 100,000 queries a second in a few hundred milliseconds: document-partitioned shards, BM25 scoring with global statistics, scatter-gather with deadlines and hedged requests to tame the tail, multi-stage ranking and an offline pipeline that swaps in new index segments."
+---
+
+A search engine is two systems joined by an index. The **offline** system crawls billions of pages, cleans them, and builds an inverted index: for every word, the list of documents that contain it. The **online** system takes a query, asks a thousand index shards at once for their best matches, merges what comes back, re-ranks the best few hundred with expensive signals and returns ten blue links with snippets, all in a few hundred milliseconds. The interesting problems are in the joint: how to split the index, how to make scores from different shards comparable, and how to stop one slow shard out of a thousand from making every query slow.
+
+<Outcomes>
+
+- Explain the inverted index and score documents with BM25, and know why IDF must use collection-wide statistics.
+- Choose between document-partitioned and term-partitioned shards, and size the fan-out.
+- Compute why tail latency dominates at high fan-out, and apply deadlines, hedged requests and partial results.
+- Design multi-stage ranking: a cheap score on every shard, an expensive model on a few hundred candidates.
+- Describe the indexing pipeline from crawl to an atomic swap of new index segments.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Crawl and index public web pages; keep popular and news pages fresh.
+- Answer keyword queries with ranked results, titles and snippets.
+- Spelling correction ("did you mean") and query suggestions.
+- Pagination of results.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Results in **under 300 ms** at the 99th percentile, most of it budgeted for the backend.
+- An index of **tens of billions** of pages.
+- **100,000 queries per second** at peak.
+- Degrade gracefully: slightly worse results beat an error page.
+
+</div>
+</Columns>
+
+Out of scope: ads, images and video search, personalisation, and the crawler's internals (see the [web crawler](/system-design/cases/web-crawler/) case). Query suggestions are their own design (see [autocomplete](/system-design/cases/autocomplete/)).
+
+## 2. Estimates
+
+Two assumptions: an index of **50 billion pages** with about **10 KB of text** each after stripping HTML, and **100,000 queries per second** at peak.
+
+```text title="Back of the envelope"
+Text         50 B pages × 10 KB                   = 500 TB of text
+Index        compressed postings ≈ 1/3 of text    ≈ 170 TB (an assumption: measure it on real data)
+Shards       50 M documents per shard             = 1,000 shards of ≈ 170 GB each
+Fan-out      100,000 queries/s × 1,000 shards     = 100 M shard lookups/s
+Replicas     at 1,000 lookups/s per replica       = 100 replicas of every shard
+Machines     1,000 shards × 100 replicas          = 100,000 index servers, before any result cache
+Recrawl      50 B pages every 30 days             ≈ 19,000 pages/s × 100 KB of HTML ≈ 15 Gbit/s
+```
+
+The conclusions:
+
+1. **Every query costs a thousand lookups.** With document-partitioned shards, each query visits every shard, so capacity is shards × replicas. Anything that avoids work (a result cache for popular queries, early termination inside each shard) pays off a thousand times over.
+2. **The slowest shard sets the latency.** A query is only as fast as the last of its 1,000 answers. Section 7 shows how bad that gets and what to do about it.
+3. **Building and serving are separate.** Indexing is a huge batch job; serving is a latency-critical read path. They meet only when a finished index segment is copied to the serving machines and swapped in.
+
+## 3. API
+
+The public surface is tiny: a query in, a page of results out.
+
+```wire http label="GET https://search.example/v1/search?q=system+desgin" dir="client → server" title="A query (with a typo)"
+GET /v1/search?q=system+desgin&count=10 HTTP/1.1  # The query string carries the query
+Host: search.example  # Served from the nearest region
+Accept: application/json  # Browsers get HTML; apps get JSON
+Accept-Language: en-GB  # Influences spelling and ranking
+```
+
+```wire http label="Response" dir="server → client" title="200 OK: corrected query, ranked results, a cursor"
+HTTP/1.1 200 OK  # Results, even if partial
+Content-Type: application/json  # How to read the body
+Cache-Control: private, max-age=60  # The browser may reuse it briefly; shared caches may not
+Content-Length: 197  # ^
+  # Empty line: headers end
+{"query":"system design","corrected":true,"results":[{"url":"https://example.com/sd-guide","title":"System design interview guide","snippet":"…caching, sharding and replication…"}],"next":"c2"}  # 197 bytes (each … is 3 bytes)
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/search?q=&count=&cursor=` | Ranked results | `200` (possibly from fewer than all shards) | `400` empty or oversized query, `429` too many requests |
+| `GET /v1/suggest?q=` | Query completions | `200` | `400` |
+| Internal `ShardSearch(terms, k, deadline)` | One shard's top k | a list of `(doc, score)` | deadline exceeded: the aggregator moves on |
+
+Note what is **not** an error: if 3 of 1,000 shards miss the deadline, the user still gets `200` with results from the other 997. A page missing a few deep results is invisible; an error page is not.
+
+## 4. Data model
+
+An **inverted index** maps each term to its **postings list**, the documents that contain it, sorted by document ID:
+
+```text title="Inside one shard (numbers illustrative)"
+Term dictionary   sorted, mostly in memory
+  design          df 1,204,331   → postings at byte offset 0x3F2A10
+  interview       df   210,877   → postings at byte offset 0x41C0F8
+
+Postings for "interview"
+  doc IDs         17, 230, 231, 4012, …
+  stored as gaps  17, 213, 1, 3781, …    small numbers compress well (variable-length bytes)
+  per document    term frequency, and word positions for phrase queries and snippets
+```
+
+Sorted doc IDs make the core operation cheap: intersecting two lists is a merge of two sorted streams. Storing the **gaps** between IDs instead of the IDs keeps the numbers small, and small numbers compress to one or two bytes.
+
+Alongside the index, a document store holds what the results page needs. In practice it is a large key-value store keyed by document ID; as SQL it would be:
+
+```sql title="documents: the doc store, keyed like the index"
+CREATE TABLE documents (
+  doc_id     bigint      PRIMARY KEY,   -- dense within a shard: shard = doc_id / 50,000,000
+  url        text        NOT NULL UNIQUE,
+  title      text,
+  body_text  text,                      -- cleaned text, used to build snippets at query time
+  lang       char(2),
+  fetched_at timestamptz,
+  quality    real,                      -- static score computed offline (link analysis, spam signals)
+  simhash    bigint                     -- fingerprint for near-duplicate detection
+);
+```
+
+The key choice is that the index and the document store are **partitioned the same way**, by document ID. A shard can score a document using its static quality signal without a network call, and the snippet for document 4012 comes from the store partition that sits beside that shard.
+
+<Compare left="Partition by document" right="Partition by term">
+<div>
+
+Each shard holds a complete small index over its own 50 M documents.
+
+- Every query goes to **every** shard: large fan-out.
+- Shards are independent: adding documents or shards is easy, and a lost shard just loses a slice of results.
+- Load is even, because every query does a little work everywhere.
+
+</div>
+<div>
+
+Each shard holds the full postings for some terms (all of "design", all of "interview").
+
+- A query touches only the shards for its terms: small fan-out.
+- A multi-word query must ship long postings lists between machines to intersect them.
+- Popular terms make hot shards, and a lost shard loses a word entirely.
+
+</div>
+</Compare>
+
+Web-scale engines generally partition by document, and that is what we build. The fan-out cost is real, but it is the cost of a simple, robust system that degrades gracefully.
+
+## 5. Architecture
+
+```arch title="Web search: an offline pipeline builds the index, an online tree serves it"
+direction down
+user: User [browser]
+fe: Front end [gateway] (spelling, rewriting)
+cache: Result cache [cache] (popular queries)
+root: Root aggregator [service] (merge, re-rank)
+leaf: Index shards × 1,000 [search] (replicated, BM25 top k)
+docs: Doc store [db] (titles, snippets)
+crawl: Crawler [worker] (fetch, parse, dedupe)
+build: Index builder [worker] (offline batch)
+user -> fe {main}
+fe -> cache
+fe -> root {main}
+root -> leaf: scatter {main}
+root -> docs: top 10
+crawl -> build
+build ~> leaf: new segments
+```
+
+The **front end** normalises the query, corrects spelling and checks the **result cache**: query popularity is extremely skewed, so a modest cache answers a large share of traffic without touching the index. On a miss, the **root aggregator** fans out to all shards. With a thousand leaves, real systems add a middle tier: the root talks to a few dozen mid-level aggregators, each of which talks to a few dozen shards, so no single machine handles a thousand connections per query. Each **index shard** is replicated many times for throughput, and a load balancer picks one replica per shard per query.
+
+Press Play to follow a query:
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,190,"client"],["fe","Query front end",250,190,"lb"],["qc","Result cache",250,50,"cache"],["ag","Aggregator",450,190,"svc"],["s1","Index shard 1",660,70,"db"],["s2","Index shard 2",660,190,"db"],["s3","Index shard N",660,310,"db"],["doc","Doc store (snippets)",450,330,"db"]],"scenarios":[{"name":"Query","steps":[["u","fe","\"system design\"","Spell-check and rewrite the query."],["fe","qc","cached?","Popular queries are cached."],["fe","ag","scatter",""],["ag","s1","top-k for terms","Every shard scores its own documents (BM25 + signals) in parallel."],["ag","s2","top-k",""],["ag","s3","top-k","Slow shards are hedged or skipped at a deadline (tail at scale)."],["ag","doc","snippets for top 10","Merge, re-rank with ML, then fetch snippets."],["ag","u","results","","ok"]]}]}} />
+
+### One query, step by step
+
+```sequence title="One query: scatter to every shard, gather, re-rank, fetch snippets"
+F: Front end [gateway]
+A: Root aggregator [service]
+S: Index shards [search] (1,000)
+D: Doc store [db]
+F -> A: system design (respelled)
+note over A: Deadline: 150 ms
+par to every shard at once
+A -> S: top k for [system, design]
+S --> A: k hits each, with scores
+end
+note over A: Merge, ML re-rank the best 1,000
+A -> D: titles + snippets for top 10
+D --> A: 10 snippets
+A --> F: results {ok}
+```
+
+Snippets come **last**, and only for the ten results that will be shown. Building a snippet means finding the passage that best matches the query in the document's text, which is far too expensive to do for every candidate.
+
+## 6. The inverted index and BM25
+
+Each shard answers one question: which of my documents best match these terms? The classic answer is **BM25**, which scores a document as a sum over the query terms. For each term:
+
+- **IDF** (inverse document frequency) rewards rare terms. "interview" appears in fewer documents than "design", so matching it says more.
+- **Term frequency** rewards repetition, with diminishing returns controlled by `k1` (typically 1.2): the tenth "design" adds much less than the second.
+- **Length normalisation** discounts long documents, controlled by `b` (typically 0.75): a 5,000-word page mentioning "design" once is less about design than a 50-word abstract that does.
+
+There is one distributed-systems trap. IDF depends on how many documents contain the term, and each shard only sees its own documents. If shards used local counts, a term that happens to be rare on shard 17 would inflate shard 17's scores, and the merged ranking would be wrong. So the **document frequencies are collection-wide**: computed when the index is built (they change slowly) and shipped to every shard.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="bm25.js"
+const tokenize = (text) => text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+
+// One shard: an inverted index over its own slice of the documents.
+export class Shard {
+  postings = new Map();   // term -> [[docId, termFrequency], …], in docId order
+  lengths = new Map();    // docId -> number of tokens
+
+  add(docId, text) {
+    const tokens = tokenize(text), tf = new Map();
+    for (const t of tokens) tf.set(t, (tf.get(t) ?? 0) + 1);
+    for (const [t, n] of tf) {
+      if (!this.postings.has(t)) this.postings.set(t, []);
+      this.postings.get(t).push([docId, n]);
+    }
+    this.lengths.set(docId, tokens.length);
+  }
+
+  // BM25. g holds collection-wide statistics, so scores from different shards are comparable.
+  search(terms, g, k, k1 = 1.2, b = 0.75) {
+    const scores = new Map();
+    for (const t of terms) {
+      const df = g.df.get(t) ?? 0;
+      const idf = Math.log(1 + (g.docs - df + 0.5) / (df + 0.5));      // rare terms weigh more
+      for (const [doc, tf] of this.postings.get(t) ?? []) {
+        const len = this.lengths.get(doc) / g.avgLen;                   // long documents are discounted
+        const part = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * len));   // repeats help, with diminishing returns
+        scores.set(doc, (scores.get(doc) ?? 0) + idf * part);
+      }
+    }
+    return [...scores].map(([doc, score]) => ({ doc, score })).sort((x, y) => y.score - x.score).slice(0, k);
+  }
+}
+
+// Computed when the index is built (document frequencies change slowly), then shipped to every shard.
+export function globalStats(shards) {
+  const df = new Map();
+  let docs = 0, tokens = 0;
+  for (const s of shards) {
+    docs += s.lengths.size;
+    for (const n of s.lengths.values()) tokens += n;
+    for (const [t, list] of s.postings) df.set(t, (df.get(t) ?? 0) + list.length);
+  }
+  return { docs, avgLen: tokens / docs, df };
+}
+
+// The aggregator: scatter the query to every shard, gather each shard's top k, merge.
+export function search(shards, g, query, k = 3) {
+  const terms = [...new Set(tokenize(query))];
+  const partial = shards.map((s) => s.search(terms, g, k));            // in production: parallel RPCs with a deadline
+  return partial.flat().sort((x, y) => y.score - x.score).slice(0, k)
+    .map(({ doc, score }) => ({ doc, score: +score.toFixed(3) }));
+}
+
+const docs = [
+  'System design interview guide: caching, sharding and replication',
+  'A recipe for sourdough bread',
+  'Design patterns in object oriented programming',
+  'Sharding a database: a system design deep dive',
+  'Interview tips for new graduates',
+  'The design of everyday things',
+];
+const shards = [new Shard(), new Shard()];
+docs.forEach((text, id) => shards[id % 2].add(id, text));                // documents spread across shards
+const g = globalStats(shards);
+search(shards, g, 'system design interview');
+// [ { doc: 0, score: 2.23 }, { doc: 3, score: 1.312 }, { doc: 4, score: 1.116 } ]
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="bm25.py"
+import math, re
+from collections import Counter
+
+def tokenize(text):
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+# One shard: an inverted index over its own slice of the documents.
+class Shard:
+    def __init__(self):
+        self.postings = {}   # term -> [(doc_id, term_frequency), …], in doc_id order
+        self.lengths = {}    # doc_id -> number of tokens
+
+    def add(self, doc_id, text):
+        tokens = tokenize(text)
+        for term, n in Counter(tokens).items():
+            self.postings.setdefault(term, []).append((doc_id, n))
+        self.lengths[doc_id] = len(tokens)
+
+    # BM25. g holds collection-wide statistics, so scores from different shards are comparable.
+    def search(self, terms, g, k, k1=1.2, b=0.75):
+        scores = Counter()
+        for t in terms:
+            df = g["df"].get(t, 0)
+            idf = math.log(1 + (g["docs"] - df + 0.5) / (df + 0.5))       # rare terms weigh more
+            for doc, tf in self.postings.get(t, []):
+                length = self.lengths[doc] / g["avg_len"]                  # long documents are discounted
+                scores[doc] += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * length))
+        return scores.most_common(k)
+
+# Computed when the index is built (document frequencies change slowly), then shipped to every shard.
+def global_stats(shards):
+    df, docs, tokens = Counter(), 0, 0
+    for s in shards:
+        docs += len(s.lengths)
+        tokens += sum(s.lengths.values())
+        for term, plist in s.postings.items():
+            df[term] += len(plist)
+    return {"docs": docs, "avg_len": tokens / docs, "df": df}
+
+# The aggregator: scatter the query to every shard, gather each shard's top k, merge.
+def search(shards, g, query, k=3):
+    terms = set(tokenize(query))
+    partial = [hit for s in shards for hit in s.search(terms, g, k)]   # in production: parallel RPCs with a deadline
+    return [(doc, round(score, 3)) for doc, score in sorted(partial, key=lambda h: -h[1])[:k]]
+
+
+docs = [
+    "System design interview guide: caching, sharding and replication",
+    "A recipe for sourdough bread",
+    "Design patterns in object oriented programming",
+    "Sharding a database: a system design deep dive",
+    "Interview tips for new graduates",
+    "The design of everyday things",
+]
+shards = [Shard(), Shard()]
+for doc_id, text in enumerate(docs):
+    shards[doc_id % 2].add(doc_id, text)            # documents spread across shards
+g = global_stats(shards)
+search(shards, g, "system design interview")        # [(0, 2.23), (3, 1.312), (4, 1.116)]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="bm25.go"
+package search
+
+import (
+	"math"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+var word = regexp.MustCompile(`[a-z0-9]+`)
+
+func tokenize(text string) []string { return word.FindAllString(strings.ToLower(text), -1) }
+
+type posting struct{ doc, tf int }
+
+type Hit struct {
+	Doc   int
+	Score float64
+}
+
+// One shard: an inverted index over its own slice of the documents.
+type Shard struct {
+	postings map[string][]posting // term -> postings, in doc ID order
+	lengths  map[int]int          // doc ID -> number of tokens
+}
+
+func NewShard() *Shard { return &Shard{postings: map[string][]posting{}, lengths: map[int]int{}} }
+
+func (s *Shard) Add(doc int, text string) {
+	tokens := tokenize(text)
+	tf := map[string]int{}
+	for _, t := range tokens {
+		tf[t]++
+	}
+	for t, n := range tf {
+		s.postings[t] = append(s.postings[t], posting{doc, n})
+	}
+	s.lengths[doc] = len(tokens)
+}
+
+// Collection-wide statistics: computed when the index is built, shipped to every shard.
+type Stats struct {
+	Docs   int
+	AvgLen float64
+	DF     map[string]int
+}
+
+func GlobalStats(shards []*Shard) Stats {
+	st := Stats{DF: map[string]int{}}
+	tokens := 0
+	for _, s := range shards {
+		st.Docs += len(s.lengths)
+		for _, n := range s.lengths {
+			tokens += n
+		}
+		for t, list := range s.postings {
+			st.DF[t] += len(list)
+		}
+	}
+	st.AvgLen = float64(tokens) / float64(st.Docs)
+	return st
+}
+
+// BM25 over this shard's documents, using global statistics so scores compare across shards.
+func (s *Shard) Search(terms []string, g Stats, k int) []Hit {
+	const k1, b = 1.2, 0.75
+	scores := map[int]float64{}
+	for _, t := range terms {
+		df := float64(g.DF[t])
+		idf := math.Log(1 + (float64(g.Docs)-df+0.5)/(df+0.5)) // rare terms weigh more
+		for _, p := range s.postings[t] {
+			tf := float64(p.tf)
+			length := float64(s.lengths[p.doc]) / g.AvgLen // long documents are discounted
+			scores[p.doc] += idf * tf * (k1 + 1) / (tf + k1*(1-b+b*length))
+		}
+	}
+	hits := make([]Hit, 0, len(scores))
+	for d, sc := range scores {
+		hits = append(hits, Hit{d, sc})
+	}
+	return topK(hits, k)
+}
+
+func topK(hits []Hit, k int) []Hit {
+	sort.Slice(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+	return hits[:min(k, len(hits))]
+}
+
+// The aggregator: scatter to every shard in parallel, gather each top k, merge.
+// In production each call is an RPC with a deadline, and late shards are left out.
+func Search(shards []*Shard, g Stats, query string, k int) []Hit {
+	seen := map[string]bool{}
+	var terms []string
+	for _, t := range tokenize(query) {
+		if !seen[t] {
+			seen[t] = true
+			terms = append(terms, t)
+		}
+	}
+	results := make(chan []Hit, len(shards))
+	for _, s := range shards {
+		go func() { results <- s.Search(terms, g, k) }() // Go 1.22+: s is per iteration
+	}
+	var all []Hit
+	for range shards {
+		all = append(all, <-results...)
+	}
+	return topK(all, k)
+}
+```
+
+</Tab>
+</Tabs>
+
+Look at the result. Document 4, "Interview tips for new graduates", beats two documents that contain "design", because "interview" appears in only 2 of 6 documents while "design" appears in 4. That is IDF at work. Document 0 contains all three query words and wins clearly. Each shard returned only its own top 3, and the merge still produced the correct global top 3: a document outside a shard's local top k cannot be in the global top k, which is why scatter-gather of top-k lists is exact.
+
+Real shards add three things this sketch leaves out. They **skip** most of each postings list (WAND or block-max techniques stop scoring documents that cannot reach the current top k). They add **static quality** (link analysis, spam scores) to the text score. And they enforce a **deadline**, returning whatever they have when time runs out.
+
+## 7. Deep dives
+
+### The tail at scale
+
+Suppose each shard answers quickly 99% of the time and slowly 1% of the time (a garbage collection pause, a busy disk, a noisy neighbour). A query waits for the slowest of its shards, so the chance that it waits for at least one slow shard is `1 − 0.99^N`:
+
+```chart bar unit="%" title="Chance a query waits for at least one slow shard (each shard slow 1% of the time)"
+1 shard: 1
+10 shards: 9.6
+100 shards: 63.4 {warn}
+1,000 shards: 99.996 {err}
+```
+
+With 1,000 shards, essentially **every** query hits a slow shard. A one-in-a-hundred hiccup on a single machine becomes the typical experience. Jeff Dean and Luiz André Barroso's paper "The Tail at Scale" describes the standard remedies:
+
+- **Deadlines and partial results.** The aggregator waits until its budget is spent, then ranks what it has. Missing a few shards' deep candidates rarely changes the top ten.
+- **Hedged requests.** If a shard has not answered by, say, its 95th-percentile latency, send the same request to another replica and take whichever answers first. This costs only a few percent of extra load, because only the slowest few percent of requests are duplicated.
+- **Tied requests.** Send to two replicas at once, and let the one that starts the work tell the other to cancel.
+- **Replicas everywhere.** Many replicas per shard are needed for throughput anyway; they also give hedging somewhere to go.
+
+### Multi-stage ranking
+
+Scoring has a budget, and the trick is to spend it where it matters:
+
+1. **On every shard**: BM25 plus static quality, with skipping, over millions of postings. Cheap per document. Returns the shard's top few hundred.
+2. **At the root**: merge to about a thousand candidates and run a **learned ranking model** over many features (term proximity, freshness, click signals, anchor text, language match). Expensive per document, affordable for a thousand.
+3. **Final touches** on the top results: removing near-duplicates, diversifying sites, building snippets.
+
+The same funnel shape (cheap recall over everything, expensive precision over a few) reappears in [TikTok's feed](/system-design/cases/tiktok/) and in [vector search](/system-design/cases/vector-database/).
+
+### The indexing pipeline
+
+The offline side is a sequence of batch stages: the **crawler** fetches pages politely, **parsing** extracts text, links and language, **deduplication** drops near-identical pages using a fingerprint such as SimHash, **link analysis** computes static quality scores over the whole link graph, and the **indexer** inverts the documents into postings, sorted and compressed, shard by shard. The output is a set of **immutable index segments**. Serving machines download a new segment in the background, warm it, and switch to it atomically; the old one is dropped once in-flight queries finish. Nothing is ever updated in place, which keeps the serving path simple and the files compact.
+
+A full rebuild takes days, which is far too slow for news. So a second, much smaller **fresh index** covers recently changed and newly discovered pages, rebuilt every few minutes (the [real-time search](/system-design/cases/twitter-search/) case shows how to build one), and the aggregator queries both and merges.
+
+### Understanding the query
+
+Before any shard is called, the front end rewrites the query: spelling correction (learned from query logs: people who typed "desgin" and then immediately searched "design"), synonyms and stemming (so "designs" matches "design"), and detecting phrases and intent. Each rewrite is cheap compared with the fan-out it controls, and a better query saves a thousand shards from useless work.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A few shards are slow | Every query would wait for them | Deadlines with partial results, hedged requests to another replica |
+| A whole shard's replicas are down | Results from that slice of the web disappear | Serve without it (results are slightly worse, not wrong); re-replicate from stored segments |
+| A bad index build (corrupt segment, ranking bug) | Broken results everywhere | Canary the new segments on a few replicas, compare quality metrics, keep the old segments for rollback |
+| A query of death (crashes or stalls shards) | Cascading failures across the fleet | Send new queries to a few shards first; blocklist query patterns that crash them |
+| Traffic spike on a news event | Cache misses for brand-new queries | Short-TTL result cache, fresh index, shed optional work (fewer candidates re-ranked) |
+| Spam pages | Polluted results | Spam signals in static quality, link-graph analysis, demotion at re-ranking |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the offline pipeline from the online path, then go deep on the online path: "Document-partitioned shards, so every query fans out to all of them; each returns its top k by BM25 with global IDF; the root merges, re-ranks the best thousand with a learned model, and fetches snippets for ten." Then do the tail arithmetic out loud, `1 − 0.99^1000`, and explain deadlines and hedged requests. Interviewers listen for why IDF must be global, why snippets come last, and how a new index is swapped in without downtime.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Each of 1,000 shards is slow 1% of the time, independently. Roughly what fraction of queries wait for at least one slow shard?" options={["1%", "10%", "63%", "Almost all of them"]} answer={3}>
+
+The probability that all 1,000 shards are fast is 0.99^1000, about 0.004%, so about 99.996% of queries hit at least one slow shard. That is why fan-out systems need deadlines and hedged requests: a rare per-machine event becomes the common case per query.
+
+</MCQ>
+
+<MCQ q="Shards compute BM25 using only their own document counts for IDF. What goes wrong?" options={["Nothing: IDF is a local property", "Scores from different shards are not comparable, so the merged ranking is wrong", "Queries become slower", "The index takes more memory"]} answer={1}>
+
+IDF measures how rare a term is in the whole collection. A term that happens to be rare on one shard would get a high local IDF there, inflating that shard's scores relative to the others. Collection-wide document frequencies, computed at build time and shipped to every shard, keep the scores on one scale.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does merging each shard's top k give the correct global top k?">
+
+Shards hold disjoint documents, and scores use the same global statistics. A document that is not in its own shard's top k has at least k better documents on that shard alone, so it cannot be in the global top k. Merging the per-shard lists therefore loses nothing.
+
+</Question>
+
+<Question q="Why are postings lists sorted by document ID and stored as gaps?">
+
+Sorted lists can be intersected in one merge pass, and long stretches can be skipped. The gaps between consecutive IDs are much smaller numbers than the IDs themselves, and small numbers compress to one or two bytes with variable-length encoding, so the index is smaller and more of it fits in memory.
+
+</Question>
+
+<Question q="What is a hedged request, and why does it cost little extra load?">
+
+If a replica has not answered within about the 95th-percentile latency, the aggregator sends the same request to a second replica and uses whichever answer arrives first. Only the slowest few percent of requests are ever duplicated, so the extra load is a few percent, while the tail latency drops sharply.
+
+</Question>
+
+<Question q="Why are snippets built only after re-ranking?">
+
+A snippet requires reading the document's text and finding the best matching passage. Doing that for thousands of candidates per query would cost far more than scoring them. Only the ten results that are actually shown need snippets.
+
+</Question>
+
+<Question q="How does a new index reach the serving machines without downtime?">
+
+The pipeline writes immutable segments. Serving replicas download them in the background, load and warm them, then switch atomically from old to new; in-flight queries finish on the old segments, which are then deleted. New segments go to a few canary replicas first so a bad build can be caught and rolled back.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Offline: crawl, parse, dedupe, rank links, invert into immutable segments. Online: scatter, gather, re-rank, snippet.
+- Partition by document: every query hits every shard, so capacity is shards × replicas and caching pays a thousandfold.
+- BM25 rewards rare terms and repetition, and discounts long documents; IDF must be collection-wide.
+- At 1,000 shards, a 1% slow shard means almost every query is slow: deadlines, partial results, hedged requests.
+- Spend ranking effort in stages: cheap on millions, expensive on a thousand, snippets for ten.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Introduction to Information Retrieval](https://nlp.stanford.edu/IR-book/): Manning, Raghavan and Schütze's free textbook on inverted indexes, compression and ranking.
+- [The Anatomy of a Large-Scale Hypertextual Web Search Engine](http://infolab.stanford.edu/~backrub/google.html): Brin and Page's original description of Google's architecture and PageRank.
+- [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/): Dean and Barroso on why fan-out amplifies tail latency, and the techniques that tame it.
+- [Lucene BM25Similarity](https://lucene.apache.org/core/9_0_0/core/org/apache/lucene/search/similarities/BM25Similarity.html): the BM25 implementation used by Elasticsearch and OpenSearch.
+
+</Reading>

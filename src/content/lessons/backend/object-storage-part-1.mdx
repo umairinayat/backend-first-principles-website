@@ -1,0 +1,865 @@
+---
+title: "Object Storage, Part One:"
+subtitle: "Where Files Really Belong"
+kind: chapter
+number: 24
+module: storage-and-testing
+summary: "In which a profile-picture feature exposes six problems with saving files to disk (and a few with the database), we compare block, file and object storage, look inside S3’s data and metadata planes, design object keys properly, stop silent overwrites with conditional writes, and learn the production way to upload: pre-signed URLs and POST policies, a two-phase flow, cleanup and CORS, with code for Node.js, Python and Go."
+epigraph:
+  quote: "Almost every time you go for infinite scale, you give up mutability."
+  cite: "the lesson object storage teaches"
+legacyId: 24
+---
+
+<Outcomes>
+
+- Explain why uploaded files belong neither on the app server’s disk nor in the database.
+- Compare block, file and object storage, and say exactly what a bucket, a key and an object are.
+- Design object keys that avoid collisions, hot prefixes and needless authorization lookups.
+- Explain how S3 stays durable (erasure coding) and consistent (strong read-after-write since December 2020), and why durability is not backup.
+- Use conditional writes so an upload can never silently overwrite another.
+- Build direct-to-bucket uploads with pre-signed URLs and POST policies, a two-phase flow, cleanup rules and CORS.
+
+</Outcomes>
+
+## The Requirement
+
+Your backend has everything from the earlier chapters: authentication, a database, handlers, services, repositories. Now a very practical requirement arrives: **users need to upload files**. We’ll start simply, with a **profile picture**.
+
+## The Naive Approach
+
+The obvious design: the browser sends the file as **multipart form data**; the backend extracts it and **saves it to the server’s local disk** (an ext4 file system, say); then it **records the path in the database**, so the next request can find the file and send it back. Intuitive. And wrong, in ways that can break **one second later**.
+
+Start with size. Profile pictures are small: **300 KB to 10 MB** (a mirrorless camera might produce 15–20 MB). Then the product adds **videos**, from a few megabytes to several **gigabytes**. A user uploads a **4 GB video** to an instance with **4 GB of RAM**, and your framework helpfully reads **the whole file into memory**. **Out of memory**; the container is killed. It restarts automatically, which is good, but **every file stored on it is gone**, because container file systems are **ephemeral**. And since last month you have run **three instances**, so files survive only on whichever instance received them: about **one in three** profile-picture requests now returns **404**.
+
+The wrong assumption is that **a file is something your application owns**. Files are data of a completely **different shape** from the JSON your server handles 95% of the time: different **access patterns**, different **costs**. They need a different storage system: **object storage**.
+
+## Six Problems with Local Files
+
+1. **The disk is ephemeral.** With Docker or Kubernetes, a PaaS (**Railway**, **Render**) or serverless (**Vercel**, **Netlify**), your app runs in a **container**, whose file system lives only as long as the container. Every **deployment** builds a new container from the latest image and kills the old one, and the image doesn’t contain your users’ files. **Every deploy wipes them.** A **persistent volume** survives restarts, but still fails the next two problems.
+2. **Horizontal scaling.** Three instances behind a round-robin load balancer: the upload lands on instance 1, and the next request goes to instance 3, which answers **404**. The chance of hitting the right instance is about **1 in N**. Local files break **statelessness** ([Chapter 22](/backend/scaling-part-2/)).
+3. **Fixed disk size.** Servers scale out; disks only grow **vertically**, usually with **downtime**, up to a provider’s **maximum**. And user files are the **fastest-growing data** in almost any app: **1,000 users × 100 MB = 100 GB a month**, forever, because people delete far less than they upload.
+4. **Durability.** One server, one disk, and disks **die**. **Availability** asks: can I reach the data **right now**? **Durability** asks: does it still **exist anywhere**? You recover from an availability problem by **waiting**. You **can’t** wait out a durability problem: the data is gone. The only cure is **replication**, plus **checksums** and **background repair**: a whole engineering field you don’t want to build alongside your to-do app.
+5. **Downloads tie up your server.** Serving a **50 MB** file to a phone at **2 megabits a second** takes about **3.5 minutes**, during which a worker does nothing but **copy bytes slowly**. Your server becomes an **expensive, slow CDN**.
+6. **No transactions between files and rows.** Write the file, then insert the row: if the insert fails, an **orphan file** costs money forever. Insert the row first: if the write fails, the row points to **nothing**, and fetching it errors. Two systems can’t guarantee **both succeed or both fail**. Object storage doesn’t make this disappear, but it makes it **solvable**, as we’ll see.
+
+## What About the Database?
+
+The next idea people try: put the bytes **in the database**, a `bytea` column in Postgres or a `BLOB` in MySQL. It does solve problems 1, 2 and 6: every instance sees the file, and the file and its row commit in one transaction. But it moves the pain somewhere more expensive.
+
+- **Every copy of the database carries every byte.** Replicas, backups and restores grow with your users’ videos, and a restore that took ten minutes now takes hours.
+- **The database’s memory fills with files.** Postgres caches the pages it reads; streaming a 200 MB video through it pushes out the hot rows and indexes your queries need.
+- **Every download holds a database connection** and an app-server worker for its whole duration. Connections are one of the scarcest resources you have ([Chapter 21](/backend/scaling-part-1/)).
+- **It costs more per gigabyte.** Fast disks attached to a database cost several times what object storage does, and every replica multiplies it. Postgres also caps a single `bytea` value at **1 GB**.
+
+Keep in the database what databases are good at: **which files exist, who owns them, their names and their status**. Keep the **bytes** somewhere built for bytes.
+
+<Ornament />
+
+## Three Kinds of Storage
+
+```stack title="Three kinds of storage"
+Block | numbered blocks, microseconds | EBS, local SSDs: under Postgres
+File | paths, seek, rename, locks | ext4, NFS, EFS
+Object | PUT, GET, DELETE, LIST over HTTP | S3, R2, GCS, MinIO {accent}
+```
+
+### Block storage
+
+A raw array of **fixed-size blocks** (typically **512 bytes or 4 KB**), each with a **number**. That is the entire interface: read or write block number nine million. **No files, names or folders.** It is what an **SSD** is, and what **Amazon EBS** (Elastic Block Store) offers. It is the **lowest-level and fastest** option, with latency in **microseconds**, which is why **Postgres** and **MySQL** sit on block storage. The trade-offs: too **primitive** to build apps on directly, and a block device normally attaches to **one machine** at a time (EBS has a Multi-Attach option for some volume types, but then the machines need a cluster-aware file system to avoid corrupting each other’s writes).
+
+### File storage
+
+A **file system** (ext4, Btrfs, NTFS) builds an abstraction on top of blocks: **directories, files, paths, permissions, inodes**. Its interface is rich: open, close, **seek** to byte N, **overwrite exactly four bytes** mid-file, **rename** a folder instantly and **atomically**, **lock**, **append**. These are **POSIX semantics** (POSIX is the standard describing such operations).
+
+That convenience needs **coordination**. **Atomic rename** must succeed fully or not at all. **Partial writes** must be invisible: editors like VS Code write to a **temporary file** and swap it in, so a reader sees the old version or the new one, never half of each. **Locks** let several processes share a log file. Such coordination **doesn’t scale** across networks, data centres and continents; network file systems (**NFS**, and managed versions such as **Amazon EFS**) exist, with their own trade-offs.
+
+### Object storage
+
+Object storage starts from the opposite question. Not "how rich can the interface be?" but **"what is the absolute minimum we can get away with?"** The answer lets it scale to **exabytes**: planet scale.
+
+## Object Storage’s Tiny Interface
+
+The whole interface is **four operations**: **PUT** an object by name, **GET** it, **DELETE** it, and **LIST** names. (There are helpers too: **HEAD** reads only the metadata, **COPY** duplicates an object inside the store, and multipart uploads, which are next chapter’s subject.) What you give up:
+
+- **No in-place modification**: no update, append, seek or partial write. To change one byte of a **1 GB** object, download it, change it, and upload all of it again. Objects are **immutable**; they are only **replaced**. (That is why we say "object," not "file.")
+- **No real directories**, just **prefixes** that imitate them.
+- **No rename**: copy to the new name, then delete the old, at the cost of the full object size.
+- **No locking.**
+- **Latency** of **tens to a couple of hundred milliseconds**: every operation is an **HTTP request** to a data centre. (AWS quotes roughly 100–200 ms for small objects on S3.)
+
+What you get in return: no modification means **nothing to coordinate**, so a whole class of distributed-systems problems disappears. No hierarchy means **no tree** to lock or rebalance. Every operation is a **self-contained HTTP request**, so **any of ten thousand servers** can serve it: **unlimited horizontal scaling**, **practically infinite capacity** (never provision, never resize), **eleven nines** of durability on S3, and objects **addressable directly over HTTP**, so browsers, video players and mobile apps can talk to storage **without your servers in the middle**.
+
+<Callout kind="note" title="Note — A lesson far beyond storage">
+
+These trade-offs reappear in caching, stateless servers and immutable deployments. Almost every time you aim for **infinite scale**, you give up **mutability**. Object storage is one of the purest examples.
+
+</Callout>
+
+Everything in these chapters is about ordinary **general purpose** buckets. S3 also offers **directory buckets** (the S3 Express One Zone storage class): single-zone, lower-latency buckets that organise keys in a real directory hierarchy. They are a specialised tool for data-heavy workloads; you won’t need them for user uploads.
+
+## What an Object Is
+
+| Part | Description |
+| --- | --- |
+| Key | A string: the object’s **entire identity** |
+| Value | An array of bytes: a binary **blob** |
+| System metadata | **Size**, **last-modified** time, **content type**, **ETag** |
+| User metadata | Your own key-value pairs, e.g. `uploaded-by: <userId>`, up to **2 KB** in total |
+
+Objects live in a **bucket**, a named container one level up (not a folder). **Bucket names are globally unique** across the whole platform, so bucket plus key identifies any object. And because the interface is HTTP, you can read an object’s anatomy straight off the request that creates it:
+
+```wire http label="PUT https://uploads-prod.s3.eu-west-1.amazonaws.com/t_9f2c/u_42/7d1e9b0c.png" dir="client → S3" title="Writing an object is one HTTP request"
+PUT /t_9f2c/u_42/7d1e9b0c.png HTTP/1.1  # The path is the key
+Host: uploads-prod.s3.eu-west-1.amazonaws.com  # The bucket is in the host name
+Content-Type: image/png  # System metadata, stored and returned on every GET
+Content-Length: 48213  # ^
+x-amz-meta-uploaded-by: 42  # User metadata: any x-amz-meta-* header
+x-amz-date: 20261212T094107Z  # When the request was signed
+x-amz-content-sha256: UNSIGNED-PAYLOAD  # Hash of the body, or a promise not to sign it
+Authorization: AWS4-HMAC-SHA256 Credential=…, SignedHeaders=…, Signature=…  # Signature Version 4
+  # Empty line: the body starts
+‰PNG… 48,213 bytes of image …  # The value: raw bytes
+```
+
+S3 answers `200 OK` with an `ETag` header, the object’s fingerprint, and, since January 2023, encrypts every new object at rest by default.
+
+## The Folder Illusion
+
+In the **AWS console** you see a folder `uploads`, inside it `2026`, inside that an image. In reality there is **one object**, whose key is `uploads/2026/cat.png`. The slashes are ordinary characters, with no special meaning; they could be hyphens or `@` signs. There are no parents and no nesting: one bucket, and possibly trillions of string keys.
+
+Upload that one object with the AWS CLI, and the console **invents** two folders, while a raw listing shows **one key**. List with the **prefix** `uploads/` and the **delimiter** `/`, and the "folders" come back in a `CommonPrefixes` array:
+
+```text frame="terminal" title="aws s3api list-objects-v2 --bucket my-bucket --prefix uploads/ --delimiter /  (trimmed)"
+{
+    "CommonPrefixes": [
+        {
+            "Prefix": "uploads/2026/"
+        }
+    ],
+    "Prefix": "uploads/",
+    "Delimiter": "/",
+    "KeyCount": 1
+}
+```
+
+That is the entire folder feature: find every key starting with the prefix, cut each at the next delimiter, and report each distinct piece once. It is essentially a **GROUP BY on strings**.
+
+Two consequences. **Moving a "folder"** is slow and costly: with **40,000** objects inside it, each must be **copied** to a new key and the old one **deleted**. And **empty folders can’t exist**, since folders have no identity; some tools fake them with a **zero-byte object whose key ends in a slash**.
+
+## Designing Object Keys
+
+The key is the object’s identity, so design it deliberately; it is one of the most common real decisions in this area.
+
+### Rule 1: never use the user’s file name as the key
+
+- **Collisions.** Two users upload `resume.pdf`, and the second **silently overwrites** the first. Uploads use **PUT**, and PUT **replaces** (see [HTTP](/backend/http/)): same key, no error, no warning.
+- **Path traversal.** S3 itself treats `../` as ordinary characters, but HTTP clients **normalise** dots in URLs (so a key like `a/../b` may be requested as `b`), and any tool that later writes keys to a disk can be tricked into **escaping** the folder you intended.
+- **Strange characters**: emojis, right-to-left overrides, **null bytes**. Anything from a stranger can become a bug.
+
+**Generate the key yourself**, ideally randomly. Store the **original name** in your **database** (and perhaps in user metadata), and use it only when someone downloads the file.
+
+### Rule 2: put randomness at the front
+
+Keys like `uploads/<timestamp>/<id>` are common, but object storage **partitions its index by key prefix**. AWS documents at least **3,500 writes and 11,000 reads per second per partitioned prefix**, and S3 splits busy prefixes into more partitions **gradually**. With a timestamp first, every upload in the next hour shares a prefix and hits the **same partition**, and a sudden burst gets **503 Slow Down** errors until S3 catches up. Put **high-entropy** data early: a **UUID**, a generated ID, the first characters of a **hash**. You probably won’t hit this at small scale, but doing it right **costs nothing**.
+
+### Rule 3: make the key carry ownership
+
+My personal rule: keys like **`tenantId/userId/objectId`**. Your **authorization** check becomes a **string comparison** in middleware, before you even talk to S3, and you can write **access policies** that scope credentials to **exactly one prefix**. With flat random UUIDs, almost every authorization check needs a **database lookup**; this naming saves a network hop. If your tenant and user IDs are themselves random, this also satisfies rule 2.
+
+```text title="Keys that follow all three rules"
+t_9f2c41/u_7d03e8/01JF3Q8Z5W2N4K6M8P0R2T4V6X.png
+t_9f2c41/u_7d03e8/01JF3Q9C1B3D5F7H9K1M3P5R7T.pdf
+t_b81a77/u_0c55f2/01JF3QA4E6G8J0L2N4Q6S8U0W2.mp4
+```
+
+<Ornament />
+
+## Behind the Interface: Two Planes
+
+You PUT a **100 MB** file to **S3**. It lands on one of **thousands of stateless frontend nodes**, which **authenticates** it by recomputing its **signature** (more on signatures soon). Then the system splits the work into **two separate problems**, the core architectural idea of object storage. AWS doesn’t publish S3’s full design, so treat this as the conceptual model that S3 and its open-source cousins share:
+
+| Plane | Job | Character |
+| --- | --- | --- |
+| Data plane | Store the 100 MB of bytes so they **survive** | Huge **volume**, very **simple** operations |
+| Metadata plane | Remember that this key in this bucket maps to **those pieces in those places** | Small volume, **countless** operations; must be **strongly consistent** and **very fast** |
+
+```arch title="Inside an object store: a stateless front end, a data plane and a metadata plane"
+direction down
+c: Client [browser] (PUT 100 MB)
+fe: Front-end fleet [lb] (authenticate, check signature)
+data: Data plane [storage] (erasure-coded shards on drives)
+meta: Metadata plane [db] (bucket + key → shard locations)
+c => fe: PUT /bucket/key
+fe -> data: 1. store the shards
+fe -> meta: 2. commit the index entry
+```
+
+The order matters: bytes first, index entry second. Until the entry commits, the object doesn’t exist for anyone; once it does, everyone sees it. **Strongly consistent** means that once an upload succeeds, **anyone** reading it, even a second later, is **guaranteed** to see it. **Eventually consistent** means there is some **delay** before reads catch up. Surprisingly, the metadata plane is the **harder** problem. Storing exabytes on drives was solved decades ago; maintaining a **strongly consistent, globally distributed, sorted index** over **hundreds of trillions** of keys, with lookups in a few milliseconds, is hard even for AWS.
+
+## Durability and Erasure Coding
+
+The naive route to durability is **replication**: three copies on three machines, ideally in three **failure domains**. Simple, but storing **1 PB** of customer data needs **3 PB** of drives: **200% overhead**, which at cloud scale means billions of dollars.
+
+Instead, object stores use **erasure coding**. Split an object into, say, **14 data shards**; run a mathematical transformation (classically **Reed–Solomon**) to produce **6 parity shards**; scatter all **20** across different drives, racks, power domains and ideally buildings. The magic: **any 14 of the 20** are enough to **rebuild the whole object**, whichever 14 they are. The overhead is 20/14, about **1.43×** against 3×: roughly **half the cost**, while surviving **six simultaneous failures** instead of two. Cheaper **and** more durable. The price is **CPU** to compute parity and extra reads during recovery, a good trade since drives cost more than CPU.
+
+```chart bar unit="PB" title="Raw disk needed to store 1 PB: three copies survive 2 lost drives, 14 + 6 shards survive 6"
+Replication ×3: 3 {err}
+Erasure 14 + 6: 1.43 {ok}
+```
+
+This maths, plus fast **background repair** of lost shards, is where S3’s **"eleven nines"** of durability (99.999999999%) comes from. Roughly: store **ten million objects**, and expect to lose **one every ten thousand years**.
+
+## Durability Is Not Backup
+
+Eleven nines protects you against **drives dying**, not against **yourself**. Run DELETE on the wrong prefix, through a bug in your system or your fingers, and the storage will **very durably** delete it all; you can’t ask for it back because it was "durable." A bug that **overwrites** objects gets its corrupted version faithfully stored. Protect yourself: turn on **versioning**, so overwrites and deletes create **new versions** (a DELETE just adds a *delete marker*) instead of destroying old ones; **replicate to a second bucket**, ideally in a **different cloud account**, so one set of compromised credentials can’t reach both; and for data you must never lose, such as backups and audit logs, **S3 Object Lock** can make versions impossible to delete until a date you choose, even for the account’s administrators.
+
+## The Metadata Plane
+
+Conceptually, the metadata plane is a **huge sorted key-value index**; think of a **distributed B-tree**, mapping bucket and key to **shard locations, size, ETag and content type**. It is **partitioned by key range**, which is exactly why hot prefixes hurt.
+
+<Callout kind="warning" title="Note — Never use LIST in the request path">
+
+**LIST** (paged at **at most 1,000 keys** per request) is a **range scan** over a distributed index, far slower and costlier than a direct lookup. **Your database is the index of which files exist**; the bucket stores bytes. Calling ListObjects to answer "which files does this user have?" doesn’t scale.
+
+</Callout>
+
+The same structure explains two oddities. There is **no atomic rename**, because the key determines the **partition**, so renaming means moving index entries between partitions. And S3 can tell you an object’s **size instantly** without touching a drive, because size lives in the metadata.
+
+### Strong read-after-write consistency
+
+Historically, S3 was **eventually consistent**: upload, then GET immediately, and you might get **404**, because the read hit an index replica that hadn’t caught up. Since **December 2020**, S3 offers **strong read-after-write consistency** for every object operation: after a successful PUT or DELETE, every following GET, HEAD and LIST sees the change, in every region, at no extra cost. Blog posts and Stack Overflow answers recommending retry loops or sleeps after uploads are **outdated**. Two caveats remain: **bucket configuration** changes (policies, lifecycle rules, CORS) can take a while to apply everywhere, and other "S3-compatible" stores make their own promises.
+
+## Conditional Writes
+
+My favourite feature, and the reason behind recent excitement about building **write-ahead logs** and whole distributed systems **on S3**. For almost **twenty years**, object storage had **no compare-and-swap**: two processes PUT the same key, one silently wins, and nobody can tell which. In **2024**, S3 added **conditional writes**:
+
+- **`If-None-Match: *`** **creates the object** only if the key doesn’t exist; otherwise you get **412 Precondition Failed** instead of a silent overwrite.
+- **`If-Match: <ETag>`** replaces the object **only if it hasn’t changed since you read it**: true **compare-and-swap**.
+
+Both work on PutObject, CopyObject and CompleteMultipartUpload, and a bucket policy can even **require** them for every upload.
+
+```sequence title="Compare-and-swap with If-Match: the second writer is refused, not silently lost"
+A: Client A [server]
+S: S3 [storage]
+B: Client B [server]
+A -> S: GET state.json
+S --> A: 200 OK, ETag "v1"
+B -> S: GET state.json
+S --> B: 200 OK, ETag "v1"
+B -> S: PUT state.json
+    If-Match: "v1"
+S --> B: 200 OK, ETag "v2" {ok}
+A -> S: PUT state.json
+    If-Match: "v1"
+S --> A: 412 Precondition Failed {err}
+note over A: Re-read v2, reapply the change, retry
+```
+
+Client A reads an object and gets its **ETag** (a fingerprint). It modifies the content locally and PUTs it with `If-Match` set to that ETag. If nobody else wrote in between, S3 commits and issues a new ETag. But if client B wrote first, the ETag has changed, and A gets **412**, rather than silently erasing B’s work. That makes conditional writes a **coordination primitive**, effectively a **distributed lock**. People now build **leader election** and **write-ahead logs** on object storage, because it guarantees that **exactly one writer wins**. For us, the immediate value is that an upload can **never silently clobber** an existing object.
+
+```text frame="terminal" title="Create-only-if-absent with the AWS CLI"
+$ aws s3api put-object --bucket my-bucket \
+    --key avatars/7f3a/u42.png --body cat.png --if-none-match "*"
+{
+    "ETag": "\"9b2cf535f27731c974343645a3985328\"",
+    "ServerSideEncryption": "AES256"
+}
+
+$ aws s3api put-object --bucket my-bucket \
+    --key avatars/7f3a/u42.png --body cat.png --if-none-match "*"
+
+An error occurred (PreconditionFailed) when calling the PutObject operation: At least one of the pre-conditions you specified did not hold
+```
+
+In the SDKs it is one more parameter: `IfNoneMatch: '*'` on a `PutObjectCommand` in JavaScript, `IfNoneMatch='*'` in boto3’s `put_object`, and `IfNoneMatch: aws.String("*")` in Go’s `PutObjectInput`. Catch the `PreconditionFailed` error code.
+
+<Callout kind="note" title="Note — &quot;S3-compatible&quot; isn’t a guarantee">
+
+Many providers, such as **Cloudflare R2**, speak the S3 protocol and work with the AWS SDK. But compatibility doesn’t promise every feature: some S3-compatible stores lack conditional writes, and some were caught out when recent AWS SDKs started adding **checksums** to every upload by default (setting `AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED` turns that back off). **Check the documentation** before you rely on a feature.
+
+</Callout>
+
+<MCQ q="Two workers read the same `config.json` (ETag `&quot;v1&quot;`), change it, and both PUT it back with `If-Match: &quot;v1&quot;`. What happens?" options={["Both succeed; the later write wins", "The first to finish succeeds; the other gets 412 Precondition Failed", "Both get 409 Conflict", "S3 merges the two versions"]} answer={1}>
+
+The first write changes the ETag, so the second write’s precondition no longer holds. It is refused with **412**, and that worker must re-read and retry. Without `If-Match`, the later write would silently erase the earlier one.
+
+</MCQ>
+
+<Ornament />
+
+## Uploading Through Your Server
+
+Now, how do bytes get from a laptop into the bucket? The first architecture: the browser POSTs the file to **your API**, which forwards it to S3. The advantages are real: you see every byte, so you can **validate**, **scan** and **hash** before storing; authorization is your usual middleware; there is no **CORS** to configure. For **small files** (avatars, CSVs, small documents) it is used widely, and isn’t wrong.
+
+The hidden problem is **buffering**. Many Node.js upload middlewares can keep the **entire file in RAM** (multer’s `memoryStorage`, for example), while Go’s `ParseMultipartForm` keeps up to the limit you pass it in memory and **spills the rest to temporary files on the local disk**, which brings problem one back. A 100 MB upload buffered in memory costs 100 MB of RAM; **twenty concurrent** ones exceed a **2 GB** container and get it **OOM-killed**. And you never see it locally, with small test files, fast connections and 16 GB laptops.
+
+The fix is to **stream**: read the body in **chunks**, and pass each to the storage client (the S3 SDK’s uploader) as it arrives. Memory stays at **one small buffer** whether the file is 1 MB or 1 GB. In Go, use the **multipart reader** (`r.MultipartReader()`) directly and hand each part’s reader to the uploader. In every language, **wrap the body in a size limit** first. In my demonstration, two servers received the same **500 MB** file: the buffering one’s memory climbed by about 500 MB; the streaming one stayed **flat**, finishing in the same 6.5 seconds.
+
+Even streaming has limits: your **bandwidth** becomes the bottleneck; load balancers have **idle timeouts** (often **60 seconds**) that slow mobile uploads hit; **reverse proxies** like Nginx cap body sizes (the infamous **413 Content Too Large**, which older software still calls "Request Entity Too Large"); and **serverless functions** and API gateways impose **hard caps** of a few megabytes that can’t be raised. It works, for small files, but it isn’t production-grade for large ones.
+
+## Pre-Signed URLs
+
+The right way: let **the browser talk directly to the bucket**, so the bytes never touch your server. Two constraints: the bucket must stay **private** (public buckets are a serious risk), and you can’t hand storage credentials to a browser. So the goal is to grant **exactly one operation**, on **exactly one key**, for **the next few minutes**, **without leaking the credential**.
+
+A **pre-signed URL** is an ordinary URL whose query parameters carry the **algorithm**, the **access key ID**, a **timestamp**, an **expiry**, the list of **signed headers**, and a **signature**: an **HMAC** over a string describing the request (method, bucket, key, expiry…), computed with **your secret key**. The browser PUTs to it. S3 **rebuilds the same string**, computes the HMAC with **its own copy** of the secret, and compares. A match means authorised. Change **one character** of the key or the method, or arrive **after expiry**, and the signatures differ: **403**. The secret never leaves your server, yet the browser gains a **narrow capability**.
+
+```sequence title="A direct upload with a pre-signed URL: the bytes never touch your server"
+B: Browser [browser]
+A: API [server]
+S: Bucket [storage] (private)
+B -> A: POST /avatars/upload-url
+    {"type": "image/png"}
+note over A: Authorise, make a key, sign it
+A --> B: 200 OK {ok}
+    {"url": "https://…", "key": "…"}
+B -> S: PUT the bytes to that URL
+    Content-Type: image/png
+note over S: Recompute the HMAC, check expiry
+S --> B: 200 OK {ok}
+    ETag: "9b2cf535f27731c9…"
+```
+
+Here is what the server hands over, one query parameter per line:
+
+```wire label="https://uploads-prod.s3.eu-west-1.amazonaws.com/…" dir="server → browser" title="Anatomy of a pre-signed PUT URL"
+https://uploads-prod.s3.eu-west-1.amazonaws.com/t_9f2c/u_42/7d1e9b0c.png  # Bucket, region and key
+?X-Amz-Algorithm=AWS4-HMAC-SHA256  # Signature Version 4
+&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261212%2Feu-west-1%2Fs3%2Faws4_request  # Access key ID (public) and scope
+&X-Amz-Date=20261212T094107Z  # When it was signed
+&X-Amz-Expires=60  # Valid for 60 seconds from then
+&X-Amz-SignedHeaders=content-type%3Bhost  # The request must send exactly these headers
+&X-Amz-Signature=3f1d0c7a5b9e8d2f4a6c1e0b9d8f7a6c5e4d3b2a1f0e9d8c7b6a5f4e3d2c1b0a  # HMAC-SHA256 over the request
+```
+
+Generating it is one function call in every SDK, and it happens **locally**: no request to S3, just a computation with your secret.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/avatars.js (Express 5, AWS SDK v3)"
+import { randomUUID } from 'node:crypto';
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+
+const s3 = new S3Client({ region: 'eu-west-1' });   // credentials from the environment or IAM role
+const TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+app.post('/avatars/upload-url', async (req, res) => {
+  if (!TYPES.has(req.body.type)) return res.status(415).json({ error: 'unsupported type' });
+
+  const key = `${req.user.tenantId}/${req.user.id}/${randomUUID()}`;   // never the file name
+  const url = await getSignedUrl(
+    s3,
+    new PutObjectCommand({ Bucket: 'uploads-prod', Key: key, ContentType: req.body.type }),
+    { expiresIn: 60 },                                                // seconds
+  );
+  res.json({ url, key });
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/avatars.py (FastAPI, boto3)"
+import uuid
+
+import boto3
+from botocore.config import Config
+from fastapi import Depends, HTTPException
+from pydantic import BaseModel
+
+s3 = boto3.client("s3", region_name="eu-west-1",
+                  config=Config(signature_version="s3v4"))  # Signature Version 4
+TYPES = {"image/png", "image/jpeg", "image/webp"}
+
+
+class UploadRequest(BaseModel):
+    type: str
+
+
+@app.post("/avatars/upload-url")
+async def upload_url(body: UploadRequest, user: User = Depends(current_user)):
+    if body.type not in TYPES:
+        raise HTTPException(status_code=415, detail="unsupported type")
+
+    key = f"{user.tenant_id}/{user.id}/{uuid.uuid4()}"  # never the file name
+    url = s3.generate_presigned_url(  # local computation: no network call
+        "put_object",
+        Params={"Bucket": "uploads-prod", "Key": key, "ContentType": body.type},
+        ExpiresIn=60,  # seconds
+    )
+    return {"url": url, "key": key}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="avatars.go (net/http, AWS SDK for Go v2)"
+cfg, _ := config.LoadDefaultConfig(ctx, config.WithRegion("eu-west-1"))
+presigner := s3.NewPresignClient(s3.NewFromConfig(cfg))
+types := map[string]bool{"image/png": true, "image/jpeg": true, "image/webp": true}
+
+mux.HandleFunc("POST /avatars/upload-url", func(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Type string `json:"type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !types[body.Type] {
+		http.Error(w, "unsupported type", http.StatusUnsupportedMediaType)
+		return
+	}
+	u := currentUser(r) // from your authentication middleware
+	key := fmt.Sprintf("%s/%s/%s", u.TenantID, u.ID, uuid.NewString()) // never the file name
+
+	req, err := presigner.PresignPutObject(r.Context(), &s3.PutObjectInput{
+		Bucket:      aws.String("uploads-prod"),
+		Key:         aws.String(key),
+		ContentType: aws.String(body.Type),
+	}, s3.WithPresignExpires(time.Minute))
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"url": req.URL, "key": key})
+})
+```
+
+</Tab>
+</Tabs>
+
+The browser then sends the file with a plain `fetch(url, { method: 'PUT', body: file, headers: { 'Content-Type': file.type } })`. Because the content type was part of the signature, it must send **exactly** that value, or S3 answers `403 SignatureDoesNotMatch`.
+
+In my demo the page asks the server for a URL with a **60-second** expiry. The browser’s network panel shows a **PUT straight to the bucket’s domain**, with **no credentials**: **200**. Resend after a minute: **403**. Change one character of the key: **403**.
+
+<Callout kind="warning" title="Three things a pre-signed URL is not">
+
+- **It is not single-use.** Anyone holding it can use it as many times as they like until it expires. Treat it like a password: short expiry, HTTPS only, never logged.
+- **It can’t outlive its credentials.** A URL signed with temporary credentials (an IAM role on EC2, ECS or Lambda) dies when those credentials expire, even if you asked for seven days. Seven days is the maximum anyway.
+- **It doesn’t limit the size.** That is the next problem.
+
+</Callout>
+
+## Pre-Signed POST with a Policy
+
+A hidden bug remains: the signature covers method, bucket and key, but **not the body size**. In my demo, a URL meant for a profile picture happily accepted a **300 MB** file. The fix is a **pre-signed POST**: you sign a small JSON **policy**, and return a URL plus **form fields**. The **storage service itself** enforces the conditions:
+
+- **`content-length-range`**: a hard minimum and maximum size;
+- the **content type** must start with, say, `image/`;
+- the **key** is fixed to the one you generated (or, if you let the browser choose the file name, must start with the user’s prefix, so they can’t write elsewhere).
+
+This is the policy the SDK builds and signs for you; S3 rejects any upload that breaks a single line of it:
+
+```wire json title="The POST policy, decoded"
+{
+  "expiration": "2026-12-12T09:46:07.000Z",  # When the form stops working
+  "conditions": [
+    ["content-length-range", 1024, 5242880],  # 1 KB to 5 MiB, checked by S3
+    ["starts-with", "$Content-Type", "image/"],  # Any image type
+    {"bucket": "uploads-prod"},  # Exact matches, added by the SDK
+    {"key": "t_9f2c/u_42/7d1e9b0c.png"},  # ^
+    {"x-amz-algorithm": "AWS4-HMAC-SHA256"},  # How the policy is signed
+    {"x-amz-credential": "AKIAIOSFODNN7EXAMPLE/20261212/eu-west-1/s3/aws4_request"},  # ^
+    {"x-amz-date": "20261212T094107Z"}  # ^
+  ]
+}
+```
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="A pre-signed POST with policy conditions (AWS SDK v3)"
+import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
+
+const { url, fields } = await createPresignedPost(s3, {
+  Bucket: 'uploads-prod',
+  Key: `${tenantId}/${userId}/${randomUUID()}`,     // pinned exactly by the policy
+  Conditions: [
+    ['content-length-range', 1024, 5 * 1024 * 1024],  // 1 KB to 5 MiB
+    ['starts-with', '$Content-Type', 'image/'],
+  ],
+  Expires: 300,                                      // seconds
+});
+res.json({ url, fields });
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="A pre-signed POST with policy conditions (boto3)"
+post = s3.generate_presigned_post(
+    Bucket="uploads-prod",
+    Key=f"{user.tenant_id}/{user.id}/{uuid.uuid4()}",  # pinned exactly by the policy
+    Conditions=[
+        ["content-length-range", 1024, 5 * 1024 * 1024],  # 1 KB to 5 MiB
+        ["starts-with", "$Content-Type", "image/"],
+    ],
+    ExpiresIn=300,  # seconds
+)
+return post  # {"url": "...", "fields": {...}}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="A pre-signed POST with policy conditions (AWS SDK for Go v2)"
+post, err := presigner.PresignPostObject(r.Context(), &s3.PutObjectInput{
+	Bucket: aws.String("uploads-prod"),
+	Key:    aws.String(key), // pinned exactly by the policy
+}, func(o *s3.PresignPostOptions) {
+	o.Expires = 5 * time.Minute
+	o.Conditions = []any{
+		[]any{"content-length-range", 1024, 5 << 20}, // 1 KB to 5 MiB
+		[]any{"starts-with", "$Content-Type", "image/"},
+	}
+})
+// post.URL is where to POST; post.Values holds the form fields.
+```
+
+</Tab>
+</Tabs>
+
+The browser builds a form from those fields and posts it straight to the bucket:
+
+```js title="Uploading with the pre-signed POST, in the browser"
+const { url, fields } = await (await fetch('/avatars/upload-intent', { method: 'POST' })).json();
+
+const form = new FormData();
+for (const [name, value] of Object.entries(fields)) form.append(name, value);
+form.append('Content-Type', file.type);  // must satisfy the starts-with condition
+form.append('file', file);               // the file must be the LAST field
+
+const res = await fetch(url, { method: 'POST', body: form });  // 204 No Content on success
+// Don't set a Content-Type header yourself: the browser adds the multipart boundary.
+```
+
+Now the 300 MB file is rejected with **400 EntityTooLarge**, and nothing is stored; a **415 KB** image succeeds; and trying to write into another user’s prefix earns **403**, with S3 naming the exact condition that failed. Two client-side gotchas, both in the snippet above: append the **file field last** in the FormData, and **don’t set Content-Type** yourself on the fetch; let the browser add the multipart **boundary**.
+
+## The Two-Phase Upload
+
+If the server never sees the bytes, how does the database learn about the file? With **two phases**:
+
+1. **Intent.** The client asks the backend for an upload. The backend **authorises** it, **generates the key**, writes a **database row** with status **pending** (key and expected constraints), and returns the pre-signed POST. The database records the intent **before any bytes move**.
+2. **Upload.** The client sends the file directly to storage.
+3. **Completion.** The client calls a completion endpoint with the **upload ID** (not the key). The server sends a **HEAD** request (metadata only, essentially free) to confirm the object **exists**, its **size** is in range and its **type** is right, then flips the row from **pending** to **ready**.
+
+```sequence title="The two-phase upload: the database records the intent before any bytes move"
+autonumber
+B: Browser [browser]
+A: API [server]
+D: Postgres [db]
+S: Bucket [storage]
+B -> A: POST /uploads
+    {"type": "image/png"}
+A -> D: INSERT: pending
+A --> B: 201: id 318 + POST
+B -> S: POST fields + file
+S --> B: 204 No Content {ok}
+B -> A: POST …/318/complete
+A -> S: HEAD the key
+S --> A: 200: size, type
+A -> D: UPDATE: ready
+A --> B: 200 OK {ok}
+```
+
+The completion step is where you stop trusting the client:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/uploads.js (Express 5)"
+import { HeadObjectCommand } from '@aws-sdk/client-s3';
+
+app.post('/uploads/:id/complete', async (req, res) => {
+  const upload = await db.uploads.findPending(req.params.id, req.user.id);  // your data layer
+  if (!upload) return res.sendStatus(404);
+
+  let head;
+  try {
+    head = await s3.send(new HeadObjectCommand({ Bucket: 'uploads-prod', Key: upload.key }));
+  } catch (err) {
+    if (err.name === 'NotFound') return res.status(409).json({ error: 'file not uploaded yet' });
+    throw err;
+  }
+  if (head.ContentLength > upload.maxBytes || !head.ContentType?.startsWith('image/')) {
+    return res.status(422).json({ error: 'file does not match the upload' });
+  }
+  await db.uploads.markReady(upload.id, { size: head.ContentLength, etag: head.ETag });
+  res.json({ id: upload.id, status: 'ready' });
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/uploads.py (FastAPI)"
+import asyncio
+
+from botocore.exceptions import ClientError
+
+
+@app.post("/uploads/{upload_id}/complete")
+async def complete(upload_id: int, user: User = Depends(current_user)):
+    upload = await db.find_pending_upload(upload_id, user.id)  # your data layer
+    if upload is None:
+        raise HTTPException(status_code=404)
+
+    try:
+        # boto3 blocks, so run it in a thread instead of stalling the event loop
+        head = await asyncio.to_thread(s3.head_object, Bucket="uploads-prod", Key=upload.key)
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "404":
+            raise HTTPException(status_code=409, detail="file not uploaded yet")
+        raise
+    if head["ContentLength"] > upload.max_bytes or not head["ContentType"].startswith("image/"):
+        raise HTTPException(status_code=422, detail="file does not match the upload")
+
+    await db.mark_upload_ready(upload.id, size=head["ContentLength"], etag=head["ETag"])
+    return {"id": upload.id, "status": "ready"}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="uploads.go (net/http, AWS SDK for Go v2)"
+mux.HandleFunc("POST /uploads/{id}/complete", func(w http.ResponseWriter, r *http.Request) {
+	up, err := store.PendingUpload(r.Context(), r.PathValue("id"), currentUser(r).ID) // your data layer
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	head, err := client.HeadObject(r.Context(), &s3.HeadObjectInput{
+		Bucket: aws.String("uploads-prod"),
+		Key:    aws.String(up.Key),
+	})
+	var notFound *types.NotFound
+	if errors.As(err, &notFound) {
+		http.Error(w, "file not uploaded yet", http.StatusConflict)
+		return
+	} else if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	size := aws.ToInt64(head.ContentLength)
+	if size > up.MaxBytes || !strings.HasPrefix(aws.ToString(head.ContentType), "image/") {
+		http.Error(w, "file does not match the upload", http.StatusUnprocessableEntity)
+		return
+	}
+	store.MarkReady(r.Context(), up.ID, size, aws.ToString(head.ETag))
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"id": up.ID, "status": "ready"})
+})
+```
+
+</Tab>
+</Tabs>
+
+If the check fails, also **delete** the object and mark the row **rejected**, so a bad file doesn’t linger.
+
+Some uploads will be **abandoned**: a dropped connection, a closed tab, a client that never calls completion. Two cleanups keep the systems from drifting apart. A small **background job** ([Chapter 14](/backend/task-queues/)) finds rows still **pending** after **24 hours**, deletes their keys (deleting a key that was never uploaded is harmless) and marks the rows **expired**. And if uploads land under a `pending/` prefix that the completion step copies them out of, a **bucket lifecycle rule** on that prefix catches anything the job misses:
+
+```json title="lifecycle.json: expire anything left under pending/"
+{
+  "Rules": [
+    {
+      "ID": "expire-abandoned-uploads",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "pending/" },
+      "Expiration": { "Days": 1 }
+    }
+  ]
+}
+```
+
+Lifecycle rules run in the background, not on the minute: S3 rounds the deadline up to the next midnight UTC, and removal can lag a little after that. The [next chapter](/backend/object-storage-part-2/) uses them much more. Together, this solves problem six: **the database is the source of truth for which files exist; the bucket is the source of truth for the bytes**; whenever they disagree, a job reconciles them.
+
+## CORS for Direct Uploads
+
+A browser uploading to S3, Cloudflare R2 or Backblaze B2 makes a **cross-origin** request. The **bucket’s CORS configuration** must allow your frontend’s **origin**, allow **PUT and POST**, and **expose the ETag header** (needed for multipart uploads, next chapter):
+
+```json title="cors.json, applied with: aws s3api put-bucket-cors --bucket uploads-prod --cors-configuration file://cors.json"
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": ["https://app.example.com"],
+      "AllowedMethods": ["GET", "PUT", "POST"],
+      "AllowedHeaders": ["*"],
+      "ExposeHeaders": ["ETag"],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}
+```
+
+My rule of thumb: **if an upload works in curl or Postman but fails in the browser, it is almost certainly CORS.** (Remember from the HTTP chapter: curl doesn’t enforce CORS, browsers do.)
+
+## Going deeper: Scanning and Processing Uploads
+
+With direct uploads you give up seeing the bytes as they arrive, but not inspecting them. A common production pattern: uploads land in a **quarantine** prefix; the storage service emits an **event** (S3 Event Notifications, R2 event notifications) onto a queue; a worker **validates the real file type** by reading its first bytes (never trust the declared content type), runs a **malware scan**, strips **EXIF** location data from photos, generates **thumbnails**, and only then moves the object to its final key and marks the row **ready**. The completion endpoint can simply mark the row **processing**, and the worker finishes the job.
+
+```arch title="Processing uploads after they land: the bucket emits an event, a worker finishes the job"
+direction down
+b: Browser [browser]
+q: Quarantine prefix [storage] (pending/…)
+ev: Event queue [queue]
+w: Worker [worker] (type, malware, EXIF, thumbnails)
+f: Final prefix [storage] (t/u/id…)
+db: Postgres [db] (status: ready)
+b -> q: pre-signed POST
+q ~> ev: ObjectCreated
+ev -> w
+w -> f: copy, then delete
+w -> db: mark ready
+```
+
+<Ornament />
+
+## Looking Back
+
+<KeyPoints title="Remember">
+
+- **Local files** are ephemeral, break statelessness, can’t grow out, aren’t durable, tie up workers, and aren’t transactional. **Database BLOBs** bloat backups, replicas, memory and connections.
+- **Block** storage is fast and attached to one machine; **file** storage has rich POSIX semantics and is hard to scale; **object** storage has four operations, immutable objects, infinite capacity and an HTTP interface.
+- **Folders** are an illusion of prefix and delimiter; moving them is expensive.
+- **Keys**: generate them yourself, put randomness first, encode ownership.
+- **Internals**: a data plane (erasure coding, eleven nines) and a strongly consistent metadata plane. S3 is strongly read-after-write consistent since December 2020.
+- **Durability is not backup**: versioning, cross-account replication, Object Lock.
+- **Your database** lists files; never LIST in the request path.
+- **Conditional writes** (`If-None-Match`, `If-Match`) turn silent overwrites into 412s.
+- **Uploads**: pre-signed URLs grant one operation on one key for a few minutes; pre-signed POST adds size and type limits; two phases (pending, HEAD, ready), cleanup jobs and lifecycle rules, and CORS.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Block storage | Numbered fixed-size blocks; the lowest-level storage. |
+| POSIX | The standard describing rich file-system operations. |
+| Object | Key, bytes, system metadata and user metadata, stored immutably. |
+| Bucket | A globally named container of objects. |
+| Prefix / delimiter | How listings simulate folders. |
+| Hot partition | One index partition overloaded by similar keys. |
+| Erasure coding | Data plus parity shards; any k of n rebuild the object. |
+| Strong read-after-write consistency | After a successful write, every read sees it. |
+| Versioning | Keeping every version of an object, so overwrites and deletes can be undone. |
+| ETag | A fingerprint of an object’s current version. |
+| Conditional write | A PUT that succeeds only if a precondition holds (412 otherwise). |
+| Pre-signed URL | A URL carrying an HMAC signature granting one scoped operation. |
+| Pre-signed POST | A signed policy plus form fields, with conditions enforced by storage. |
+| Two-phase upload | Recording the intent in the database, uploading directly, then verifying and marking ready. |
+| Lifecycle rule | A bucket rule that expires or moves objects automatically. |
+
+## Check Your Understanding
+
+<MCQ q="A pre-signed PUT URL for an avatar is valid for 5 minutes. Which of these can it NOT stop?" options={["Uploading to a different key", "Using it after 5 minutes", "Uploading a 2 GB file to that key", "Sending a DELETE instead of a PUT"]} answer={2}>
+
+The signature covers the method, the bucket, the key and the expiry, so changing any of them fails with 403. It does not cover the body size: that is what a pre-signed POST’s `content-length-range` condition is for.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="List the six problems with storing uploads on the server’s disk.">
+
+Ephemeral disks, broken horizontal scaling, fixed disk size, no durability, downloads tying up workers, and no transaction between file and row.
+
+</Question>
+
+<Question q="Why not store the files in the database instead?">
+
+Every replica and backup carries every byte, files evict hot data from the database’s memory, every download holds a connection and a worker, and database storage costs more per gigabyte. Postgres also caps a `bytea` value at 1 GB. Keep the metadata in the database and the bytes in object storage.
+
+</Question>
+
+<Question q="Distinguish availability from durability.">
+
+Availability: can I reach the data now (wait it out). Durability: does it still exist anywhere (gone forever if not).
+
+</Question>
+
+<Question q="What four operations does object storage offer, and what does it give up?">
+
+PUT, GET, DELETE, LIST. It gives up in-place edits, directories, rename and locking, and has millisecond latency.
+
+</Question>
+
+<Question q="How are &quot;folders&quot; produced in a listing?">
+
+Listing by prefix and delimiter groups the next segment of matching keys into CommonPrefixes.
+
+</Question>
+
+<Question q="Give the three rules for designing keys, with a reason for each.">
+
+Never use the user’s name (collisions, traversal, strange characters); randomness first (hot partitions); encode ownership (cheap authorization and scoped policies).
+
+</Question>
+
+<Question q="Why is erasure coding cheaper and more durable than triple replication?">
+
+About 1.43× overhead instead of 3×, while surviving six failures instead of two.
+
+</Question>
+
+<Question q="What does strong read-after-write consistency guarantee, and since when does S3 offer it?">
+
+After a successful PUT or DELETE, every later GET, HEAD and LIST sees the change. S3 has offered it since December 2020, so sleeps and retry loops after uploads are unnecessary.
+
+</Question>
+
+<Question q="Why is durability not backup, and what protects you?">
+
+It protects against hardware failure, not deletes or bugs. Versioning, replication to another account, and Object Lock for data that must never be deleted.
+
+</Question>
+
+<Question q="What do If-None-Match and If-Match do?">
+
+Create only if absent; replace only if the ETag still matches (compare-and-swap). Otherwise 412.
+
+</Question>
+
+<Question q="Why can a pre-signed URL expire earlier than its X-Amz-Expires says?">
+
+It is only valid while the credentials that signed it are. URLs signed with temporary role credentials die when those credentials expire.
+
+</Question>
+
+<Question q="What does a pre-signed POST enforce that a pre-signed PUT doesn’t?">
+
+Size range, content type and key prefix, enforced by the storage service.
+
+</Question>
+
+<Question q="Describe the two-phase upload and its cleanup.">
+
+Intent (pending row, signed POST), direct upload, completion (HEAD check, mark ready); a job expires abandoned pending rows and deletes their keys, and a lifecycle rule catches leftovers.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Amazon S3: Uploading objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/PresignedUrlUploadObject.html): the official guide, with examples for every SDK.
+- [Amazon S3: Download and upload objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html): expiry rules, temporary credentials and how to restrict URLs.
+- [Amazon S3: How to prevent object overwrites with conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html): `If-None-Match`, `If-Match`, and every status code they can return.
+- [Amazon S3 strong consistency](https://aws.amazon.com/s3/consistency/): what the December 2020 change guarantees.
+- [Amazon S3: Optimizing performance](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html): per-prefix request rates and key design.
+- [Amazon S3: Using cross-origin resource sharing (CORS)](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cors.html): bucket CORS rules, with examples.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Why | Files are a different shape of data: not on the app server’s disk, not in the database. |
+| What | Object storage: four operations, immutable, infinite, HTTP-addressable. |
+| How it works | Erasure-coded data plane, strongly consistent metadata plane. |
+| Keys | Generated, random-first, ownership-encoded. |
+| Safety | Versioning, replication, Object Lock, conditional writes. |
+| Uploads | Pre-signed URL or POST, two phases, cleanup, CORS. |

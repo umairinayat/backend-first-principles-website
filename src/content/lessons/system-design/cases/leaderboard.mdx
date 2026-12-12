@@ -1,0 +1,544 @@
+---
+title: "Real-Time Leaderboard and Top-K"
+kind: case
+number: 3
+level: easy
+module: cases-easy
+summary: "Rank tens of millions of players in real time: sorted sets for O(log n) updates and ranks, daily and weekly boards, ties, idempotent score events, and what to do when one node is not enough."
+---
+
+A leaderboard asks two questions millions of times a day: "who is on top?" and "where am I?". The first is easy for any database. The second is the trap: "rank 1,337,402 of 50 million" means counting everyone above you, and a naive `COUNT(*)` does that by scanning. This case is about the data structure that answers both in microseconds, the sorted set, and about the plumbing around it: time windows, ties, retries, rebuilding from a source of truth, and scaling when one node is not enough. The same shape answers "top-selling products per category" and "most active users this week".
+
+<Outcomes>
+
+- Size the update rate, read rate and memory from the number of players and matches.
+- Explain why a sorted set (skip list plus hash table) gives O(log n) updates and rank queries, and why a SQL rank query does not.
+- Model daily, weekly and all-time boards with one key per window and a TTL.
+- Make score updates idempotent and boards rebuildable from durable events.
+- Break ties deterministically, and shard a board that outgrows one machine.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Game servers report match results; a player's points add to their totals.
+- Show the top 100 of a board.
+- Show any player's rank and the players just above and below them.
+- Daily, weekly and all-time boards.
+
+</div>
+<div>
+
+#### Non-functional
+
+- A new score is visible within a second or two.
+- Rank queries answer in a few milliseconds.
+- Survive bursts: tournament ends multiply traffic for minutes.
+- Scores come from trusted servers, never from clients.
+
+</div>
+</Columns>
+
+Out of scope: friends-only boards (a small extension: a sorted set per player's friend list, or a lookup of friends' scores), anti-cheat beyond basic validation, and per-region boards (the same design, keyed by region).
+
+## 2. Estimates
+
+Two assumptions drive everything: **10 million daily active players, each playing about 10 matches a day**, and **50 million players** on the all-time board.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Updates   10 M players × 10 matches = 100 M a day ÷ 86,400 s  ≈ 1,160 /s
+          tournament end: assume ×20 for a few minutes       ≈ 23,000 /s
+          each update touches 3 boards                       ≈ 69,000 ZINCRBY /s at peak
+Reads     10 M players × 5 board views a day                 ≈ 580 /s   (peak ≈ 12,000 /s)
+Memory    assume ~100 bytes per sorted-set entry
+          (member ID, score, skip-list node, hash entry)
+          all-time   50 M × 100 B                            = 5 GB
+          weekly     25 M active in a week × 100 B           = 2.5 GB (keep 2 weeks: 5 GB)
+          daily      10 M × 100 B                            = 1 GB   (keep 2 days: 2 GB)
+          total                                              ≈ 12 GB
+Events    100 M a day × ~100 bytes                           ≈ 10 GB a day in the durable store
+```
+
+What these numbers say:
+
+1. **It fits in memory on one machine.** 12 GB of sorted sets is an ordinary Redis node, with replicas for reads and failover.
+2. **The write peak is the hard part.** 69,000 sorted-set updates per second is within reach of a single Redis primary, but not with much headroom, so measure it, pipeline it, and know how you would split it (section 7).
+3. **The top 100 is the same for everyone.** Thousands of identical reads per second can be served from a one-second cache in each API server; only "where am I?" is personal.
+
+## 3. API
+
+Only game servers write scores, authenticated as services. The match ID makes the call safe to retry:
+
+```wire http label="POST https://lb.example.com/v1/scores" dir="game server → leaderboard" title="Reporting a match result"
+POST /v1/scores HTTP/1.1  # One call per player per match
+Host: lb.example.com  # Internal API, not reachable by clients
+Authorization: Bearer svc_gameserver_…  # Service credential: players cannot post scores
+Content-Type: application/json  # How to read the body
+Content-Length: 52  # ^
+  # Empty line: headers end
+{"matchId":"m_88123","playerId":"p_42","points":150}  # Exactly 52 bytes
+```
+
+```wire http label="Response" dir="leaderboard → game server" title="200 OK; a retry gets applied: false"
+HTTP/1.1 200 OK  # Same answer for the first call and for retries
+Content-Type: application/json  # How to read the body
+Content-Length: 36  # ^
+  # Empty line: headers end
+{"matchId":"m_88123","applied":true}  # false means "already counted"
+```
+
+The personal query returns the player and their neighbours, with ranks:
+
+```wire http label="GET /v1/boards/weekly/players/p_42?around=2" dir="leaderboard → app" title="A player's rank and neighbours"
+HTTP/1.1 200 OK  # Ranks are 1-based for humans
+Cache-Control: private, max-age=2  # Personal, and stale within seconds
+Content-Type: application/json  # How to read the body
+Content-Length: 205  # ^
+  # Empty line: headers end
+{"board":"weekly:2026-12-07","rows":[  # Exactly 205 bytes, newlines included
+ {"rank":1,"player":"p_7","score":9120},  # Rank 2 minus 2 would be 0: the window is clipped
+ {"rank":2,"player":"p_42","score":8800},  # The player asked about
+ {"rank":3,"player":"p_13","score":8800},  # A tie: see section 7
+ {"rank":4,"player":"p_99","score":8650}]}
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/scores` | Record one player's points for one match | `200` | `400` points out of range, `401` not a game server, `409` same match with different points |
+| `GET /v1/boards/{board}/top?n=100` | Top N of `daily`, `weekly` or `alltime` | `200` | `400` n above 1,000, `404` unknown board |
+| `GET /v1/boards/{board}/players/{id}?around=5` | Rank plus neighbours | `200` | `404` player has no score on this board |
+| `GET /v1/boards/{board}?date=2026-12-11` | A past day or week, while it is retained | `200` | `410` window no longer kept |
+
+## 4. Data model
+
+Two stores, with different jobs. **Postgres** holds every score event and is the source of truth. **Redis** holds the boards, which are derived data: if Redis loses them, we rebuild them from Postgres.
+
+```sql title="schema.sql"
+-- One row per player per match. The primary key turns retries into no-ops.
+CREATE TABLE score_events (
+  match_id   text        NOT NULL,
+  player_id  text        NOT NULL,
+  points     integer     NOT NULL CHECK (points BETWEEN 0 AND 10000),  -- sanity bound
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (match_id, player_id)
+);
+CREATE INDEX score_events_time ON score_events (created_at);  -- for window rebuilds
+
+-- The write path: no row returned means "already counted", so skip Redis.
+INSERT INTO score_events (match_id, player_id, points)
+VALUES ($1, $2, $3)
+ON CONFLICT DO NOTHING
+RETURNING created_at;
+```
+
+```text title="Redis keys: one sorted set per board and window"
+lb:alltime              ZSET  member = player ID, score = total points   (no TTL)
+lb:weekly:2026-12-07    ZSET  week starting Monday 7 December (UTC)      (TTL 15 days)
+lb:daily:2026-12-12     ZSET  12 December (UTC)                          (TTL 3 days)
+```
+
+The key encodes the window, so "this week" needs no reset job: on Monday a new key simply starts receiving points, and old keys expire by themselves. The access pattern is always "one board, by score order" or "one board, one member", which is exactly what a sorted set indexes.
+
+## 5. Architecture
+
+```arch title="Leaderboard: durable events first, sorted sets for every read"
+direction down
+game: Game servers [server]
+app: Player apps [mobile]
+api: Leaderboard API × N [server] (stateless)
+pg: Postgres [db] (score_events)
+redis: Redis + replicas [cache] (sorted sets)
+stream: Score events [stream] (Kafka)
+job: Rebuild job [worker] (SUM per window)
+game -> api: POST /v1/scores
+app -> api: GET /v1/boards
+api -> pg: 1. insert event {main}
+api -> redis: 2. ZINCRBY ×3
+api ~> stream: events
+job -> pg: read events
+job -> redis: ZADD + RENAME
+```
+
+The API servers are stateless and sit behind the usual gateway (authentication, rate limits). Every write goes to Postgres first and then to Redis; every read goes to Redis (writes to the primary, personal reads to a replica). Other teams consume score events from the stream without touching the leaderboard's stores.
+
+<Viz kind="flow" spec={{"nodes":[["g","Game servers",70,190,"client"],["api","Score service",280,190],["z","Redis sorted sets",520,90,"cache"],["db","Score history DB",520,300,"db"],["k","Event stream",280,330,"queue"],["ui","Players",740,190,"client"]],"scenarios":[{"name":"Update and query","steps":[["g","api","player 42 +150","Validate the score server-side (never trust clients)."],["api","db","append score event","Durable record first."],["api","z","ZINCRBY weekly 150 player:42","O(log n) update in a skip list."],["api","k","score event","Other consumers (achievements, analytics).","async"],["ui","z","ZREVRANGE weekly 0 99","Top 100 in O(log n + 100)."],["z","ui","top 100","","ok"],["ui","z","ZREVRANK weekly player:42","A player’s exact rank among millions, instantly.","ok"]]}]}} />
+
+### A score update, step by step
+
+```sequence title="Recording a score: dedupe in Postgres, then update three boards"
+G: Game server [server]
+A: Leaderboard API [server]
+P: Postgres [db]
+R: Redis [cache]
+G -> A: POST /v1/scores
+A -> P: INSERT event
+alt new event
+P --> A: 1 row
+A -> R: MULTI, ZINCRBY ×3, EXEC
+R --> A: new totals {ok}
+else retry of a known match
+P --> A: 0 rows
+note over A: Counted: skip Redis
+end
+A --> G: 200 applied {ok}
+```
+
+`ZINCRBY` is not idempotent: running it twice adds the points twice. That is why the deduplication happens in Postgres, where the primary key decides, before Redis is touched.
+
+## 6. The sorted set at the heart of it
+
+A Redis sorted set keeps members ordered by a floating-point score. The Redis documentation describes it as a skip list plus a hash table: the hash table finds a member's score in O(1), and the skip list keeps members in order. Each forward link in the skip list also records how many elements it jumps over, so summing those counts along the search path gives a member's rank in O(log n) without visiting the members in between.
+
+| Question | Command | Cost |
+| --- | --- | --- |
+| Add points | `ZINCRBY key 150 p_42` | O(log n) |
+| Top 100 | `ZRANGE key 0 99 REV WITHSCORES` | O(log n + 100) |
+| A player's rank | `ZREVRANK key p_42` | O(log n) |
+| Neighbours | `ZRANGE key r-2 r+2 REV WITHSCORES` | O(log n + 5) |
+| A player's score | `ZSCORE key p_42` | O(1) |
+
+<Compare left="SQL table with an index on score" right="Redis sorted set">
+<div>
+
+- `ORDER BY score DESC LIMIT 100` is fast with an index.
+- A player's rank is `SELECT count(*) WHERE score > $mine`: a B-tree does not store subtree counts, so this walks every entry above the player. For rank 20 million, that is 20 million index entries.
+- Every update rewrites an index entry on disk; 20,000 a second on one hot table hurts.
+
+</div>
+<div>
+
+- Top N and rank are both O(log n), in memory.
+- Updates are O(log n) and need no disk I/O on the hot path.
+- Limited by RAM and by one thread per node; needs a durable source of truth beside it.
+
+</div>
+</Compare>
+
+Here is the whole read and write logic. Points go to three boards in one round trip, and "around me" is two calls: find the rank, then read a window around it.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="leaderboard.js"
+const DAY_MS = 86_400_000;
+
+// The boards one match updates: today, this week (weeks start on Monday, UTC) and all time.
+export function boards(now = new Date()) {
+  const day = now.toISOString().slice(0, 10);                        // '2026-12-12'
+  const monday = new Date(now - ((now.getUTCDay() + 6) % 7) * DAY_MS);
+  return [
+    { key: `lb:daily:${day}`, ttl: 3 * 86_400 },                     // seconds; keep yesterday's board
+    { key: `lb:weekly:${monday.toISOString().slice(0, 10)}`, ttl: 15 * 86_400 },
+    { key: 'lb:alltime' },                                            // never expires
+  ];
+}
+
+// redis: an ioredis client. One round trip, applied atomically (MULTI/EXEC).
+export async function addPoints(redis, playerId, points, now = new Date()) {
+  const tx = redis.multi();
+  for (const { key, ttl } of boards(now)) {
+    tx.zincrby(key, points, playerId);
+    if (ttl) tx.expire(key, ttl);
+  }
+  await tx.exec();
+}
+
+// [member, score, member, score, …] → [{ rank, player, score }], ranks 1-based.
+const rows = (flat, start) =>
+  Array.from({ length: flat.length / 2 }, (_, i) =>
+    ({ rank: start + i + 1, player: flat[2 * i], score: Number(flat[2 * i + 1]) }));
+
+export async function top(redis, key, n = 100) {
+  return rows(await redis.zrange(key, 0, n - 1, 'REV', 'WITHSCORES'), 0);
+}
+
+// A player's rank plus k neighbours on each side: two O(log n) calls.
+export async function around(redis, key, playerId, k = 2) {
+  const rank = await redis.zrevrank(key, playerId);                  // 0-based; null if absent
+  if (rank === null) return [];
+  const start = Math.max(0, rank - k);
+  return rows(await redis.zrange(key, start, rank + k, 'REV', 'WITHSCORES'), start);
+}
+
+// around(redis, 'lb:weekly:2026-12-07', 'p_42') →
+// [ { rank: 1, player: 'p_7',  score: 9120 }, { rank: 2, player: 'p_42', score: 8800 },
+//   { rank: 3, player: 'p_13', score: 8800 }, { rank: 4, player: 'p_99', score: 8650 } ]
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="leaderboard.py"
+from datetime import datetime, timedelta
+
+def boards(now: datetime) -> list[tuple[str, int | None]]:
+    """The boards one match updates: today, this week (Monday start, UTC), all time."""
+    monday = now - timedelta(days=now.weekday())
+    return [
+        (f"lb:daily:{now:%Y-%m-%d}", 3 * 86_400),       # TTL in seconds
+        (f"lb:weekly:{monday:%Y-%m-%d}", 15 * 86_400),
+        ("lb:alltime", None),                            # never expires
+    ]
+
+def add_points(r, player_id: str, points: int, now: datetime) -> None:
+    """r: a redis-py client created with decode_responses=True."""
+    p = r.pipeline(transaction=True)                     # MULTI/EXEC, one round trip
+    for key, ttl in boards(now):
+        p.zincrby(key, points, player_id)
+        if ttl:
+            p.expire(key, ttl)
+    p.execute()
+
+def _rows(pairs, start):
+    return [{"rank": start + i + 1, "player": m, "score": int(s)} for i, (m, s) in enumerate(pairs)]
+
+def top(r, key: str, n: int = 100):
+    return _rows(r.zrange(key, 0, n - 1, desc=True, withscores=True), 0)
+
+def around(r, key: str, player_id: str, k: int = 2):
+    rank = r.zrevrank(key, player_id)                    # 0-based; None if absent
+    if rank is None:
+        return []
+    start = max(0, rank - k)
+    return _rows(r.zrange(key, start, rank + k, desc=True, withscores=True), start)
+
+# around(r, "lb:weekly:2026-12-07", "p_42") →
+# [{'rank': 1, 'player': 'p_7', 'score': 9120}, {'rank': 2, 'player': 'p_42', 'score': 8800},
+#  {'rank': 3, 'player': 'p_13', 'score': 8800}, {'rank': 4, 'player': 'p_99', 'score': 8650}]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="leaderboard.go"
+package leaderboard
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type Board struct {
+	Key string
+	TTL time.Duration // 0: never expires
+}
+
+// Boards returns the boards one match updates: today, this week (Monday start, UTC), all time.
+func Boards(now time.Time) []Board {
+	now = now.UTC()
+	monday := now.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7))
+	return []Board{
+		{"lb:daily:" + now.Format(time.DateOnly), 3 * 24 * time.Hour},
+		{"lb:weekly:" + monday.Format(time.DateOnly), 15 * 24 * time.Hour},
+		{"lb:alltime", 0},
+	}
+}
+
+func AddPoints(ctx context.Context, rdb *redis.Client, playerID string, points float64, now time.Time) error {
+	_, err := rdb.TxPipelined(ctx, func(p redis.Pipeliner) error { // MULTI/EXEC, one round trip
+		for _, b := range Boards(now) {
+			p.ZIncrBy(ctx, b.Key, points, playerID)
+			if b.TTL > 0 {
+				p.Expire(ctx, b.Key, b.TTL)
+			}
+		}
+		return nil
+	})
+	return err
+}
+
+type Row struct {
+	Rank   int64
+	Player string
+	Score  float64
+}
+
+func rows(zs []redis.Z, start int64) []Row {
+	out := make([]Row, len(zs))
+	for i, z := range zs {
+		out[i] = Row{Rank: start + int64(i) + 1, Player: z.Member.(string), Score: z.Score}
+	}
+	return out
+}
+
+func Top(ctx context.Context, rdb *redis.Client, key string, n int64) ([]Row, error) {
+	zs, err := rdb.ZRevRangeWithScores(ctx, key, 0, n-1).Result()
+	return rows(zs, 0), err
+}
+
+// Around returns a player's rank plus k neighbours on each side.
+func Around(ctx context.Context, rdb *redis.Client, key, playerID string, k int64) ([]Row, error) {
+	rank, err := rdb.ZRevRank(ctx, key, playerID).Result() // 0-based
+	if errors.Is(err, redis.Nil) {
+		return nil, nil // not on this board
+	} else if err != nil {
+		return nil, err
+	}
+	start := max(0, rank-k)
+	zs, err := rdb.ZRevRangeWithScores(ctx, key, start, rank+k).Result()
+	return rows(zs, start), err
+}
+```
+
+</Tab>
+</Tabs>
+
+## 7. Deep dives
+
+### Ties
+
+Look at the output above: `p_42` and `p_13` both have 8,800 points, and `p_42` ranks higher. Not because it got there first, but because Redis orders equal scores by member name, and in reverse order `"p_42"` comes before `"p_13"`. Players notice this kind of unfairness.
+
+The usual fix is to fold the tie-breaker into the score. For a "first to reach it wins" rule, pack the points and the time into one number, with the time inverted so earlier is bigger:
+
+```text title="Composite score for a weekly board (T = 2^20 seconds, about 12 days)"
+composite = points × T + (T − 1 − seconds since the week started)
+
+p_13 reached 8,800 on Tuesday 10:00    t = 122,400   composite = 9,228,394,975
+p_42 reached 8,800 on Saturday 09:41   t = 466,860   composite = 9,228,050,515
+points    = floor(composite / T) = 8,800 for both; p_13 now ranks first
+```
+
+Scores are 64-bit floats, exact up to 2⁵³, so with T = 2²⁰ points must stay below 2³³ (about 8.6 billion). Because the composite depends on the previous total, a cumulative board cannot use a plain `ZINCRBY`; a short Lua script reads the current composite, adds the points and writes the new composite atomically. For "best single score" boards, `ZADD key GT composite member` does it in one command: it only ever raises a member's score.
+
+### Time windows
+
+One key per window with a TTL covers "today" and "this week". A **sliding** window ("the last 7 days") is different: points must also fall out. Keep the daily keys and rebuild the sliding board every few minutes with `ZUNIONSTORE lb:last7 7 lb:daily:… AGGREGATE SUM`. That command is O(N) in the members it merges, so run it on a schedule, not per request, and swap the result in with `RENAME`.
+
+### Rebuilding and repairing
+
+Redis is fast but it is not the source of truth. If the API wrote to Postgres and then crashed before `ZINCRBY`, the board is missing those points. Two defences:
+
+- **Rebuild a window** from `score_events`: `SELECT player_id, sum(points) … GROUP BY player_id` for the window, `ZADD` in batches into a temporary key, then `RENAME` it over the live key in one atomic step. Readers never see a half-built board.
+- **Reconcile** on a schedule: compare a sample of players' totals in both stores and alert on drift.
+
+### When one node is not enough
+
+At ten times our numbers (500 million players, or several hundred thousand updates per second), one sorted set on one Redis node stops fitting. In Redis Cluster a single key always lives on a single node, so the board itself has to be split.
+
+<Compare left="Shard by player (hash)" right="Shard by score range">
+<div>
+
+Board `lb:alltime:{0..N-1}`, player goes to shard `hash(id) mod N`.
+
+- Writes spread evenly.
+- **Top 100**: read the top 100 of every shard and merge: exact.
+- **A player's rank**: `ZCOUNT` of scores above theirs on every shard, summed: exact, N calls of O(log n).
+
+</div>
+<div>
+
+Shard 0 holds 0 to 999 points, shard 1 holds 1,000 to 4,999, and so on.
+
+- Rank = players in all higher shards (a cached count) + rank within the shard.
+- Players move between shards as they score: a delete and an insert.
+- The top shard is small and very hot, and ranges need rebalancing as scores grow.
+
+</div>
+</Compare>
+
+Hash sharding is simpler and stays exact, so it is the usual first step. Past that, most products accept **approximate ranks below the top tier**: exact positions for the top 10,000, and "top 3%" for everyone else, computed from a histogram of scores that is refreshed every minute. Nobody checks whether they are 18,402,113th or 18,402,140th.
+
+### Top-K over huge streams
+
+"Top-selling products this hour" or "trending hashtags" look similar but differ in one way: the set of candidates is enormous and most of them appear only once. Keeping an exact counter for each one is wasteful. The standard answer is a Count-Min Sketch (a small, fixed-size table of approximate counters) plus a min-heap of the current top K per partition, merged periodically. The [Top-K case](/system-design/cases/top-k/) covers it in depth.
+
+### Trust
+
+Scores come only from game servers that ran the match, authenticated as services. Clients never post scores. The `CHECK` constraint rejects impossible values, and a separate job flags statistical outliers (a player whose points per match jump tenfold) for review rather than blocking them inline.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Redis primary lost | Writes to boards fail until a replica is promoted | Automatic failover; replay the last minutes of events from Postgres into the new primary |
+| Redis loses data (failover lag, flush) | Boards are missing recent points | Rebuild affected windows from `score_events`, swap in with `RENAME` |
+| API crashes between Postgres and Redis | One match's points never reach the board | Periodic reconciliation; rebuild on drift |
+| Game server retries a timed-out call | Would double the points | Primary key on `(match_id, player_id)`; Redis is updated only when a row is inserted |
+| Tournament ends, 20× traffic | Write peak near one node's limit | Pipeline commands, cache top 100 per server for a second, split boards across primaries |
+| Two players tie | Order looks arbitrary | Composite score with a time tie-breaker |
+| Board outgrows one node | Memory or CPU exhausted | Hash-shard the board; approximate ranks below the top tier |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Name the data structure early and justify it with the rank query: "A B-tree gives me the top 100 cheaply, but a player's rank is a count of everyone above them; a skip list that stores spans answers that in O(log n), and Redis sorted sets are exactly that." Then show that you treat Redis as derived data: events with an idempotency key in a durable store, boards rebuilt from them. Interviewers then push on scale (hash-shard and sum `ZCOUNT`s), time windows (one key per window with a TTL) and ties.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A board has 50 million players. Which query is expensive in a relational table with a B-tree index on score, but O(log n) in a Redis sorted set?" options={["The top 100 players", "A player's current score", "A player's exact rank", "Inserting a new player"]} answer={2}>
+
+The top 100 is an index scan of 100 entries, and a score is a primary-key lookup. A rank is "how many players have a higher score", which a plain B-tree can only answer by walking every entry above the player. A skip list that stores how many elements each link spans sums those counts along one search path instead.
+
+</MCQ>
+
+<MCQ q="A game server's request times out and it retries. How does the design stop the player's points being added twice?" options={["ZINCRBY ignores duplicate increments", "The insert into score_events uses the (match_id, player_id) primary key with ON CONFLICT DO NOTHING, and Redis is only updated when a row was inserted", "The API caches the last request for a second", "Redis transactions roll back duplicates"]} answer={1}>
+
+`ZINCRBY` adds every time it runs, so the decision must happen before Redis. The database's primary key decides which call is first; the retry inserts nothing and returns `applied: false` without touching the boards.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the peak sorted-set write rate from &quot;10 million daily players, 10 matches each&quot;.">
+
+100 million matches a day ÷ 86,400 seconds ≈ 1,160 updates per second. A tournament end might multiply that by 20, giving about 23,000 per second, and each update touches three boards (daily, weekly, all-time), so about 69,000 `ZINCRBY` per second at peak.
+
+</Question>
+
+<Question q="How do you implement a weekly board without a job that resets scores every Monday?">
+
+Put the window in the key: `lb:weekly:2026-12-07`. On Monday, writes start going to a new key; the old one stays readable as "last week" and expires through its TTL.
+
+</Question>
+
+<Question q="Two players have the same score. How do you rank whoever reached it first higher?">
+
+Fold the time into the score: points × T + (T − 1 − seconds since the window started). Earlier times give a larger composite, and points are recovered with floor(composite / T). Keep the composite under 2⁵³ so the float stays exact, and update it with a Lua script (or `ZADD GT` for best-score boards).
+
+</Question>
+
+<Question q="Your board is hash-sharded across 8 Redis nodes. How do you compute one player's global rank exactly?">
+
+Read their score, then run `ZCOUNT shard (score +inf` on all 8 shards and add the counts: that is the number of players strictly above them. Eight O(log n) calls, made in parallel.
+
+</Question>
+
+<Question q="Redis lost the weekly board. How do you get it back without stopping reads?">
+
+Recompute it from the durable events: sum points per player for the week, `ZADD` the results in batches into a temporary key, then `RENAME` the temporary key over the live one. `RENAME` is atomic, so readers see either the old board or the complete new one.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- The hard query is a player's rank, not the top 100. Sorted sets answer both in O(log n).
+- One sorted set per board and window; put the window in the key and let a TTL clean up.
+- Events with an idempotency key in a durable store first; Redis boards are derived and rebuildable.
+- Break ties on purpose with a composite score; equal scores otherwise sort by member name.
+- Past one node: hash-shard, merge top-Ks, and sum `ZCOUNT`s for exact ranks; approximate the long tail.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Redis: sorted sets](https://redis.io/docs/latest/develop/data-types/sorted-sets/): the data type, its commands and how it is implemented.
+- [Redis: ZADD](https://redis.io/docs/latest/commands/zadd/): the `GT`, `LT`, `NX` and `XX` options and how scores are compared.
+- [Redis: ZRANGE](https://redis.io/docs/latest/commands/zrange/): reading by rank, score or name, including `REV`.
+- [William Pugh, Skip Lists: A Probabilistic Alternative to Balanced Trees (1990)](https://dl.acm.org/doi/10.1145/78973.78977): the data structure behind sorted sets.
+- [Top-K case](/system-design/cases/top-k/): approximate heavy hitters with a Count-Min Sketch and a heap.
+
+</Reading>

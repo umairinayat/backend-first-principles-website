@@ -1,0 +1,46 @@
+---
+import { bulletOf, nameOf, courseUrl, lessonUrl, type CourseTree, type Lesson } from '../../lib/courses';
+interface Props { tree: CourseTree; current?: Lesson }
+const { tree, current } = Astro.props;
+const { course, modules } = tree;
+const ids = tree.lessons.map((l) => l.id).join(',');
+const isSD = course.id === 'system-design';
+---
+<nav class="sidebar" id="sidebar" aria-label={`${course.data.title} contents`}>
+  <a class="side-course" href={courseUrl(course.id)} style={course.data.accent ? `--c:${course.data.accent}` : undefined}>
+    <span class="sc-kicker">Course</span>
+    <strong>{course.data.title} {course.data.titleEm && <em>{course.data.titleEm}</em>}</strong>
+    <span class="sc-progress" data-progress={ids}><span class="sc-bar"><i></i></span><span class="sc-text"></span></span>
+  </a>
+  {
+    modules.map((m) => {
+      const open = current && (m.overview?.id === current.id || m.lessons.some((l) => l.id === current.id));
+      return (
+        <details class="side-mod" open={open}>
+          <summary>
+            <span class="mod-num">{isSD ? (m.slug.startsWith('cases') ? 'Case studies' : m.title === 'Start here' ? 'Begin' : 'Concepts') : `Module ${m.index + 1}`}</span>
+            {isSD && m.slug.startsWith('cases') ? m.title.replace('Case studies: ', '') : m.title}
+          </summary>
+          {m.overview && (
+            <a class:list={['side-overview', { active: current?.id === m.overview.id }]} href={lessonUrl(m.overview)}>
+              Module overview and project
+            </a>
+          )}
+          <ol>
+            {m.lessons.map((l) => (
+              <li>
+                <a href={lessonUrl(l)} data-lesson={l.id} class:list={{ active: current?.id === l.id }} aria-current={current?.id === l.id ? 'page' : undefined}>
+                  <span class="num">{bulletOf(l)}</span>
+                  <span class="t">{nameOf(l)}</span>
+                  {l.data.level && <span class:list={['lvl-dot', 'lvl-' + l.data.level]} title={l.data.level} />}
+                  <span class="tick" aria-hidden="true">✓</span>
+                </a>
+              </li>
+            ))}
+          </ol>
+        </details>
+      );
+    })
+  }
+  <a class="side-home" href={import.meta.env.BASE_URL + 'glossary/'}>Glossary</a>
+</nav>

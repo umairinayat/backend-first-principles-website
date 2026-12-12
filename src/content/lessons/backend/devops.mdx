@@ -1,0 +1,1283 @@
+---
+title: "DevOps:"
+subtitle: "From Commit to a Running Service"
+kind: chapter
+number: 30
+module: architecture-and-delivery
+summary: "In which our backend finally leaves localhost. We see why DevOps arose, measure it with DORA, build a CI pipeline and a multi-stage image, open up containers down to the system calls, run on one machine, then many, then Kubernetes with probes and rolling updates, compare blue-green and canary releases, define infrastructure as code, and learn how teams keep promises with SLOs, on-call, incident response and blameless postmortems."
+epigraph:
+  quote: "Make deployment small, cheap and boring, and people will do it several times a day."
+  cite: "the pattern behind DevOps"
+legacyId: 30
+---
+
+<Outcomes>
+
+- Explain why small, frequent deploys are both faster and safer, using the DORA metrics.
+- Write a CI workflow that tests, builds and publishes an image tagged with its commit, and reaches the cloud through OIDC instead of stored keys.
+- Write a cache-friendly, multi-stage Dockerfile that runs as a non-root user on a small base image.
+- Say what a container really is, down to namespaces, cgroups, OverlayFS and the system calls `runc` makes.
+- Configure a Kubernetes Deployment with readiness, liveness and startup probes, and predict exactly how a rolling update will proceed.
+- Choose between rolling, blue-green and canary releases, and run on-call, incidents and postmortems the way mature teams do.
+
+</Outcomes>
+
+## Leaving Localhost
+
+Everything we have built (requests arriving, handlers running, the database answering) has run on **one machine**, over **localhost**, unreachable by any user. This last technical chapter answers two questions: how does a backend become **reachable over the internet**, and how does it **stay alive** while we push changes every day? That whole journey, **from a commit to a running service**, is what people call **DevOps**: **development** and **operations**, merged.
+
+A word of honesty before we start: you can’t learn DevOps from one chapter; fifty wouldn’t be enough. My goal is a **mental model**, so that when someone mentions any of these ideas, or you open their documentation, you are never clueless.
+
+## Why DevOps Exists
+
+In mid-size and large companies there were traditionally **two teams**. **Developers** were measured by **how fast they shipped**. **Operations** set up servers, deployed code and watched for outages, and were measured by **how rarely production went down**. A conflict of interest: every deployment adds **risk**, so ops wanted **as few as possible**, and devs wanted **as many as possible**. I have worked in such places. When production broke, developers blamed the machines and ops blamed the code, and release cycles slowed to **once every week or two**.
+
+People found ways out, applied them at scale and wrote them down, and that became the **DevOps movement**: infrastructure **automated as code**; **all code in shared version control**, infrastructure included; **one command to build** and **one to deploy**; **feature flags** to switch features without redeploying; and **shared observability**, so developers see how their code behaves in production. The pattern behind all of it: make deployment **small, cheap and boring**, seconds to start instead of a three-hour ritual, and people will happily deploy several times a day.
+
+## The DORA Metrics
+
+**DORA** (DevOps Research and Assessment) has surveyed **tens of thousands of professionals** over more than a decade and settled on **four numbers** that describe software delivery:
+
+| Metric | Kind | Meaning |
+| --- | --- | --- |
+| Change lead time | Speed | Commit to live in production (merged 9:00, live 11:00: 2 hours) |
+| Deployment frequency | Speed | How often you deploy |
+| Change failure rate | Stability | Share of deploys causing failures (4 of 100: 4%) |
+| Failed deployment recovery time | Stability | How long to recover from a failed deploy |
+
+In **2024**, the top group (about **20%** of teams) deployed **on demand**, went from commit to production in **under a day**, failed about **5%** of the time, and recovered in **under an hour**. The bottom group deployed **every one to six months**, failed about **40%** of the time, and took **between a week and a month** to recover. The counter-intuitive lesson: the teams that deployed **more** were **more stable**. **Speed and stability are not a trade-off.**
+
+Why? A team deploying monthly ships a month of work from 10–20 people, perhaps **200 commits**. When something breaks, finding **which commit** can take a day, and everyone has forgotten what they wrote. A team deploying every commit ships **one change from one person**, written an hour ago, so the cause is obvious and fresh in the author’s mind, and the fix is often a one-click revert.
+
+```timeline title="The same failure, after a big batch and after a small change" unit="hours"
+Monthly release (200 commits) | 0-0.5 send "deploy", 0.5-8 err "which of 200 commits broke it?", 8-9 ok "fix"
+Deploy per merge (1 commit) | 0-0.5 send "deploy", 0.5-1 ok "revert"
+```
+
+**Make deployments as frequent and as small as possible.** Everything else in this chapter is a tool for making that safe.
+
+## Continuous Integration
+
+**Continuous integration** means every developer **merges into one shared branch at least once a day**, and **every merge is checked by an automated build** running the whole test suite. People say "CI" to mean the server that runs tests on push, but CI is really a **practice**; the server can check merges, but it can’t make people merge. Why daily? Two engineers on three-week feature branches drift so far apart that merging takes **hours**. Merge daily, and you only reconcile **one day** of changes, which takes **minutes**.
+
+## Branching Models
+
+**Git Flow**, with its develop, release and hotfix branches and a main branch of finished releases, is still the most famous model. But about **ten years** after publishing it, its own author wrote that **web applications that ship continuously should use something simpler**. Git Flow was built for software **shipped as versions** customers install, desktop and mobile apps that must support version 2 while version 3 is built. A backend has **one version in production: the latest**.
+
+**Trunk-based development** suits it: **one main branch**, **short-lived** feature branches (a day or two) **deleted after merging**, and **every release from main**. A feature that takes three weeks? Merge it in small pieces anyway, deploy it, and keep it **behind a feature flag** until it is ready.
+
+## Builds
+
+A **build** turns source into something executable: it **compiles**, **downloads dependencies**, and **packages** an **artifact**. It must be **reproducible** (see [the twelve-factor chapter](/backend/twelve-factor-app/)): it declares its own **compiler version** and **exact dependency versions**, so the same source always produces the same result, ideally byte for byte. In Go, that is a pinned Go version and a committed `go.sum`; in Node, `npm ci` with a committed `package-lock.json`; in Python, a lock file or fully pinned `requirements.txt`. And **stamp the commit hash** into the artifact, so a running server can tell you exactly what it is.
+
+Go even does part of this for you: since Go 1.18, `go build` inside a Git checkout records the commit in the binary, readable with `go version -m ./board`. Inside a Docker build the `.git` folder is usually excluded, which is why pipelines still pass the commit explicitly with `-ldflags "-X main.commit=…"`.
+
+## Deployment Pipelines
+
+Build and tests together form a **deployment pipeline**: stages that code passes through on its way to production. **Order them from fast and cheap to slow and expensive.** First, compile and run **unit tests** (minutes); on failure, **stop at once** and notify the author. Then **integration tests** with real databases, a deploy to **staging**, perhaps a manual check. Finally, **production**, watched closely.
+
+```flow title="From commit to production: cheap checks first, stop at the first failure"
+commit: Push or pull request [code]
+unit: Lint and unit tests pass? [decision]
+build: Build image, tag it with the commit [container]
+integ: Integration tests pass? [decision]
+smoke: Staging smoke tests pass? [decision]
+prod: Roll out to production [cloud]
+watch: Metrics healthy? [decision]
+live: The change is live {ok}
+stop: Stop and notify the author {err}
+back: Roll back {warn}
+commit -> unit {main}
+unit -> build: yes {main}
+build -> integ {main}
+integ -> smoke: yes {main}
+smoke -> prod: yes {main}
+prod -> watch {main}
+watch -> live: yes {main}
+unit -> stop: no
+integ -> stop: no
+smoke -> stop: no
+watch -> back: no
+```
+
+Notice that the **same image** travels the whole way. We build it once, tag it with the commit, and every later stage runs that exact artifact; nothing is rebuilt for production.
+
+The most common place to write a pipeline today is **GitHub Actions**:
+
+| GitHub Actions term | Meaning |
+| --- | --- |
+| Workflow | A YAML file under `.github/workflows`: **when** and **what** to run |
+| Event | The trigger: push, pull request, schedule, manual click |
+| Job | Steps on **one machine**; jobs run in parallel unless one `needs` another |
+| Runner | That machine: a **fresh VM** from GitHub, or self-hosted |
+| Step | One shell command (`run`) or one reusable action (`uses`) |
+
+Runners start **fresh every time**, which is why every job begins with a **checkout**. In my demo, a push triggered three jobs: **test** (checkout, set up Go, run tests), **build** (waiting for test, then uploading the binary as an artifact), and **image** (waiting for both, then pushing a container image). Here is that workflow in full:
+
+```yaml title=".github/workflows/ci.yml"
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read            # least privilege by default; jobs ask for more
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod   # the Go version comes from the repo, not the CI config
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: CGO_ENABLED=0 go build -ldflags "-X main.commit=${{ github.sha }}" -o board ./cmd/board
+      - uses: actions/upload-artifact@v4
+        with:
+          name: board
+          path: board
+
+  image:
+    needs: [test, build]
+    if: github.ref == 'refs/heads/main'      # pull requests are tested, never published
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write                         # push to GitHub's container registry
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }} # a per-run token, not a stored secret
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: COMMIT=${{ github.sha }}
+          tags: ghcr.io/acme/board:${{ github.sha }}  # registry paths must be lowercase
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+```
+
+A few details worth copying. `permissions` starts at read-only and each job asks only for what it needs. The image job runs **only on main**, so a pull request from anyone can be tested but never published. The image is tagged with the **full commit SHA**, never `latest`, so every running container can be traced to one commit. And the build cache is stored in GitHub’s cache (`type=gha`), so unchanged Dockerfile layers are not rebuilt on every push.
+
+## OIDC Instead of Secrets
+
+At some point the pipeline must **touch the cloud**, and it runs on GitHub’s machines, owned by a different company. The old way was **repository secrets**: a long-lived cloud key stored in GitHub, masked in logs, but available to any workflow in the repository that asks for it and to any action it is passed to; if leaked, usable **from anywhere** until someone rotates it. The better way is **OIDC** (OpenID Connect). When a job starts, it can ask GitHub for a **short-lived, signed token** saying "this job belongs to **this repository**, on **this branch**, in **this workflow**." The cloud is configured to trust GitHub-signed tokens **only** with those claims; it checks the signature, repository and branch, and returns **temporary credentials**. No permanent cloud key sits anywhere.
+
+```sequence title="OIDC: the job trades a signed token for short-lived credentials"
+J: Workflow job [worker] (GitHub runner)
+G: GitHub OIDC [auth] (token issuer)
+A: AWS STS [cloud]
+J -> G: Request an ID token
+    audience: sts.amazonaws.com
+G --> J: Signed JWT {ok}
+    sub: repo:acme/board:ref:refs/heads/main
+J -> A: AssumeRoleWithWebIdentity
+    RoleArn: arn:aws:iam::…:role/github-deploy
+    WebIdentityToken: eyJhbGciOiJSUzI1NiIs…
+note over A: Checks signature, aud and sub
+A --> J: Temporary credentials {ok}
+    valid for 1 hour, stored nowhere
+```
+
+In the workflow, that is one permission and one step:
+
+```yaml title="A deploy job that authenticates with OIDC"
+  deploy:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write       # allow this job to request a GitHub OIDC token
+      contents: read
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-deploy
+          aws-region: eu-west-1
+      - run: aws sts get-caller-identity   # proves who we are now
+```
+
+On the cloud side, the role’s **trust policy** is where the scoping happens:
+
+```json title="Trust policy: only the main branch of acme/board may assume this role"
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Federated": "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com" },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {
+      "StringEquals": {
+        "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+        "token.actions.githubusercontent.com:sub": "repo:acme/board:ref:refs/heads/main"
+      }
+    }
+  }]
+}
+```
+
+<Callout kind="warning" title="The sub claim changes with environments">
+
+If the job declares `environment: production` (to get an approval gate), GitHub puts the environment in the subject instead of the branch: `repo:acme/board:environment:production`. A trust policy that only allows `ref:refs/heads/main` will then reject the job. And never write a condition like `repo:acme/*`: it would let any branch of any workflow in the organisation, pull requests included, deploy to production.
+
+</Callout>
+
+## Versioning Deployments
+
+Libraries use **semantic versioning**, major.minor.patch, because their users must know about breaking changes. A deployed service is different: its version is **for us**, not for HTTP clients (who see only API versions, as in [the routing chapter](/backend/routing/)). So stamp deployments with the **commit hash** (perhaps plus a build ID) in the **artifact**, the **image tag**, and an **info or health endpoint**, so you can confirm after deploying that the latest code is actually running.
+
+<Ornament />
+
+## Shipping the Environment
+
+A Go binary works on your laptop, but on the server it fails: an **older system library**, a different **certificate store**, no **time-zone database**. A Node service written for **Node 22** crashes on a server with **Node 18**. The answer is to **ship the environment too**: not a whole OS, but everything the process needs (runtime, libraries, files, exact versions), packaged so it behaves the same on a laptop, a data centre or a rented VM. That unit is a **container**: **a process with its own file system that sees only the part of the machine it needs**.
+
+## VMs vs Containers
+
+A common misconception: "a container is a small VM." **It isn’t.** A **virtual machine** partitions hardware, with virtual disks and **its own kernel**; two VMs on one host have separate kernels, which gives **very strong isolation**, at a cost of full OSes, gigabytes of RAM and slow boots. A **container** has **no kernel of its own**. It is an **ordinary process** started by the **host’s kernel**; run `ps` on the host, and there it is. What makes it a container is **special treatment**: the kernel gives it the **illusion** of its own machine (its own process numbers, hostname, file-system root and network interfaces) plus **limits** on memory and CPU. Three Linux features make this happen: **namespaces**, **control groups** and a **layered file system**.
+
+<Compare left="Virtual machines" right="Containers">
+<div>
+
+```stack title="Virtual machines"
+Apps | app + libs, in each VM {accent}
+Guest kernels | a full OS per VM {warn}
+Hypervisor | splits the hardware
+Hardware | CPU, RAM, disks
+```
+
+</div>
+<div>
+
+```stack title="Containers"
+Apps | app + libs, per container {accent}
+Isolation | namespaces + cgroups {ok}
+Host kernel | one, shared by all
+Hardware | CPU, RAM, disks
+```
+
+</div>
+</Compare>
+
+That shared kernel is the trade-off. Containers start in milliseconds and cost almost nothing, but a bug in the kernel is a bug in **every** container’s wall.
+
+<Callout kind="production" title="When the kernel boundary isn’t enough">
+
+If you run code you don’t trust (other customers’ functions, user-submitted builds), a shared kernel is too thin a wall. Platforms that do this put each workload in a **micro-VM** instead: AWS Lambda and Fargate run on **Firecracker**, and projects such as **Kata Containers** and **gVisor** give container-shaped workloads a VM-like or user-space kernel boundary. For your own services in your own cluster, ordinary containers are the norm.
+
+</Callout>
+
+## Namespaces
+
+**Namespaces** control **what a process can see**. Each wraps a global resource so a group of processes sees **its own copy**: a **PID** namespace (it sees only its own processes, itself as **PID 1**), **UTS** (its own hostname), **mount** (its own mount table), **network** (its own interfaces, ports and routes, so two containers can both listen on port 80). Linux has **eight**: PID, mount, network, UTS, IPC, user, cgroup and time. Only the kernel can create them, through **system calls**: `clone` (a new process, in new namespaces), `unshare` (move the caller into new ones) and `setns` (join existing ones). **Every Linux container runtime, and therefore Docker and Kubernetes, is built on these calls.**
+
+In my demo, based on Liz Rice’s "Containers from Scratch," about **76 lines of Go** make a container. The program **runs itself twice**: the parent calls `clone` with **new UTS, PID and mount** namespaces and starts the same binary as a **child**. The child is **PID 1**; it sets its hostname to "container"; it changes its root (`chroot`) to a folder holding an **Ubuntu** file system; it mounts a fresh `/proc`, so `ps` reads the new PID namespace; and it runs a **shell**. Inside, `hostname` says "container," and `ps` shows a handful of processes. On the host, the same shell is just **one more process** with an ordinary PID.
+
+```go title="main.go: the heart of a container (run as root on Linux: go run main.go run /bin/bash)"
+package main
+
+import (
+	"os"
+	"os/exec"
+	"syscall"
+)
+
+func main() {
+	switch os.Args[1] {
+	case "run":
+		run()
+	case "child":
+		child()
+	}
+}
+
+// The parent: start this same program again, inside new namespaces.
+func run() {
+	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:   syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
+		Unshareflags: syscall.CLONE_NEWNS, // keep our mounts out of the host's mount table
+	}
+	must(cmd.Run())
+}
+
+// The child: PID 1 in its own world. Give it a hostname, a root and a /proc.
+func child() {
+	must(syscall.Sethostname([]byte("container")))
+	must(syscall.Chroot("/var/lib/rootfs/ubuntu"))
+	must(os.Chdir("/"))
+	must(syscall.Mount("proc", "proc", "proc", 0, ""))
+	cmd := exec.Command(os.Args[2], os.Args[3:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	must(cmd.Run())
+	must(syscall.Unmount("proc", 0))
+}
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+```
+
+<Callout kind="try" title="Try it yourself">
+
+You don’t even need Go. On any Linux machine, `unshare` from util-linux makes the same system calls:
+
+```sh
+sudo unshare --uts --pid --fork --mount-proc bash
+hostname container && hostname    # changes only this namespace's hostname
+ps aux                            # bash is PID 1, and it is almost alone
+```
+
+From a second terminal, `lsns` lists every namespace on the host, including the ones you just made.
+
+</Callout>
+
+## Control Groups
+
+Namespaces control **visibility**, not **consumption**: a container seeing only its own processes could still eat all the host’s memory. **Control groups (cgroups)** control **how much** a process may use, and a cgroup is just **a folder**. The kernel exposes `/sys/fs/cgroup`; each new folder there is a group, containing plain files such as `memory.max`, `cpu.max` and `pids.max`. Write a value into `memory.max`, and every process in the group shares that limit; write a PID into `cgroup.procs`, and that process joins.
+
+```sh title="A memory limit by hand (cgroup v2, as root)"
+mkdir /sys/fs/cgroup/demo
+echo 100M > /sys/fs/cgroup/demo/memory.max
+echo $$   > /sys/fs/cgroup/demo/cgroup.procs   # move this shell into the group
+./hungry                                        # its children inherit the limit
+```
+
+When Kubernetes gives a container a **512 MiB** limit, the **kubelet** passes it down through containerd to `runc`, which writes that number into the container’s `memory.max`. Exceed it, and the kernel’s **OOM killer** ends the process: the famous **OOMKilled** status, exit code **137** (128 + signal 9). In my demo, a program grabbing ever more memory climbed to its limit and stopped; the **kernel log** named the exact reason:
+
+```text frame="terminal" title="The kernel explains itself"
+$ ./hungry
+Killed
+$ grep oom_kill /sys/fs/cgroup/demo/memory.events
+oom_kill 1
+$ sudo dmesg | tail -1
+Memory cgroup out of memory: Killed process 4242 (hungry) total-vm:…, anon-rss:…
+```
+
+CPU works differently: a container that exceeds its CPU limit is not killed, it is **throttled**, paused for the rest of each scheduling period. That is why a CPU limit set too low shows up as mysterious latency, not as crashes.
+
+## Layered File Systems
+
+The demo’s child used a **100 MB** Ubuntu folder. Do we copy 100 MB per container? No. A **layer** is a **tarball of changes** (files added, modified, deleted), and an **image is a stack of layers**, combined at runtime by **OverlayFS**: several **read-only lower** directories plus one **writable upper** directory, shown as one view. A **read** finds the file in the topmost layer that has it. A **write** **copies the file up** into the upper layer and changes it there (**copy-on-write**); lower layers never change. A deletion is recorded as a **whiteout** marker in the upper layer. **Ten containers from one image share every layer**, each adding only a thin writable layer. Write a file, remove the container, and the file is **gone**: container file systems are **disposable**, so persist data in volumes, databases or object storage.
+
+```stack title="OverlayFS: one private writable layer over shared read-only layers" flow="Reads|Copy-up"
+upper | Container layer | writable, private, deleted with the container {accent}
+L3 | COPY board | your binary
+L2 | RUN apt-get … | CA certificates, time zones
+L1 | FROM debian | the base file system {muted}
+```
+
+<Callout kind="try" title="Try it yourself">
+
+OverlayFS is an ordinary mount. With four empty folders you can build the merged view yourself; the leftmost `lowerdir` is the top of the stack:
+
+```sh
+mount -t overlay overlay \
+  -o lowerdir=/layers/3:/layers/2:/layers/1,upperdir=/c1/upper,workdir=/c1/work \
+  /c1/merged
+```
+
+Edit a file under `/c1/merged`, and you will find the changed copy in `/c1/upper` while `/layers` stays untouched. Docker and containerd do exactly this for every container.
+
+</Callout>
+
+## Images and Registries
+
+A **blob** is binary data that only makes sense as a whole. A **container image** is three kinds of document plus blobs: **layers** (blobs identified by the **SHA-256 of their bytes**); a **config** (JSON listing the layers in order, plus the command, environment, working directory and ports); and a **manifest** (JSON pointing to the config and each layer, with sizes and hashes). The image’s identity, its **digest**, is the **hash of the manifest**. Tags like `ubuntu:24.04` **point to a digest**, and they can be moved; a digest never changes. Images built for several CPU architectures add one more level: the tag points to an **index**, which lists one manifest per platform, and the client picks its own. Think of an image as **a Git commit for a file system**. Because everything is addressed by hash, images sharing a base layer **share it**, and changing one Dockerfile line changes only the layers after it.
+
+A **registry** is where images live between **build** and **run**, which may happen on different machines. It is an **HTTP server** with two kinds of objects: **blobs**, fetched by digest, and **manifests**, fetched by tag or digest. A **push** asks, for each layer and the config, "do you already have this digest?" (a `HEAD` request), uploads only the blobs the registry **lacks**, and finally `PUT`s the manifest under the tag. A **pull** fetches the manifest and downloads only the **missing layers**, which is why pulling a new version after a small code change takes **seconds**:
+
+```sequence title="docker pull: the manifest first, then only the missing layers"
+S: Server [server] (docker pull)
+R: Registry [storage] (ghcr.io)
+S -> R: GET /v2/acme/board/manifests/3f9a1c2
+    Accept: application/vnd.oci.image.manifest.v1+json
+R --> S: 200 OK {ok}
+    Docker-Content-Digest: sha256:4f1c…
+    config: sha256:9b2e…
+    layers: sha256:a81f…, sha256:c03d…, sha256:77e0…
+note over S: a81f… and c03d… are already on disk
+S -> R: GET /v2/acme/board/blobs/sha256:77e0…
+R --> S: 200 OK: the one new layer {ok}
+S -> R: GET /v2/acme/board/blobs/sha256:9b2e…
+R --> S: 200 OK: the config JSON
+```
+
+Docker Hub, GitHub’s registry (`ghcr.io`) and every major cloud offer one; you can even run your own in a container. The API is standardised, so every tool and every registry speak the same protocol.
+
+## Dockerfiles
+
+A **Dockerfile** is the recipe for the layers. `FROM` picks the base image, whose layers you inherit; after that, each `RUN`, `COPY` and `ADD` adds **one layer**, while instructions such as `ENV`, `USER`, `EXPOSE` and `CMD` only change the image’s config. The builder **caches** each step by its instruction and inputs (for `COPY`, a checksum of the files), and reuses the cache **top-down until the first instruction whose inputs changed**; everything after it rebuilds.
+
+**Order matters.** Copy the whole source tree before installing dependencies, and every code change reinstalls every dependency. Copy **only the manifest** first, install, **then** copy the source: code changes a hundred times a day, dependencies rarely, so only the last layers rebuild. Then use a **multi-stage build**: stage one has the compiler, dev dependencies and build tools; the final stage starts from a **small base** and copies in **only what runs**. The compiler never ships, and neither do its vulnerabilities.
+
+<Tabs>
+<Tab label="Node.js">
+
+```dockerfile title="Dockerfile (Node.js, TypeScript compiled to dist/)"
+# syntax=docker/dockerfile:1
+
+# Stage 1: install everything, compile, then drop dev dependencies
+FROM node:22-bookworm-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build && npm prune --omit=dev
+
+# Stage 2: production dependencies and compiled code only
+FROM node:22-bookworm-slim
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY package.json ./
+# The image's built-in "node" user, written as a number so Kubernetes can verify it
+USER 1000:1000
+EXPOSE 8080
+# Exec form with node itself as PID 1, so it receives SIGTERM directly (not via npm start)
+CMD ["node", "dist/server.js"]
+```
+
+</Tab>
+<Tab label="Python">
+
+```dockerfile title="Dockerfile (Python, FastAPI)"
+# syntax=docker/dockerfile:1
+
+# Stage 1: build a virtual environment (add compilers here if a package needs them)
+FROM python:3.13-slim AS build
+RUN python -m venv /venv
+ENV PATH="/venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Stage 2: the same base, the finished venv, the code, an unprivileged user
+FROM python:3.13-slim
+RUN useradd --uid 10001 --no-create-home app
+ENV PATH="/venv/bin:$PATH" PYTHONUNBUFFERED=1
+COPY --from=build /venv /venv
+WORKDIR /app
+COPY . .
+USER 10001
+EXPOSE 8080
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]
+```
+
+</Tab>
+<Tab label="Go">
+
+```dockerfile title="Dockerfile (Go)"
+# syntax=docker/dockerfile:1
+
+# Stage 1: the full Go toolchain
+FROM golang:1.25 AS build
+WORKDIR /src
+# Dependency manifests first: they change rarely, so this layer stays cached
+COPY go.mod go.sum ./
+RUN go mod download
+# Source code last: it changes on every commit
+COPY . .
+ARG COMMIT=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.commit=${COMMIT}" -o /board ./cmd/board
+
+# Stage 2: just the static binary, on a base with no shell and no package manager
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /board /board
+# 65532 is distroless's "nonroot" user
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/board"]
+```
+
+</Tab>
+</Tabs>
+
+The Go image is the extreme case: the build stage weighs hundreds of megabytes, while the final image is a few megabytes of distroless base plus your binary. Pair every Dockerfile with a `.dockerignore`, so the build context never contains your local `node_modules`, build output, `.git` or secrets:
+
+```text title=".dockerignore"
+.git
+node_modules
+dist
+*.log
+.env
+```
+
+Then build and tag with the commit, exactly as the pipeline does:
+
+```sh
+docker build --build-arg COMMIT=$(git rev-parse --short HEAD) \
+  -t ghcr.io/acme/board:$(git rev-parse --short HEAD) .
+```
+
+<Callout kind="warning" title="Comments in Dockerfiles go on their own line">
+
+A Dockerfile treats `#` as a comment **only at the start of a line**. `COPY go.mod go.sum ./  # changes rarely` is read as copying five sources (`go.mod`, `go.sum`, `./`, `#`, `changes`) into a folder called `rarely`, and the build fails or does something odd. Put the comment on the line above.
+
+</Callout>
+
+<MCQ q="A Dockerfile runs `COPY . .` and then `RUN npm ci`. You change one line in a route handler and rebuild. What happens?" options={["Only the COPY layer rebuilds; npm ci is cached", "The COPY layer and everything after it rebuild, so all dependencies are reinstalled", "Nothing rebuilds, because package.json did not change", "The whole image, base included, is rebuilt from scratch"]} answer={1}>
+
+The cache is reused only until the first instruction whose inputs changed. `COPY . .` includes your handler, so it changes, and every later step, `npm ci` included, runs again. Copy `package.json` and the lock file first, install, and copy the rest afterwards.
+
+</MCQ>
+
+## What docker run Does
+
+The `docker` command is only a **client**. It talks over a socket to the **dockerd** daemon, which hands the job to **containerd**, which manages image and container life cycles (pulling layers, setting up the overlay mount). containerd starts a small **shim** process, which runs **runc**. runc reads a **JSON description** of the container, makes the **system calls** (`clone`, `unshare`), **writes the cgroup files**, **changes root** (with `pivot_root`, a stronger cousin of `chroot`), starts your process, and exits, leaving the shim as its parent to collect its exit code.
+
+```arch title="Who does what when a container starts"
+direction down
+cli: docker CLI [terminal] (just a client)
+kubelet: kubelet [container] (Kubernetes node agent)
+dockerd: dockerd [server] (Docker's daemon)
+ctrd: containerd [service] (images, snapshots, a shim per container)
+runc: runc [cpu] (namespaces, cgroups, pivot_root)
+proc: Your process [cpu] (PID 1 in its namespaces) {accent}
+cli -> dockerd: REST over docker.sock
+dockerd -> ctrd: gRPC
+kubelet -> ctrd: CRI
+ctrd -> runc: via the shim
+runc -> proc: exec, then exits
+```
+
+Why so many programs? Because of the **Open Container Initiative (OCI)** standard, which defines the **image format**, how a **runtime** is told to run one, and how a **registry** serves them. That is why an image built with Docker runs in a cluster with **no Docker at all**: Kubernetes talks to containerd directly through the **CRI** (Container Runtime Interface). And runc’s C source creates namespaces in three stages with the **same system calls** as our toy.
+
+## A Good Image
+
+1. **Small**: fewer files to patch and to download on every deploy.
+2. **One process**: only your service; no init system, no cron, no SSH server.
+3. **Non-root**: an unprivileged user, ideally given as a **numeric UID**, so a hole in your code doesn’t become root in the container, and so Kubernetes can enforce `runAsNonRoot`.
+4. **Pinned**: a specific base version, **never `latest`**, so builds reproduce next year. The strictest form pins the digest (`FROM node:22-bookworm-slim@sha256:…`) and lets a bot such as Dependabot or Renovate open pull requests to bump it.
+5. **Scanned**: new vulnerabilities are published every day; a **scanner** (Trivy, Grype, Docker Scout) matches your image’s package list against them and tells you what to patch.
+
+You don’t always write the Dockerfile yourself. Platforms such as **Heroku**, **Render** and **Railway** can detect your app from `package.json`, `go.mod`, `requirements.txt` or `Cargo.toml` and build an image for you, using **buildpacks** (an idea that started at Heroku) or similar builders.
+
+<Ornament />
+
+## One Machine
+
+Start with the foundation. On Linux, **running a service** means three things: a **process** the OS starts at boot and **restarts when it dies**; a **reverse proxy** on port 80 or 443 that **terminates TLS** and forwards to it; and **logs** you can read. **systemd**, the init system of every mainstream distribution, handles the first: a **unit file** says what to run, as which user, and to **restart on failure**; standard output goes to the **journal**, read with `journalctl -u board`. For containers, the command in the unit file is simply `docker run`.
+
+```ini title="/etc/systemd/system/board.service"
+[Unit]
+Description=Task board API
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=board
+EnvironmentFile=/etc/board/env
+ExecStart=/usr/local/bin/board
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The request path: your **domain** resolves to the machine’s IP; the **firewall** allows 80 and 443; the **reverse proxy** (Nginx or Caddy) forwards to the **process**. For HTTPS, the proxy needs a **certificate**, and getting one used to be a chore. Now it is a protocol, **ACME**, run at scale by **Let’s Encrypt**, a free certificate authority. The server’s ACME client generates a key and asks for a certificate for a name; the authority sets a **challenge** (put a random token at a URL on port 80, or in a DNS record); the client completes it; the authority **fetches the token from several places on the internet**, convincing itself you control the domain; then it signs. Let’s Encrypt certificates have lasted **90 days** on purpose, with clients renewing about a month before expiry, so a stolen key is useful for weeks at most; the whole industry is moving shorter still, and the CA/Browser Forum has voted to cap public certificates at **47 days by 2029**. Short lives only work because renewal is automatic. **Caddy** does all of this by itself: give it a domain, and it obtains and renews certificates.
+
+```text title="Caddyfile: the complete configuration, HTTPS included"
+board.example.com {
+    reverse_proxy localhost:8080
+}
+```
+
+## Many Machines
+
+More users means scaling out ([Scaling, part 1](/backend/scaling-part-1/)). With **three machines**, deploying gets harder: build the image, run it everywhere, start the new version and stop the old, with **no downtime** and no user ever seeing a 500. A well-known tool for doing this over SSH is **Kamal**. It connects to each host and installs Docker if missing; logs in to the registry, builds and pushes the image; on each host, pulls it and starts the **new container beside the old one**; **waits until it is healthy** via an unauthenticated health endpoint (`/up` by default); tells its **proxy** to send traffic to it; and only then **stops the old container**.
+
+## Pets vs Cattle
+
+Everything so far treats machines as **precious pets**, maintained, patched and repaired by hand until each becomes a unique **snowflake** ([twelve-factor app](/backend/twelve-factor-app/)), understood by one or two people whose knowledge leaves with them. The alternative is **cattle**: with three or four instances, **never SSH in to change something**; change the code and **redeploy**, replacing old instances with new ones, or one server **drifts** from the rest. This is **immutable infrastructure**: a server is **never modified after it starts, only replaced**. Containers made it cheap, because the unit you replace is just an **image**. Everything about clusters rests on this assumption.
+
+## Kubernetes
+
+Now you have **40 containers on 10 machines**. Which runs where? If a machine dies, who notices and starts replacements? If traffic doubles, who adds copies? On a new version, who replaces 40 containers in the right order with no downtime? An **orchestrator**, and the famous one is **Kubernetes**, the open-source descendant of **Borg**, a system Google ran internally for years.
+
+Kubernetes is **declarative**. You don’t tell it **what to do**; you tell it the **end state** ("three copies of this image, on this port, with this much memory"), which the **API server** stores in **etcd**, a distributed key-value store. **Controllers** watch the store and **compare desired with actual**: you asked for three and two are running, so one more is created; a machine dies and the count falls, so another is created. Around them sit the **scheduler** (choosing a machine for each new pod), the **controller manager** (the built-in loops), the **kubelet** on every node (making the node match what the API server says) and **kube-proxy** (service networking).
+
+One rule makes the whole system easy to reason about: **every component talks only to the API server**. A controller never starts a container; it writes a Pod object. The scheduler never starts one either; it writes the chosen node into that Pod. Only the kubelet on that node actually runs anything.
+
+```sequence title="kubectl apply: everyone watches the API server"
+K: kubectl [terminal]
+A: API server [gateway] (state in etcd)
+C: Controllers [worker] (and the scheduler)
+N: kubelet [container] (on each node)
+K -> A: apply Deployment
+    replicas: 3
+A --> K: created {ok}
+A ~> C: watch: new Deployment
+C -> A: create ReplicaSet, Pods
+C -> A: bind Pods to nodes
+A ~> N: watch: a Pod for me
+note over N: pull image, start it
+N -> A: Running, Ready
+```
+
+The basic unit is a **pod**: **one or more containers on one machine**, sharing a network namespace and volumes. Usually it is just your container, but sometimes a **helper** rides along, such as a log shipper or a local proxy. The pod is what gets **scheduled**, gets **its own IP** (so two pods can both use port 80), and gets **killed**. When its machine dies, it is **gone for good**. Pods are found by **labels**, like `app=api`. You never create pods by hand; three mechanisms manage them:
+
+- A **ReplicaSet** keeps **N pods** from a template running.
+- A **Deployment** owns ReplicaSets. Change the template (a new image), and it creates a **new ReplicaSet** and moves the count across. You write Deployments, never ReplicaSets.
+- A **Service** gives a group of **mortal** pods a **fixed virtual IP and DNS name**, forwarding to pods matching its selector. Other services call it **by name**.
+
+Traffic from outside arrives through an **Ingress** (or its successor, the **Gateway API**; the Ingress API is frozen, and new features go into Gateway), which maps a hostname and path to a service by programming a real load balancer: **domain, load balancer, service, pods**. The pods change on every deploy; everything in front of them is stable.
+
+```arch title="Traffic from outside: everything in front of the pods is stable"
+direction down
+user: Clients [browser]
+lb: Cloud load balancer [lb] (api.example.com)
+gw: Ingress or Gateway [gateway] (host and path rules)
+svc: Service api [service] (stable virtual IP and DNS name)
+p1: pod app=api [container] (10.0.1.17)
+p2: pod app=api [container] (10.0.2.9)
+p3: pod app=api [container] (10.0.3.4)
+user => lb: HTTPS
+lb -> gw
+gw -> svc: /api
+svc -> p1, p2, p3
+```
+
+Configuration comes from **ConfigMaps** (non-sensitive) and **Secrets** (sensitive, given only to pods that ask), mounted as environment variables or files. Know that a Secret is only **base64-encoded**, not encrypted: protect it with RBAC and turn on encryption at rest, or keep the real values in a secret manager. Each container declares **resources**: a **request** (reserved for it, used by the scheduler) and a **limit** (a hard ceiling), enforced by the cgroups we met earlier.
+
+Here is a Deployment you could ship, with a Service in front of it:
+
+```yaml title="k8s/api.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 3
+  revisionHistoryLimit: 10          # old ReplicaSets kept, scaled to 0, for rollback
+  selector:
+    matchLabels: { app: api }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1                   # at most 3 + 1 = 4 pods during an update
+      maxUnavailable: 0             # never fewer than 3 ready pods
+  template:
+    metadata:
+      labels: { app: api }
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true          # refuse to start an image whose user is root
+      containers:
+        - name: api
+          image: ghcr.io/acme/api@sha256:4f1c...   # pinned by digest
+          ports:
+            - containerPort: 8080
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          startupProbe:             # holds the other probes until the app has started
+            httpGet: { path: /health, port: 8080 }
+            periodSeconds: 2
+            failureThreshold: 30    # up to 60 s to start
+          readinessProbe:           # fails: no traffic, nothing restarts
+            httpGet: { path: /ready, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:            # fails: the container is restarted
+            httpGet: { path: /health, port: 8080 }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              sleep: { seconds: 5 } # Kubernetes 1.30+: let endpoints update before SIGTERM
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector: { app: api }
+  ports:
+    - port: 80
+      targetPort: 8080
+```
+
+<Callout kind="production" title="runAsNonRoot wants a number">
+
+`runAsNonRoot: true` makes the kubelet check the image’s user before starting it. If the Dockerfile says `USER node` or `USER app`, a name, the kubelet cannot prove it isn’t root, and the pod fails with an error saying the image has a non-numeric user. That is why the Dockerfiles above use `USER 1000:1000`, `USER 10001` and `USER 65532:65532`.
+
+</Callout>
+
+## Rolling Updates and Probes
+
+Change the image, and the Deployment controller shifts pods from the old ReplicaSet to a new one **in steps**, bounded by `maxSurge` (how many pods above the desired count) and `maxUnavailable` (how many below), both **25%** by default. Percentages are turned into pod counts with a twist: **surge rounds up, unavailable rounds down**. With three replicas, 25% is 0.75, so the defaults mean one extra pod and zero unavailable, exactly the values written out above: start one new pod, **wait until it is ready**, stop one old pod, repeat.
+
+```timeline title="Rolling update: 3 replicas, maxSurge 1, maxUnavailable 0" unit="s"
+v1 pod A | 0-10 io "v1 serving", 10-14 warn "drain"
+v1 pod B | 0-20 io "v1 serving", 20-24 warn "drain"
+v1 pod C | 0-30 io "v1 serving", 30-34 warn "drain"
+v2 pod 1 | 0-10 idle "not ready", 10-36 ok "v2 serving"
+v2 pod 2 | 10-20 idle "not ready", 20-36 ok "v2 serving"
+v2 pod 3 | 20-30 idle "not ready", 30-36 ok "v2 serving"
+mark 10 "first v2 ready"
+mark 30 "last v2 ready"
+```
+
+Two safety nets are built in. A new pod receives **no traffic until it is ready**, so with `maxUnavailable: 0` a broken image can only **stall** the rollout, never take the service down. And the old ReplicaSet is kept at **zero replicas**, not deleted, for **easy rollback**. Kubernetes does not roll back by itself: if the rollout makes no progress for `progressDeadlineSeconds` (600 by default), it marks it as failed, and you or your pipeline decide. In my demo, pods changed one at a time with no errors, and both versions were live for about **30 seconds**. From a terminal it looks like this:
+
+```text frame="terminal" title="A rolling update, and a rollback"
+$ kubectl apply -f k8s/api.yaml
+deployment.apps/api configured
+service/api unchanged
+$ kubectl rollout status deployment/api
+Waiting for deployment "api" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "api" rollout to finish: 2 out of 3 new replicas have been updated...
+Waiting for deployment "api" rollout to finish: 1 old replicas are pending termination...
+deployment "api" successfully rolled out
+$ kubectl rollout undo deployment/api
+deployment.apps/api rolled back
+```
+
+Notice the **drain** at the end of each old pod’s life. When a pod is told to stop, Kubernetes removes it from the Service and sends it `SIGTERM` at roughly the same time, so for a moment requests can still arrive. The `preStop` sleep gives the load balancers time to notice; then your process should stop accepting new connections, finish the requests in flight, and exit, all within `terminationGracePeriodSeconds` (after which it gets `SIGKILL`). We built that carefully in [the graceful shutdown chapter](/backend/graceful-shutdown/).
+
+What decides "ready" and "alive"? Three probes:
+
+| Probe | Decides | On failure |
+| --- | --- | --- |
+| Readiness | Whether the pod **receives traffic** | Removed from the service; **nothing restarts** |
+| Liveness | Whether the container is **alive** | Killed and **restarted** |
+| Startup | Whether a slow starter has **finished starting** | Holds the other probes until it has |
+
+The classic pitfall: a **liveness probe that touches the database**. The database slows; the probe times out; the kubelet restarts **perfectly healthy** pods in a **wave**, and the restarts slow the database further. **Liveness asks only whether the process is stuck; readiness asks whether it can serve right now.** Here are both endpoints, with readiness also switched off on `SIGTERM`, in three stacks:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js (Express 5)"
+import express from 'express';
+
+const app = express();
+let ready = false;
+
+app.get('/health', (req, res) => {
+  res.sendStatus(200);                 // liveness: the event loop answers. No database calls here.
+});
+
+app.get('/ready', (req, res) => {
+  res.sendStatus(ready ? 200 : 503);   // readiness: should I get traffic right now?
+});
+
+const server = app.listen(8080, async () => {
+  await db.connect();                  // your data layer: warm up before taking traffic
+  ready = true;
+});
+
+process.on('SIGTERM', () => {          // the kubelet asks us to stop
+  ready = false;
+  server.close(() => process.exit(0)); // stop accepting, finish in-flight requests, then exit
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI, run by uvicorn)"
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Response
+
+state = {"ready": False}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await db.connect()          # your data layer: warm up before taking traffic
+    state["ready"] = True
+    yield                       # uvicorn serves requests here
+    state["ready"] = False      # SIGTERM: uvicorn stops accepting, drains, then runs this
+    await db.disconnect()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}     # liveness: the event loop answers. No database calls here.
+
+
+@app.get("/ready")
+async def ready(response: Response):
+    if not state["ready"]:
+        response.status_code = 503
+    return {"ready": state["ready"]}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (net/http, Go 1.22+)"
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func main() {
+	var ready atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK) // liveness: the process answers. No database calls here.
+	})
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv := &http.Server{Addr: ":8080", Handler: mux}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	ready.Store(true) // after warm-up: connections opened, caches loaded
+
+	<-ctx.Done() // SIGTERM from the kubelet
+	ready.Store(false)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	srv.Shutdown(shutdownCtx) // stop accepting, finish in-flight requests
+}
+```
+
+</Tab>
+</Tabs>
+
+Should readiness check the database? Be careful: if every pod’s readiness depends on the same database, one database blip takes **every** pod out of the Service at once, and clients get connection errors instead of a clean 503. Many teams keep readiness local (warmed up, not shutting down) and let the handlers report dependency failures.
+
+Scaling is now just a number: set `replicas: 10`, and seven more pods appear. The **Horizontal Pod Autoscaler** changes the number for you, adding pods when average CPU (measured against the pods’ CPU **requests**) exceeds your target and removing them below it, within limits you set.
+
+<MCQ q="A Deployment has `replicas: 4` and the default strategy (maxSurge 25%, maxUnavailable 25%). During a rolling update, what are the most pods that can exist and the fewest that must be available?" options={["At most 5 pods, at least 3 available", "At most 4 pods, at least 4 available", "At most 5 pods, at least 4 available", "At most 8 pods, at least 2 available"]} answer={0}>
+
+25% of 4 is exactly 1, so the rounding doesn’t matter here: one pod above the desired count (5 in total) and one below it (3 available). With 3 replicas the answer would change, because surge rounds 0.75 up to 1 and unavailable rounds it down to 0.
+
+</MCQ>
+
+## Do You Need Kubernetes?
+
+My opinion, shared by many: **start small** and adopt complexity **as you earn it**. One machine with **systemd**, **Docker Compose** or a **hosting platform**; with real traffic, several machines with **Kamal**. Kubernetes should become a **natural next step**, not a day-one default.
+
+<Ornament />
+
+## Delivery vs Deployment
+
+**Continuous delivery** means the software is **always deployable**: every merged commit passes the full pipeline, and at any moment someone can **press a button** to release it. That is a **technical** property. **Continuous deployment** means the pipeline **presses the button too**: every passing change goes to production automatically. That is a **business** decision. A team can have continuous delivery and still release weekly (customers want a weekly changelog; compliance wants a review), but you can’t have continuous deployment without continuous delivery.
+
+## Deployment Strategies
+
+| Strategy | How | Trade-off |
+| --- | --- | --- |
+| Recreate | Stop all old, start all new | Simplest, but a **gap**: even seconds of errors and blank pages |
+| Rolling | Replace copies one at a time, gated by readiness | Zero downtime, but **both versions** serve at once |
+| Blue-green | A full idle copy (green) gets the new version; switch the router | One version at a time and **instant rollback**, at **double cost** during the switch |
+| Canary | Send 10% of traffic to the new version, compare metrics, widen | Limits blast radius; needs metrics |
+| Progressive | An automated canary: a controller widens and rolls back by itself | Hands-off, if your metrics are good |
+
+Rolling updates we just watched. The other two big ideas differ in **how traffic moves**: blue-green moves **all of it at once** between two complete environments; canary moves it **a slice at a time** while you watch.
+
+<Compare left="Blue-green" right="Canary">
+<div>
+
+```arch title="Blue-green: flip all traffic at once"
+direction down
+r: Router [lb] (load balancer)
+green: Green, v2 [server] (full copy, live) {ok}
+blue: Blue, v1 [server] (idle, for rollback) {muted}
+r -> green: 100%
+r --> blue: 0%
+```
+
+Rollback is flipping the router back, in seconds, because v1 is still running. The price: two full environments while you switch, and database changes that both versions can live with.
+
+</div>
+<div>
+
+```arch title="Canary: a small slice first"
+direction down
+r: Router [lb] (weighted)
+stable: Stable, v1 [server] (most traffic)
+canary: Canary, v2 [server] (one pod) {warn}
+m: Metrics [monitor] (errors, latency)
+r -> stable: 90%
+r -> canary: 10%
+stable, canary ~> m
+```
+
+If the canary’s error rate or latency is worse than the stable version’s, you stop and roll back having hurt 10% of requests for a few minutes, not 100%.
+
+</div>
+</Compare>
+
+In Kubernetes, a plain Service splits traffic by **pod count** (one canary pod beside nine stable ones gets roughly 10%). For exact percentages, use weights in the **Gateway API**:
+
+```yaml title="k8s/route.yaml: send 10% of requests to the canary"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api
+spec:
+  parentRefs:
+    - name: public-gateway
+  hostnames: ["api.example.com"]
+  rules:
+    - backendRefs:
+        - name: api-stable
+          port: 80
+          weight: 90
+        - name: api-canary
+          port: 80
+          weight: 10
+```
+
+Moving the weights by hand (10, then 50, then 100) is a canary. Letting a controller such as **Argo Rollouts** or **Flagger** move them while it checks your metrics, and roll back on its own, is **progressive delivery**.
+
+## GitOps
+
+So far the pipeline **pushes** to the cluster. Many large teams use **GitOps** instead, a practice with four properties: the system’s **desired state** is written **declaratively** in files; those files live in **Git**, so every change is versioned, reviewable and reversible; an **agent inside the cluster pulls** them and applies them; and any change made **directly** in the cluster is **detected and reverted**, because the files are the single source of truth. **Every deploy is a pull request** changing an image digest; **merging is deploying**. The pipeline **never holds cluster credentials**: it only pushes an image and opens a PR. The best-known agents are **Argo CD** and **Flux**. I see GitOps as the perfect middle ground between systemd-and-Kamal simplicity and a hand-managed cluster.
+
+```arch title="GitOps: CI pushes images, the cluster pulls its own state"
+ci: CI pipeline [worker] (tests, builds)
+reg: Registry [storage] (images by digest)
+cfg: Config repo [file] (manifests in Git)
+agent: Argo CD or Flux [container] (inside the cluster)
+k8s: Cluster [cloud] (pods)
+ci -> reg: push image
+ci -> cfg: PR: bump digest
+agent ~> cfg: pull
+agent -> k8s: apply, revert drift
+k8s ~> reg: pull image
+```
+
+Environments fit the same model: development, staging and production are **the same image with different config** ([twelve-factor app](/backend/twelve-factor-app/)). A **preview environment** is created for **every pull request**, so reviewers try changes live, and destroyed on merge. **Promotion** moves **the same artifact** from one environment to the next, often through a human **approval gate**.
+
+## Infrastructure as Code
+
+All of this runs on machines, load balancers, DNS records and security groups that someone created by clicking in a console. The test: could you **rebuild your infrastructure, identically, in a brand-new cloud account, in one hour**? With perfect notes, maybe; without the person who built it, almost certainly not. **Infrastructure as code** writes machines, networks, permissions and configuration in **files**, under **version control**, and a tool **applies** them to a cloud account. Run it any number of times, and you get the same infrastructure.
+
+| Category | Purpose | Tools |
+| --- | --- | --- |
+| Provisioning | Create machines, networks, cloud services | **Terraform**, **OpenTofu** |
+| Configuration | Install and configure software on a machine | **Ansible** |
+| Image baking | Build machine images ready at boot | **Packer** and **cloud-init** |
+
+With **Terraform**, you describe resources in blocks, run `plan` to **review** what will change, and `apply` to make the cloud API calls. After HashiCorp moved Terraform to a source-available licence in 2023, **OpenTofu** became a fully open-source fork under the Linux Foundation. Terraform remembers which block is which real resource in a **state file**, holding the cloud’s resource IDs. **Lose it**, and Terraform believes nothing exists. **Two copies** on two laptops overwrite each other, so keep state in a **remote store with locking**. And state contains every attribute the cloud returns, **secrets included**, so **never commit it**; store it **encrypted**.
+
+```hcl title="security.tf: HTTPS open to the world, nothing else"
+resource "aws_security_group" "api" {
+  name = "api"
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+```
+
+**Drift** happens when someone changes infrastructure **by hand** in an emergency. Terraform’s files still describe the old state, so on the next plan it sees the manual change as something to **undo**: for Terraform, the code is the truth. In my demo, `plan` on two machines and a security group showed nothing to change. Then I **opened port 22 to the world** with the CLI; the next `plan` proposed **one change, closing it**, and `apply` did exactly that:
+
+```text frame="terminal" title="terraform plan, after a manual change (trimmed)"
+$ terraform plan
+  # aws_security_group.api will be updated in-place
+  ~ resource "aws_security_group" "api" {
+      ~ ingress = [
+          - {
+              - cidr_blocks = ["0.0.0.0/0"]
+              - from_port   = 22
+              - to_port     = 22
+              …
+            },
+            # (1 unchanged element hidden)
+        ]
+    }
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+<Ornament />
+
+## SLIs, SLOs and SLAs
+
+Pipelines, immutable servers and IaC are **internal** virtues. **Users don’t care** how your servers were built; they care about **results**, so we measure those.
+
+| Term | Meaning | Example |
+| --- | --- | --- |
+| SLI | A measurement users care about | % of requests succeeding; % answered within 300 ms |
+| SLO | A **target** for an SLI **over a window** | 99% of requests succeed over 30 days |
+| SLA | A **contract** with **consequences** | Below 99.9% in 30 days, you get a refund |
+
+A 30-day window has 43,200 minutes. **99.9%** of it allows about **43 minutes** of downtime; **99.99%**, about **4.3 minutes**. **Each extra nine promises ten times more.**
+
+```chart bar unit="min" scale=log title="Allowed downtime in a 30-day window"
+99%: 432
+99.9%: 43.2 {warn}
+99.95%: 21.6 {warn}
+99.99%: 4.32 {err}
+99.999%: 0.432 {err}
+```
+
+A 99.9% objective leaves a 0.1% allowance, which teams treat as an **error budget**, tracked and **spent deliberately** on deployments, maintenance, experiments and risky migrations. It isn’t a licence for careless code. While budget remains, teams ship freely. Once it is spent (it is the 23rd, and yesterday’s outage used the month’s 43 minutes), they **freeze deployments** and put everything into reliability until it recovers. Notice what this does to the old dev-versus-ops fight: the budget is **one number both sides agreed on**, and it decides when to slow down.
+
+## On-Call and Incidents
+
+Because indicators are numbers, they can trigger alerts, and someone must answer: the **on-call** engineer. With three engineers, one is on call each week, responding to **pages**, with a second as **backup**. ("Paging" comes from the pagers that came before mobile phones; today, paging services send urgent notifications from your observability alerts, as in [the observability chapter](/backend/observability/).)
+
+When a page becomes an **outage**, teams use a small structure. An **incident commander** holds the big picture (effects, symptoms, likely causes) but **doesn’t fix** anything. **Engineers** do the fixing. A **communicator** updates the public **status page** and keeps managers informed, so the fixers never stop to write updates. An **incident document** records the timeline: what happened when, what was tried, what resulted. And the **first goal is to stop the damage, not to find the root cause**: **roll back** the deployment, **turn off** the feature flag, **disable** the feature. Restore the service to how it was an hour ago; investigate afterwards.
+
+## Blameless Postmortems
+
+Once things are stable and the root cause is found, publish a **postmortem**: a minute-by-minute **timeline**, the **user impact** (who was affected and who wasn’t), the **root cause**, and the **next steps** so it never recurs. A real example: in **Cloudflare’s** major outage of November 2025, a **permission change in a database** made a query **return duplicate rows**; a **configuration file doubled in size**; the software reading it had a **size limit**, and **failed**. Their write-up has a timeline, an impact table, causes and actions.
+
+And **no one is named or blamed**. Not to be nice, but because blame **prevents learning**: say "this person typed the wrong command," and you never learn **why it seemed right to them**. Every software failure is a human failure, and you can only prevent it by understanding the human’s view. **Blame systems, never people.** Most postmortems point back to the same principles: **design for failure** (every machine and dependency will fail eventually); keep **deployment simple**; and make **one change at a time**, so when something breaks, you know what changed.
+
+## Chaos and the Supply Chain
+
+**Chaos engineering** causes failure **on purpose**: kill a pod in production during business hours and watch the ReplicaSet replace it; remove a machine and watch pods reschedule; add latency to a dependency and check that timeouts fire. The goal is to prove your safety nets work **before** a real outage tests them. In my demo, I deleted one of three pods; it showed **terminating** while its replacement was already **pending**, then **creating**, then **running**:
+
+```text frame="terminal" title="kubectl delete pod, then kubectl get pods"
+$ kubectl delete pod api-7d9c6b8f5d-2xkqp --wait=false
+pod "api-7d9c6b8f5d-2xkqp" deleted
+$ kubectl get pods -l app=api
+NAME                   READY   STATUS              RESTARTS   AGE
+api-7d9c6b8f5d-2xkqp   1/1     Terminating         0          3h12m
+api-7d9c6b8f5d-8hzvw   1/1     Running             0          3h12m
+api-7d9c6b8f5d-k4m2n   1/1     Running             0          3h12m
+api-7d9c6b8f5d-x9t7c   0/1     ContainerCreating   0          2s
+```
+
+Finally, where does the code in your image come from? Some is yours; the rest (the base image, the runtime, hundreds of packages) is **someone else’s**: your **software supply chain**. Two failures are common. A dependency **disappears or changes**, breaking thousands of builds. Or one is **poisoned**: in **2024**, **xz**, a compression library that most Linux systems depend on, shipped a **backdoor** aimed at SSH servers. The payload hid in binary **test files** in the repository, and the script that activated it existed **only in the release tarball**, so reviewers reading the source never saw it run. It was caught, before it reached most stable distributions, by an engineer who noticed SSH logins taking half a second longer than usual. The defences you already know: **pin** every dependency and base image (never `latest`), and **scan** everything against public vulnerability databases. Mature teams add **signed images** and **build provenance**, so a cluster can refuse anything their own pipeline didn’t build.
+
+## Looking Back
+
+We went from one process on localhost to a fleet that deploys itself. None of the tools matter as much as the idea underneath them: **make every change small, automatic and reversible**, then measure what users feel.
+
+<KeyPoints title="Remember">
+
+- **DevOps** is the journey from commit to running service; make deployment **small, cheap and boring**. DORA shows speed and stability rise **together**.
+- **CI** daily, **trunk-based** branches with **feature flags**, **reproducible** builds stamped with the **commit**, pipelines ordered **fast and cheap first**, cloud access through **OIDC**, not stored keys.
+- **Containers** are host processes isolated by **namespaces**, limited by **cgroups**, built from **OverlayFS** layers; images are hash-addressed and **OCI**-portable.
+- Good images: cache-friendly order, **multi-stage**, **small, single-process, non-root (numeric UID), pinned, scanned**. Comments in a Dockerfile go on their own line.
+- One machine: **systemd** and **Caddy** with automatic **ACME** certificates. Several: **Kamal**. Always **immutable**.
+- **Kubernetes** reconciles desired state, and every component talks only to the **API server**. Readiness gates traffic, liveness restarts, startup protects slow starters; never put the database in liveness.
+- A **rolling update** is bounded by `maxSurge` (rounds up) and `maxUnavailable` (rounds down). **Blue-green** flips all traffic, **canary** moves a slice; **GitOps** pulls state from Git.
+- **IaC** with Terraform or OpenTofu; guard the **state**; expect **drift** to be reverted.
+- **SLOs** and **error budgets** decide when to slow down; incidents stop the damage first; postmortems are **blameless**.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| DORA metrics | Lead time, deploy frequency, change failure rate, failed deployment recovery time. |
+| Trunk-based development | Short-lived branches merged into main; releases from main. |
+| OIDC | Short-lived, claim-scoped credentials instead of stored secrets. |
+| Namespace | A kernel feature giving processes their own view of a resource. |
+| cgroup | A kernel folder of limits on CPU, memory and processes. |
+| OverlayFS | Read-only layers plus a writable layer, shown as one file system. |
+| Multi-stage build | A Dockerfile whose final image copies only the output of earlier build stages. |
+| Image digest | The hash of an image’s manifest: its identity. |
+| OCI | The standard for images, runtimes and registries. |
+| ACME | The protocol for automated certificate issuance. |
+| Immutable infrastructure | Servers replaced, never modified after starting. |
+| Pod | One or more containers scheduled together on one node. |
+| ReplicaSet | Keeps N identical pods running; owned by a Deployment. |
+| Service | A stable virtual IP and DNS name in front of a changing set of pods. |
+| Readiness / liveness probe | Should it get traffic? / Is it stuck? |
+| maxSurge / maxUnavailable | How far above / below the desired pod count a rolling update may go. |
+| Blue-green deployment | Two full environments; the router flips between them. |
+| Canary release | A small share of traffic goes to the new version first. |
+| GitOps | Desired state in Git, pulled and enforced by an in-cluster agent. |
+| Terraform state | The mapping from code blocks to real cloud resources. |
+| Drift | Real infrastructure diverging from its code. |
+| Error budget | The failure an SLO allows, spent deliberately. |
+| Postmortem | A blameless write-up of an incident and its prevention. |
+
+## Check Your Understanding
+
+<MCQ q="Your deploy job declares `environment: production`, and the cloud role’s trust policy allows `sub` = `repo:acme/board:ref:refs/heads/main`. The job fails to assume the role. Why?" options={["The job is missing the `contents: write` permission", "With an environment, the token’s subject becomes `repo:acme/board:environment:production`, which the policy doesn’t allow", "OIDC tokens can’t be used from the main branch", "The temporary credentials expired before the step ran"]} answer={1}>
+
+When a job references an environment, GitHub puts the environment, not the branch, in the `sub` claim. Allow `repo:acme/board:environment:production` in the trust policy, and use the environment’s protection rules to control who can deploy.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why did dev and ops conflict, and what pattern resolved it?">
+
+Devs were rewarded for shipping, ops for stability. Making deployment small, cheap and boring (automation, one command, shared visibility).
+
+</Question>
+
+<Question q="What did DORA find about speed and stability, and why?">
+
+Frequent deployers were also more stable: small changes are easy to diagnose and fresh in the author’s mind.
+
+</Question>
+
+<Question q="Why merge at least daily, and why prefer trunk-based development for web services?">
+
+Daily merges keep conflicts small. Web services have one live version, so Git Flow’s release branches add nothing; flags hide unfinished work.
+
+</Question>
+
+<Question q="In what order should pipeline stages run, and what travels through them?">
+
+Fast and cheap first (lint, unit tests), then slower and more expensive (integration tests, staging, production), stopping at the first failure. One image, built once and tagged with the commit, travels through every stage.
+
+</Question>
+
+<Question q="How does OIDC improve on repository secrets?">
+
+No long-lived key is stored anywhere. Each job gets a signed token scoped to its repository and branch or environment, and trades it for credentials that expire within the hour.
+
+</Question>
+
+<Question q="How does a container differ from a VM?">
+
+A VM has its own kernel; a container is a host-kernel process given an isolated view and limits.
+
+</Question>
+
+<Question q="What do namespaces, cgroups and OverlayFS each provide?">
+
+What it sees; how much it uses; its shared, copy-on-write files.
+
+</Question>
+
+<Question q="Why does Dockerfile instruction order matter, and what does a multi-stage build buy you?">
+
+The cache is reused only until the first changed instruction, so rarely changing steps (copying the lock file, installing dependencies) must come first. A multi-stage build keeps compilers and dev dependencies in an earlier stage, so the final image holds only what runs: smaller, faster to pull, fewer vulnerabilities.
+
+</Question>
+
+<Question q="Trace `docker run` down to the system calls.">
+
+docker client, dockerd, containerd, a shim, runc, which calls clone/unshare, writes cgroups, changes root and execs, then exits, leaving the shim as the parent.
+
+</Question>
+
+<Question q="With 3 replicas and the default rolling-update settings, how does the rollout proceed?">
+
+25% of 3 is 0.75: maxSurge rounds up to 1 and maxUnavailable rounds down to 0. So one new pod starts, and only when it is ready is one old pod stopped; repeat three times.
+
+</Question>
+
+<Question q="What are the two safety nets of a rolling update?">
+
+No traffic before readiness; the old ReplicaSet kept at zero for rollback.
+
+</Question>
+
+<Question q="Why shouldn’t a liveness probe check the database?">
+
+A slow database would restart healthy pods in a wave, worsening the slowdown.
+
+</Question>
+
+<Question q="Why should a Dockerfile’s USER be numeric when the cluster sets runAsNonRoot?">
+
+The kubelet must prove the user isn’t root before starting the container. A name like `node` can’t be checked without the image’s passwd file, so the pod is refused; a UID like 1000 can.
+
+</Question>
+
+<Question q="Distinguish continuous delivery from continuous deployment.">
+
+Delivery: always deployable (technical). Deployment: shipped automatically (business choice).
+
+</Question>
+
+<Question q="How do blue-green and canary releases differ?">
+
+Blue-green runs two full environments and flips all traffic at once, with instant rollback. Canary sends a small share of traffic to the new version, compares its metrics with the stable version, and widens step by step.
+
+</Question>
+
+<Question q="What are the three dangers of Terraform state, and what is drift?">
+
+Losing it, conflicting copies, and leaked secrets. Drift is manual change, which the next apply reverts.
+
+</Question>
+
+<Question q="What is an error budget, and what happens when it is spent?">
+
+The failure an SLO allows; when spent, deployments freeze and effort goes to reliability.
+
+</Question>
+
+<Question q="What is the first goal during an incident, and why are postmortems blameless?">
+
+Stop the damage (roll back, disable). Blame hides why mistakes seemed reasonable, so nothing is learned.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Docker: Multi-stage builds](https://docs.docker.com/build/building/multi-stage/): the official guide, with more patterns than fit here.
+- [Docker: Build cache](https://docs.docker.com/build/cache/): exactly how layers are cached and invalidated.
+- [Kubernetes: Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/): rolling updates, rollbacks, `maxSurge` and `maxUnavailable`.
+- [Kubernetes: Configure liveness, readiness and startup probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/): every probe option, with examples.
+- [GitHub Actions documentation](https://docs.github.com/en/actions): workflows, permissions and OIDC.
+- [DORA](https://dora.dev/): the research behind the four metrics, and the yearly reports.
+- [Site Reliability Engineering](https://sre.google/sre-book/table-of-contents/): Google’s book, free online; SLOs, error budgets, on-call and postmortems.
+- [Containers from Scratch](https://github.com/lizrice/containers-from-scratch), by Liz Rice: the code my namespace demo is based on.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Culture | Small, cheap, boring deploys; DORA shows speed and stability align. |
+| Delivery | Daily CI, trunk-based, reproducible builds, fast-first pipelines, one image per commit, OIDC. |
+| Containers | Namespaces, cgroups, OverlayFS layers; OCI images and registries; `runc` makes the system calls. |
+| Images | Cache-friendly, multi-stage, small, non-root with a numeric UID, pinned, scanned. |
+| Running | systemd and Caddy; Kamal; immutable servers; Kubernetes when earned. |
+| Kubernetes | Declarative reconciliation through the API server; probes; rolling updates bounded by surge and unavailable. |
+| Releasing | Rolling, blue-green, canary, progressive; GitOps; IaC with Terraform. |
+| Operating | SLOs and error budgets, on-call, incidents, blameless postmortems, chaos, supply chain. |

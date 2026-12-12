@@ -1,0 +1,45 @@
+---
+import Base from '../layouts/Base.astro';
+import glossary from '../data/glossary.json';
+import { getCourses, withBase } from '../lib/courses';
+
+interface Term { term: string; definition: string; course: string; href: string | null; source: string | null }
+const terms = (glossary as Term[]).slice().sort((a, b) => a.term.localeCompare(b.term, 'en', { sensitivity: 'base' }));
+const courses = await getCourses();
+const titleOf = Object.fromEntries(courses.map((c) => [c.id, c.data.title]));
+const groups = new Map<string, Term[]>();
+for (const t of terms) {
+  const k = /^[a-z]/i.test(t.term) ? t.term[0].toUpperCase() : '#';
+  if (!groups.has(k)) groups.set(k, []);
+  groups.get(k)!.push(t);
+}
+---
+<Base title="Glossary" description={`${terms.length} terms from every course, each linked to the lesson that explains it.`} bodyClass="academy glossary-page">
+  <main class="academy-main" id="content">
+    <header class="module-head">
+      <div class="eyebrow">Reference</div>
+      <h1>Glossary</h1>
+      <p class="tagline">{terms.length} terms, each linked to the lesson where it is explained.</p>
+      <input class="filter" id="glossFilter" type="search" placeholder="Filter terms…" aria-label="Filter terms" />
+    </header>
+    <nav class="letters" aria-label="Jump to letter">{[...groups.keys()].map((k) => <a href={`#g-${k}`}>{k}</a>)}</nav>
+    <article class="prose glossary">
+      {[...groups.entries()].map(([k, list]) => (
+        <Fragment>
+          <h2 id={`g-${k}`}>{k}</h2>
+          <dl>
+            {list.map((t) => (
+              <div class="g-item">
+                <dt>{t.term}</dt>
+                <dd>
+                  {t.definition}{' '}
+                  {t.href && <a class="g-src" href={withBase(t.href)} title={titleOf[t.course]}>{t.source}</a>}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </Fragment>
+      ))}
+    </article>
+  </main>
+</Base>

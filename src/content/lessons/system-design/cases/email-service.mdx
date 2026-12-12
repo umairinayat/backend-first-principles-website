@@ -1,0 +1,531 @@
+---
+title: "Email Service (Gmail)"
+kind: case
+number: 53
+level: hard
+module: cases-hard
+summary: "Send, receive, store and search mail for a billion users: SMTP and the responsibility that comes with 250 OK, outbound retries and bounces, SPF/DKIM/DMARC and spam filtering, per-user sharding of metadata, content-addressed blobs, threads, labels and per-user search."
+---
+
+Email is the oldest large-scale distributed system most people use every day, and its rules were written before any of today's providers existed. A mail service has two very different halves. Facing the internet, it speaks SMTP with millions of other servers, most of them strangers and many of them hostile, and it makes a legal-sounding promise every time it says `250 OK`. Facing its own users, it is a storage and search system: decades of mail per person, opened from several devices, searched in under a second. This case designs both halves and the queue between them.
+
+<Outcomes>
+
+- Estimate message rate, storage growth and filtering cost for a billion mailboxes.
+- Explain what a `250 OK` commits the receiving server to, and design the inbound path so nothing accepted is lost.
+- Design outbound delivery with retries, backoff and bounces, using SMTP reply classes.
+- Explain SPF, DKIM and DMARC, and where spam filtering fits.
+- Model mailboxes for "my inbox", threads, labels, search and multi-device sync, all sharded by user.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Receive mail from the internet and send mail to it (SMTP).
+- Labels or folders, threads, read and starred state.
+- Attachments; spam and virus filtering.
+- Full-text search across all of a user's mail.
+- Web and mobile clients with new-mail notifications.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **No email lost once accepted.**
+- Search across years of mail in under a second.
+- Inbox loads in well under a second, from any device.
+- Storage measured in exabytes over the years; cost per stored byte matters.
+- Hostile input: spam, phishing and malware arrive all the time.
+
+</div>
+</Columns>
+
+Out of scope: calendar and contacts, end-to-end encryption, and the spam classifier's model itself (we design where it sits and what it sees).
+
+## 2. Estimates
+
+Assumptions: **1 billion users**, **40 messages received per user per day**, **50 KB average message** including attachments, **5 ms of CPU to filter one message**.
+
+```text title="Back of the envelope (assumptions, rounded)"
+Messages    1 B users × 40/day                     = 40 B/day
+Rate        40 B ÷ 86,400 s                        ≈ 463,000/s average; ~930,000/s at a 2× peak
+New data    40 B × 50 KB                           = 2 PB/day ≈ 730 PB/year, before replication
+Durability  3× replication: 2.2 EB/year; erasure coding at 1.5×: 1.1 EB/year
+Per user    40 × 50 KB = 2 MB/day ≈ 0.73 GB/year: about 20 years to fill a 15 GB quota
+Metadata    ~1 KB per message (headers, labels, snippet) = 40 TB/day
+Filtering   463,000/s × 5 ms                       ≈ 2,300 CPU cores, ~4,600 at peak
+SMTP        if a session lasts ~0.5 s: 463,000 × 0.5 ≈ 230,000 concurrent connections
+```
+
+What the numbers say:
+
+1. **Storage cost dominates.** Every year adds most of an exabyte. How bytes are stored (replicated or erasure-coded, hot or cold, deduplicated or not) matters far more than any single server.
+2. **Filtering costs more than talking SMTP.** Holding a quarter of a million connections open is cheap; scanning half a million messages a second is thousands of cores.
+3. **Each user is small.** Two megabytes a day is tiny, so a mailbox fits on one shard, and almost every query is about one mailbox. That points straight at sharding by user.
+
+## 3. API
+
+There are two very different interfaces. Toward the internet, SMTP on port 25:
+
+```wire label="SMTP on port 25" dir="sender's server → our MX" title="One inbound delivery, command by command"
+220 mx1.mail.example ESMTP ready  # Our greeting
+EHLO out.shop.example  # The sending server names itself
+250-mx1.mail.example  # Multi-line reply listing our extensions…
+250 STARTTLS  # …including TLS. The client upgrades, then says EHLO again
+MAIL FROM:<orders@shop.example>  # Envelope sender: SPF checks this domain; bounces go here
+250 2.1.0 OK  # 2.1.0 is an enhanced status code (RFC 3463)
+RCPT TO:<alice@mail.example>  # Envelope recipient: need not match the To: header
+250 2.1.5 OK  # The mailbox exists and is not over quota
+DATA  # Ready to send the message itself
+354 End data with <CR><LF>.<CR><LF>  # Go ahead
+(headers, a blank line, the MIME body, then a line holding a single dot)  # Message-ID, DKIM-Signature… live in the headers
+250 2.0.0 OK queued as 9f2c41  # Sent only after the message is durably stored
+QUIT  # Done
+221 2.0.0 Bye  # Connection closes
+```
+
+Toward our own clients, an HTTPS API (and IMAP or JMAP for third-party apps). Sending is asynchronous: the API accepts the message into the outbound queue and returns `202 Accepted`, because delivery to the other side can take seconds or days.
+
+```wire http label="POST /v1/messages/send" dir="client → server" title="Send from the web app"
+POST /v1/messages/send HTTP/1.1  # Queue a message for delivery
+Host: mail.example  # Our API
+Idempotency-Key: 6f1c2a9e-4d7b-4e0b-9a51-2c8f3d1b7e40  # A double-click must not send twice
+Content-Type: application/json  # How to read the body
+Content-Length: 121  # ^
+  # Empty line: headers end
+{"to":["bob@shop.example"],"subject":"Invoice 1042","text":"Hi Bob, the invoice is attached.","attachments":["att_7Qx2"]}  # The attachment was uploaded earlier. 121 bytes
+```
+
+```wire http label="202 Accepted" dir="server → client" title="Queued, not yet delivered"
+HTTP/1.1 202 Accepted  # Accepted into the outbound queue
+Content-Type: application/json  # How to read the body
+Content-Length: 59  # ^
+  # Empty line: headers end
+{"id":"msg_01JF8Q","thread_id":"thr_9KQ2","state":"queued"}  # It already appears in Sent. 59 bytes
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/messages/send` | Queue an outbound message | `202` | `400` bad address, `413` too large, `429` sending limit |
+| `GET /v1/threads?label=INBOX&cursor=` | Newest threads under a label | `200` | `401` |
+| `GET /v1/threads/{id}` | All messages in a thread | `200` | `404` |
+| `POST /v1/messages/{id}/labels` | Add or remove labels (read, starred, archive) | `200` | `404` |
+| `GET /v1/search?q=from:bank invoice` | Search this user's mail | `200` | `400` bad query |
+| `GET /v1/changes?since={state}` | Everything that changed since a sync point | `200` | `410` state too old: resynchronise |
+
+On the SMTP side, the first digit of a reply is what matters to the sender:
+
+| Reply | Meaning | What the sender does |
+| --- | --- | --- |
+| `250` | Done (after `DATA`: responsibility handed over) | Mark delivered |
+| `354` | Start sending the message | Send it |
+| `421` | Service not available, closing the connection | Retry later |
+| `450`, `451`, `452` | Mailbox busy, local error, out of storage: temporary | Retry later, with backoff |
+| `550` | Mailbox unavailable: unknown user, or rejected by policy | Bounce |
+| `552`, `554` | Over storage allocation; transaction failed | Bounce |
+
+## 4. Data model
+
+Three stores, each matched to one kind of access:
+
+- **Metadata** (labels, headers, snippets) in a wide-column store, partitioned by user. This is what list views and sync read.
+- **Raw messages and attachments** in object storage. Large, immutable, rarely read after the first week.
+- **A search index per user**, built asynchronously.
+
+```sql title="Wide-column tables (CQL), all partitioned by user"
+-- Source of truth for each message's metadata. message_id is a time-based UUID, so the
+-- month bucket can be derived from it: no lookup needed, and no partition grows forever.
+CREATE TABLE messages (
+  user_id        bigint,
+  bucket         int,             -- yyyymm of message_id
+  message_id     timeuuid,
+  thread_id      timeuuid,
+  header_msg_id  text,            -- the Message-ID header: threading and duplicate detection
+  labels         set<text>,       -- INBOX, SENT, UNREAD, STARRED, SPAM, user labels
+  from_addr      text,
+  subject        text,
+  snippet        text,            -- first ~200 characters of text, for list views
+  size_bytes     int,
+  blob_key       text,            -- object-store key of the raw MIME message
+  PRIMARY KEY ((user_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- The inbox view: one partition per (user, label), newest thread first.
+-- Maintained by the delivery path: when a thread gets a new message, its row moves.
+CREATE TABLE threads_by_label (
+  user_id       bigint,
+  label         text,
+  last_msg_id   timeuuid,         -- the thread's newest message: the sort key
+  thread_id     timeuuid,
+  subject       text,
+  snippet       text,
+  unread_count  int,
+  PRIMARY KEY ((user_id, label), last_msg_id, thread_id)
+) WITH CLUSTERING ORDER BY (last_msg_id DESC, thread_id ASC);
+
+-- Sync: every change to a mailbox gets the next modseq for that user.
+-- A client says "changes since 81234" and gets exactly what it missed.
+CREATE TABLE mailbox_changes (
+  user_id     bigint,
+  modseq      bigint,             -- per-user, strictly increasing
+  message_id  timeuuid,
+  change      text,               -- created, labels_changed, deleted
+  PRIMARY KEY ((user_id), modseq)
+) WITH default_time_to_live = 2592000;   -- 30 days; older clients get 410 and resynchronise
+```
+
+Every key starts with `user_id`, so "open my inbox", "show this thread" and "what changed" each read one partition on one replica set. The inbox query is a single slice: `SELECT … FROM threads_by_label WHERE user_id = ? AND label = 'INBOX' LIMIT 50`.
+
+Blobs are keyed by content: an attachment's key is the SHA-256 of its bytes, with a reference count. A newsletter attachment sent to a million users is stored once, and deleting a message decrements the count; the blob is removed when the count reaches zero (which also has to happen when a user asks for their data to be erased).
+
+## 5. Architecture
+
+```arch title="Inbound and outbound mail"
+direction down
+ext: Other mail servers [external]
+mx: MX receivers [server] (SMTP, TLS)
+q: Inbound queue [queue] (replicated)
+filt: Filter and deliver [ai] (auth, spam, virus)
+store: Mail store [db] (metadata + blobs)
+idx: Search index [search] (per user)
+api: Mail API [gateway] (web, apps, push)
+out: Outbound MTAs [email] (to other servers)
+ext -> mx {main}
+mx -> q: persist, then 250 {main}
+q -> filt {main}
+filt -> store {main}
+filt ~> idx
+api -> store
+api -> out
+```
+
+Inbound mail arrives at the **MX receivers** (the servers named by the domain's MX records in DNS). They run the SMTP conversation, check the sender's IP reputation and authentication, and write the message to a replicated **inbound queue** before saying `250`. **Filter and deliver** workers classify the message, write the blob and metadata, update the thread and label views, append to the change log, and index it for search. Outbound mail goes from the API into **outbound MTAs**, which look up the recipient domain's MX records and deliver over SMTP, retrying as needed. Press Play for the receive and search paths:
+
+<Viz kind="flow" spec={{"nodes":[["ext","Sender’s mail server",70,190,"ext"],["mx","SMTP receivers",260,190,"lb"],["spam","Spam / virus filter",460,70,"svc"],["q","Delivery queue",460,190,"queue"],["st","Mail store",660,120,"db"],["idx","Search index",660,260,"db"],["u","User (web/app)",460,330,"client"]],"scenarios":[{"name":"Receive","steps":[["ext","mx","SMTP","Check SPF/DKIM/DMARC and sender reputation at the door."],["mx","q","accepted (250 OK)","Once we say 250 OK we own the message: it is durably queued first."],["q","spam","classify","ML classifier: inbox, spam, or promotions."],["q","st","store body + metadata",""],["q","idx","index for search","","async"],["st","u","push notification","","ok"]]},{"name":"Search","steps":[["u","idx","from:bank invoice","Only this user’s index shard is queried."],["idx","u","matching message IDs",""],["u","st","fetch snippets","","ok"]]}]}} />
+
+### Accepting a message, step by step
+
+```sequence title="Inbound: 250 only after the message is safe"
+S: Sender MTA [external]
+M: MX receiver [server]
+Q: Inbound queue [queue] (replicated)
+D: Delivery [worker]
+S -> M: MAIL FROM, RCPT TO
+M --> S: 250, 250 {ok}
+S -> M: DATA + message
+M -> Q: append (2+ replicas)
+Q --> M: committed {ok}
+M --> S: 250 queued {ok}
+Q -> D: deliver
+note over D: retried; dedupes
+```
+
+## 6. Deep dives
+
+### The promise behind 250 OK
+
+RFC 5321 is explicit: by replying `250` to `DATA`, the receiving server accepts responsibility for delivering the message or reporting the failure, and must not lose it "for frivolous reasons", such as the host crashing afterwards. So the MX may reply only after the message is on stable storage in more than one place: the replicated inbound queue. After that, every later step (filtering, storing, indexing) is retried until it succeeds, and each must be idempotent.
+
+The opposite failure produces duplicates. If the connection drops after we stored the message but before the sender read our `250`, the sender assumes failure and sends it again (RFC 1047 described this problem in 1988). Delivery workers therefore skip a message whose `Message-ID` header, recipient and content hash they have already stored recently. Duplicates are the safe failure; loss is not.
+
+### Outbound delivery: retries, backoff and bounces
+
+Remote servers say "try later" all the time: they are busy, rate-limiting us, or greylisting (temporarily rejecting unknown senders, because spam software often never retries). The outbound MTA keeps every message in a durable queue and treats each reply by its class:
+
+```state title="An outbound message's life"
+direction down
+s: start [start]
+queued: Queued
+sending: Sending
+deferred: Deferred {warn}
+delivered: Delivered {ok}
+bounced: Bounced {err}
+s -> queued
+queued -> sending: worker picks it
+sending -> delivered: 2xx
+sending -> deferred: 4xx, or no connection
+deferred -> sending: backoff elapsed
+sending -> bounced: 5xx
+deferred -> bounced: past give-up time
+```
+
+RFC 5321 says the retry interval should generally be at least 30 minutes and that the give-up time generally needs to be at least 4 to 5 days. A bounce is itself an email (a delivery status notification) sent to the envelope sender with an empty reverse path, `MAIL FROM:<>`, so bounces can never bounce in a loop.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="delivery.js"
+const MIN = 60_000, HOUR = 60 * MIN;
+const FIRST_RETRY = 30 * MIN;          // RFC 5321: retry interval SHOULD be at least 30 minutes
+const MAX_RETRY = 4 * HOUR;            // cap the doubling
+const GIVE_UP = 5 * 24 * HOUR;         // RFC 5321: give-up time generally at least 4-5 days
+
+// What one SMTP reply means for a queued message.
+export function classify(code) {
+  if (code >= 200 && code < 300) return 'delivered';
+  if (code >= 400 && code < 500) return 'deferred';   // temporary: greylisting, rate limit, mailbox busy
+  return 'bounced';                                     // 5xx: permanent, retrying will not help
+}
+
+// Record an attempt and decide what happens next. `msg` is the durable queue entry.
+export function onAttempt(msg, code, now) {
+  msg = { ...msg, attempts: msg.attempts + 1, lastCode: code };
+  const outcome = classify(code);
+  if (outcome !== 'deferred') return { ...msg, state: outcome };
+  const delay = Math.min(FIRST_RETRY * 2 ** (msg.attempts - 1), MAX_RETRY);
+  if (now + delay - msg.queuedAt > GIVE_UP)              // past the deadline: stop and tell the sender
+    return { ...msg, state: 'bounced', reason: 'expired after retries' };
+  return { ...msg, state: 'deferred', nextAttemptAt: now + delay };
+}
+
+// A server that is busy twice, then accepts:
+//   421 → deferred, retry at +30 min;  451 → deferred, retry at +90 min;  250 → delivered
+// A server that answers 451 forever:
+//   bounced, 'expired after retries', after 33 attempts (the last at +119.5 h)
+// A 550 on the first attempt: bounced at once
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="delivery.py"
+MIN, HOUR = 60_000, 3_600_000
+FIRST_RETRY = 30 * MIN          # RFC 5321: retry interval SHOULD be at least 30 minutes
+MAX_RETRY = 4 * HOUR            # cap the doubling
+GIVE_UP = 5 * 24 * HOUR         # RFC 5321: give-up time generally at least 4-5 days
+
+def classify(code: int) -> str:
+    """What one SMTP reply means for a queued message."""
+    if 200 <= code < 300:
+        return "delivered"
+    if 400 <= code < 500:
+        return "deferred"        # temporary: greylisting, rate limit, mailbox busy
+    return "bounced"             # 5xx: permanent, retrying will not help
+
+def on_attempt(msg: dict, code: int, now: int) -> dict:
+    """Record an attempt and decide what happens next."""
+    msg = {**msg, "attempts": msg["attempts"] + 1, "last_code": code}
+    outcome = classify(code)
+    if outcome != "deferred":
+        return {**msg, "state": outcome}
+    delay = min(FIRST_RETRY * 2 ** (msg["attempts"] - 1), MAX_RETRY)
+    if now + delay - msg["queued_at"] > GIVE_UP:      # past the deadline: stop and tell the sender
+        return {**msg, "state": "bounced", "reason": "expired after retries"}
+    return {**msg, "state": "deferred", "next_attempt_at": now + delay}
+
+# 421 → deferred (+30 min), 451 → deferred (+90 min), 250 → delivered
+# 451 forever → bounced after 33 attempts, the last at +119.5 h
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="delivery.go"
+package outbound
+
+import "time"
+
+const (
+	firstRetry = 30 * time.Minute    // RFC 5321: retry interval SHOULD be at least 30 minutes
+	maxRetry   = 4 * time.Hour       // cap the doubling
+	giveUp     = 5 * 24 * time.Hour  // RFC 5321: give-up time generally at least 4-5 days
+)
+
+type Message struct {
+	ID            string
+	Attempts      int
+	QueuedAt      time.Time
+	State         string // queued, deferred, delivered, bounced
+	LastCode      int
+	NextAttemptAt time.Time
+	Reason        string
+}
+
+func Classify(code int) string {
+	switch {
+	case code >= 200 && code < 300:
+		return "delivered"
+	case code >= 400 && code < 500:
+		return "deferred" // temporary: greylisting, rate limit, mailbox busy
+	}
+	return "bounced" // 5xx: permanent
+}
+
+// OnAttempt records an attempt and decides what happens next.
+func OnAttempt(m Message, code int, now time.Time) Message {
+	m.Attempts++
+	m.LastCode = code
+	m.State = Classify(code)
+	if m.State != "deferred" {
+		return m
+	}
+	delay := maxRetry
+	if m.Attempts <= 4 { // 30 min, 1 h, 2 h, 4 h, then stay at the cap (and never overflow the shift)
+		delay = min(firstRetry<<(m.Attempts-1), maxRetry)
+	}
+	if now.Add(delay).Sub(m.QueuedAt) > giveUp {
+		m.State, m.Reason = "bounced", "expired after retries"
+		return m
+	}
+	m.NextAttemptAt = now.Add(delay)
+	return m
+}
+```
+
+</Tab>
+</Tabs>
+
+Real MTAs add two refinements. They keep queues **per destination domain**, so one slow provider does not hold up everyone else's mail, and they rate-limit themselves per destination, since a burst of thousands of connections looks like spam. And they spread retries with jitter so a provider's recovery is not met by a synchronized wave.
+
+### Authentication: SPF, DKIM and DMARC
+
+SMTP lets anyone claim any sender. Three DNS-based checks, run at the MX, make forgery detectable:
+
+- **SPF** (RFC 7208): the domain in `MAIL FROM` publishes which IP addresses may send for it. The receiver checks the connecting IP against that list.
+- **DKIM** (RFC 6376): the sending server signs chosen headers and the body; the public key lives in DNS under the signing domain. The signature survives forwarding, which SPF does not.
+- **DMARC** (RFC 7489): ties the visible `From:` domain, the one users actually see, to SPF or DKIM. It passes only if one of them passes for a domain **aligned** with `From:`, and the domain owner publishes a policy (`none`, `quarantine` or `reject`) and an address for reports.
+
+Large receivers now require these. Since February 2024, Gmail requires every sender to set up SPF or DKIM, and senders of more than 5,000 messages a day to set up SPF, DKIM and DMARC, keep their reported spam rate below 0.3%, and support one-click unsubscribe for marketing mail.
+
+### Spam filtering
+
+Filtering is layered from cheap to expensive, so most junk is rejected before it costs much:
+
+1. **At connection time:** IP reputation and blocklists, rate limits per IP, and protocol hygiene. Rejecting here (a `5xx` during SMTP) is best: no storage, and the sender learns it failed.
+2. **At `DATA`:** SPF, DKIM and DMARC results, virus scanning, known-bad URLs and attachment types.
+3. **After acceptance:** a machine-learned classifier using content, sender history and, crucially, users' own "report spam" and "not spam" clicks. It routes the message to the inbox, a category, or the spam label.
+
+Rejecting during the SMTP session is preferable to accepting and then bouncing: a bounce after acceptance goes to the envelope sender, which for spam is usually forged, so it lands on an innocent third party (backscatter).
+
+### Threads and labels
+
+A thread is reconstructed from headers: `In-Reply-To` and `References` list the `Message-ID`s a message replies to, so most replies attach directly to their parent. When those headers are missing, a common fallback groups messages with the same normalized subject (without "Re:" and "Fwd:") among the same participants within a time window. RFC 5256 describes two standard algorithms, ordered subject and references threading.
+
+Labels are a set on each message rather than a folder that contains it, so one message can be in INBOX and in "Receipts" at once, and archiving is just removing the INBOX label. IMAP clients, which think in folders, see each label as a folder.
+
+### Search: one small index per user
+
+<Compare left="Per-user index" right="One global index">
+<div>
+
+- A query touches one shard: the user's own.
+- Each index is small (megabytes to a few gigabytes) and can live on the same shard as the user's metadata.
+- Permissions are structural: there is no way to match someone else's mail.
+- Cold mailboxes can be kept on cheap storage and loaded on demand.
+
+</div>
+<div>
+
+- Every query fans out to every shard, or every shard must filter by user.
+- Term statistics are shared across users, which helps ranking a little.
+- A bug in a permission filter exposes other people's mail.
+- One huge index to rebuild if the schema changes.
+
+</div>
+</Compare>
+
+Indexing is asynchronous and idempotent (keyed by message ID), so a just-arrived message may take a moment to become searchable, which users tolerate. Operators like `from:`, `has:attachment` and `label:` become filters on indexed fields; free text goes through the inverted index.
+
+### Storage tiers
+
+Most reads hit recent mail. A common approach keeps the last weeks of blobs on replicated fast storage and moves older blobs to erasure-coded storage: a scheme such as 6 data + 3 parity chunks survives three lost chunks at 1.5× the raw size instead of 3×, which on the estimates above saves over an exabyte a year. Metadata stays hot, because list views and search need it, and it is small compared with bodies.
+
+### Sync and notifications
+
+Each mailbox change increments the user's `modseq` and is appended to `mailbox_changes`. A client stores the last `modseq` it saw and asks for changes since then, which makes reconnecting a phone after a flight one cheap query. IMAP has the same idea (CONDSTORE and QRESYNC), and JMAP (RFC 8620 and 8621) exposes it as opaque state strings. Live updates use a WebSocket for open web clients and the platform push services for phones; the push carries only "something changed", and the client then fetches changes.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| MX crashes after storing, before sending 250 | Sender retries: duplicate | Deduplicate by Message-ID, recipient and hash |
+| MX replies 250 before storing, then crashes | Mail lost: breaks the SMTP promise | Never: append to the replicated queue first |
+| Filtering backlog | Mail delayed, not lost | Queue absorbs it; scale workers; alert on queue age |
+| Remote provider down | Outbound mail deferred | Per-domain queues, backoff, bounce after the give-up time |
+| Our IP lands on a blocklist | Outbound mail rejected widely | Separate IP pools for transactional and bulk mail; monitor reputation |
+| Search index behind | New mail not yet searchable | Async indexing with lag alerts; list views come from metadata |
+| Spam wave with forged senders | Backscatter if we accept, then bounce | Reject during the SMTP session instead |
+| User's partition very large | Slow reads | Month buckets derived from time-based message IDs |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Split the system in two: an SMTP edge that deals with the hostile internet, and a per-user storage and search system behind a durable queue. Quote the rule that matters most, "250 only after the message is replicated", and its consequence, duplicates to deduplicate. Describe outbound retries by reply class (4xx retry with backoff, 5xx bounce, give up after days), SPF/DKIM/DMARC by what each proves, and layered spam filtering. Then shard everything by user: metadata, change log, search index. Finish with storage tiers, because storage cost is the largest number in the estimate.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="When may an MX server reply 250 to the end of DATA?" options={["As soon as the last line of the message arrives", "After the message is durably stored in more than one place", "After the spam classifier has run", "After the message is indexed for search"]} answer={1}>
+
+The 250 transfers responsibility for the message to us, so it must already survive a crash of this host: written to replicated, durable storage. Filtering and indexing come later and are retried until they succeed; waiting for them would hold SMTP sessions open for no benefit.
+
+</MCQ>
+
+<MCQ q="An outbound attempt gets 451 4.7.1 Try again later. What should the MTA do?" options={["Bounce the message to the sender", "Retry immediately in a tight loop", "Keep it queued and retry after a backoff, bouncing only if the give-up time passes", "Drop it silently"]} answer={2}>
+
+A 4xx reply is temporary: greylisting and rate limits look like this. Retry with increasing intervals (RFC 5321 suggests at least 30 minutes) and give up only after days, then send a bounce to the envelope sender.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What does each of SPF, DKIM and DMARC prove?">
+
+SPF: the connecting IP may send for the `MAIL FROM` domain. DKIM: a domain signed these headers and this body, and they were not changed. DMARC: the visible `From:` domain is aligned with a domain that passed SPF or DKIM, plus the owner's policy for failures.
+
+</Question>
+
+<Question q="Why shard metadata, the change log and the search index by user?">
+
+Almost every request concerns one mailbox, so keying everything by user turns each request into a single-shard read, keeps a user's data together, and makes it impossible for a query to touch someone else's mail.
+
+</Question>
+
+<Question q="Why can the inbound path produce duplicates, and how are they handled?">
+
+If the connection drops after we stored the message but before the sender saw our 250, the sender retries. Delivery workers skip messages whose Message-ID, recipient and content hash they have already stored.
+
+</Question>
+
+<Question q="Why is it better to reject spam during the SMTP session than to accept it and bounce it?">
+
+A rejection tells the connecting server directly and costs us no storage. A bounce goes to the envelope sender, which spam usually forges, so it lands on an innocent third party.
+
+</Question>
+
+<Question q="How much does erasure coding save on the estimates above?">
+
+At 730 PB of new mail a year, 3× replication stores about 2.2 EB and 1.5× erasure coding about 1.1 EB: roughly an exabyte a year saved, at the cost of slower reads and repairs for old mail.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- `250 OK` after `DATA` transfers responsibility: persist to replicated storage first, then reply.
+- Everything after acceptance is retried and idempotent; duplicates are deduplicated, never lost mail.
+- Outbound: 2xx delivered, 4xx retry with backoff, 5xx bounce, give up after days; bounces use `MAIL FROM:<>`.
+- SPF checks the sending IP, DKIM the signature, DMARC alignment with the visible `From:`.
+- Shard metadata, sync log and search index by user; store blobs by content hash; tier old mail.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [RFC 5321: Simple Mail Transfer Protocol](https://www.rfc-editor.org/rfc/rfc5321): the protocol, reply codes, retry strategy and the responsibility of `250 OK` (sections 4.5.4.1 and 6.1).
+- [RFC 5322: Internet Message Format](https://www.rfc-editor.org/rfc/rfc5322): headers, Message-ID, In-Reply-To and References.
+- [RFC 7208 (SPF)](https://www.rfc-editor.org/rfc/rfc7208), [RFC 6376 (DKIM)](https://www.rfc-editor.org/rfc/rfc6376) and [RFC 7489 (DMARC)](https://www.rfc-editor.org/rfc/rfc7489): sender authentication.
+- [Google: email sender guidelines](https://support.google.com/a/answer/81126): the requirements bulk senders must meet to reach Gmail users.
+- [RFC 8621: JMAP for Mail](https://www.rfc-editor.org/rfc/rfc8621): a modern sync API built around change states.
+- [RFC 1047: Duplicate messages and SMTP](https://www.rfc-editor.org/rfc/rfc1047): why a lost 250 creates duplicates.
+
+</Reading>

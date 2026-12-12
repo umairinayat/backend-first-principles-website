@@ -1,0 +1,1014 @@
+---
+title: "Error Handling and"
+subtitle: "Fault-Tolerant Systems"
+navTitle: "Error Handling and Fault Tolerance"
+kind: chapter
+number: 16
+module: production-readiness
+summary: "In which we accept that errors are normal, learn the five kinds you will meet, catch them early with the right health checks, decide what to retry and what to contain, build one global error handler that answers in RFC 9457 problem+json, tame flaky dependencies with timeouts, backoff with jitter and circuit breakers, and keep errors from leaking secrets."
+epigraph:
+  quote: "The best error handling starts before errors happen."
+  cite: "from this chapter"
+legacyId: 16
+---
+
+<Outcomes>
+
+- Name the five kinds of errors a backend meets, and say which is the most dangerous and which the easiest.
+- Tell liveness from readiness, and design health checks that don’t cause outages of their own.
+- Decide what to retry, and write a retry loop with timeouts, exponential backoff and jitter.
+- Explain the three states of a circuit breaker, and what moves it between them.
+- Build one global error handler that turns every error into a consistent RFC 9457 `application/problem+json` response.
+- Keep stack traces, SQL and personal data out of responses and logs.
+
+</Outcomes>
+
+## Errors Are Normal
+
+In backend development, **errors are normal**. The question is never *whether* they will happen, but **how you will handle them**. Database queries **will** sometimes fail. External APIs **will** sometimes time out. Users **will** send bad data. Business logic **will** run into edge cases nobody expected.
+
+The first half of this chapter has **no tools, frameworks or code**. It is about building a **fault-tolerant mindset**: preparing for the worst, knowing how bad things can get, what to watch, how to detect and prevent errors, and the practices used across startups, enterprises and open-source projects. The second half turns that mindset into code you can copy: one global error handler, retries, timeouts and circuit breakers, in Node.js, Python and Go.
+
+Let’s start with the five kinds of errors you will meet.
+
+```stack title="The five kinds of errors you will meet"
+Logic | Runs fine, gives wrong results | the most dangerous {err}
+Database | Connections, constraints, deadlocks | can take everything down {warn}
+External | Timeouts, 429s, outages | a dependency you don’t control {warn}
+Input | Bad data from clients | the easiest to anticipate {ok}
+Config | Missing or wrong settings | catch them at startup {info}
+```
+
+## Logic Errors: The Sneaky Ones
+
+In my experience, **logic errors are the most dangerous kind**. The application doesn’t crash; it simply **does the wrong thing**. The code runs, and the results are wrong.
+
+Picture an e-commerce store that applies a **discount twice**, producing **negative shipping costs**. Nothing crashes. But the business **loses money on every order**, possibly for **weeks or months**, until someone notices in the monitoring or a customer reports it.
+
+Common causes:
+
+- **Misunderstood requirements**: a confusing point from a meeting with the client or product manager, written down wrongly, and shipped without enough testing.
+- **Incorrect algorithms**: a slight miscalculation in, say, a complex discount based on behaviour and purchase history.
+- **Unconsidered edge cases**: users doing something nobody expected in a payment or discount flow.
+
+They are especially dangerous around **money, payments and security**, because they can **corrupt data** and produce wrong business results without anyone noticing.
+
+Since nothing crashes, nothing alerts you. Your defences are **tests that encode the business rules**, **business metrics** that look wrong when the logic is wrong (more on those below), and **invariants checked in code**. A shipping cost can never be negative, so assert it, and fail loudly instead of quietly charging the wrong amount.
+
+## Database Errors
+
+Most backends lean heavily on their database, so database errors can **bring the whole system down**.
+
+### Connection errors
+
+The application can’t reach the database, and users see 500s and empty screens. Causes: the network is down, the database is **overloaded**, or the **connection pool is exhausted**. (A connection pool, as we saw in [Chapter 12](/backend/databases-postgres/), is a set of **open TCP connections** the backend keeps ready, to avoid a handshake on every request.) Give the pool an **acquire timeout**, so a request that can’t get a connection fails in a second or two instead of queueing forever.
+
+### Constraint violations
+
+Operations that break the database’s rules. A **unique constraint**: creating a user with an email that already exists. Left unhandled, it bubbles up as a **500**. A **foreign key**: inserting an order whose required `customer_id` points to a customer that doesn’t exist.
+
+The root cause is usually a weak **validation layer**, so strengthen it. But unique violations **can’t** be prevented by validation, because only the database knows what already exists. For those, focus on turning the error into a **friendly message**: "this email is already registered; try another."
+
+Postgres makes this easy, because every error carries a five-character **SQLSTATE code**: `23505` for a unique violation, `23503` for a foreign-key violation, `23502` for a missing required value. Your code can check the code instead of parsing the message, which may change between versions or languages.
+
+### Query errors
+
+**Malformed SQL**, such as a **typo** in a table name ("relation does not exist", SQLSTATE `42P01`), or queries so complex that they **time out** (with a `statement_timeout` set, Postgres cancels them with `57014`).
+
+### Deadlocks
+
+Several operations **waiting on each other** in a circle, so none can proceed. These are particularly tricky. Postgres detects the circle (it checks after `deadlock_timeout`, one second by default), **aborts one of the transactions** with SQLSTATE `40P01`, and lets the others finish. The aborted transaction did nothing, so it is one of the few database errors that is **safe to retry automatically**. To make deadlocks rarer, keep transactions short and lock rows in a consistent order.
+
+## External Service Errors
+
+A modern SaaS depends on many outside services: **payment processors**, **email providers**, **object storage** like S3, **Redis**, **auth providers** like Auth0 and Clerk. Each one is a **point of failure you don’t control**, yet rebuilding them yourself isn’t practical. So **expect them to fail, and plan for it**.
+
+- **Network issues**: HTTP, TCP and WebSockets run over an imperfect internet, giving **connection timeouts**, **DNS failures** and **network partitions**.
+- **Authentication errors**: the service rejects your request because of bad credentials, **expired tokens** or insufficient permissions. And using an auth provider doesn’t make you secure on its own: your backend can still **leak sensitive user data in its logs**.
+- **Rate limiting**: providers such as **OpenAI** or **Resend** protect themselves from abuse. If your platform calls them too often, through user activity or a bug, you get **429 Too Many Requests**. The strategy is **exponential backoff**: wait a moment, then twice as long, then twice as long again, until it succeeds or you give up. If the provider sends a `Retry-After` header, wait at least that long. We will write this loop later in the chapter.
+- **Outages**: incidents and maintenance are inevitable. When a major cloud provider has an outage, many of its customers go down with it. Handle it with **fallbacks**: if Redis is down, fall back to **in-memory caching** or a **second Redis node**, so that critical flows like **payments** and **order processing** keep working.
+
+## Input Validation Errors
+
+Caused by users or API consumers sending bad data. Your validation layer is your **first line of defence** against bad and malicious input ([Chapter 9](/backend/validation-and-transformation/)): **format** (email, phone, date, and any custom format, defined exactly); **ranges** (numbers too large or small, strings too long or short, arrays with fewer than 3 or more than 100 items); and **required fields**. Respond with **400 Bad Request**, or **422 Unprocessable Content** when the body parsed fine but failed validation, as we saw in the [HTTP chapter](/backend/http/).
+
+These are **the easiest errors to anticipate**, because you know your own requirements. Enforce them at the entry point, and always keep a **robust validation layer**.
+
+## Configuration Errors
+
+These stop an application from starting, or make production behave strangely, and they typically appear when moving between **development, staging and production**.
+
+An example: you add `OPENAI_API_KEY` to your local `.env`, the pull request is merged, but you forget to add the key to production’s configuration, whether that is set by hand or kept in something like **AWS Parameter Store**.
+
+- **Best case**: your app **validates its required configuration at startup** and **refuses to start**. With **blue-green deployment** (or a Kubernetes rolling update with a readiness probe), the old version keeps serving until the new one starts successfully, so nothing goes down.
+- **Worst case**: there is no startup check. The app runs happily until a user hits the image-generation endpoint, the key is missing, and they get a **500 at runtime**.
+
+**The rule: validate every required setting before the server starts.** Crash early, rather than fail in front of users. (Configuration gets [its own chapter](/backend/configuration/) next.)
+
+<Ornament />
+
+## Finding Errors Before They Spread
+
+**The best error handling starts before errors happen.** The first tool is the **health check**: an endpoint such as **/health** or **/status**. What matters is the **status code**: **200** means healthy; **503 Service Unavailable** means "don’t send me traffic right now". Load balancers, orchestrators and uptime monitors call it constantly. (Kubernetes treats any status from 200 to 399 as a pass.)
+
+But "the process is running" isn’t enough. A good health check verifies that services are actually **doing their job**:
+
+- **Database checks**: connectivity, **query performance** (a query that used to take 500 ms now taking 4–5 seconds is a warning), and data integrity. Run a **representative query** and track its timing.
+- **External service checks**: for payment processors, **test transactions** (if one succeeded five minutes ago, real ones should too); for email, **test messages** to internal addresses; for auth, generate **test tokens** and validate them.
+- **Core functionality checks**: configuration loaded, essential **caches populated**, internal data structures **consistent**.
+
+Together, these are **proactive error detection**. But notice they ask very different questions, and they must not all live behind the same endpoint. In production you split them into three kinds:
+
+| Check | The question it answers | Touches dependencies? | When it fails |
+| --- | --- | --- | --- |
+| **Liveness** (`/livez`) | Is this process stuck? | **No**: only the process itself | The orchestrator **restarts** it |
+| **Readiness** (`/readyz`) | Can this instance serve traffic right now? | Cheaply: started up, has a pool, caches warm | Taken **out of the load balancer**, not restarted |
+| **Deep checks** (synthetic monitoring) | Does the feature work end to end? | **Yes**: test payments, emails, tokens | **Alerts a human** |
+
+A readiness check that explains itself makes debugging much faster:
+
+```wire http label="GET /readyz" dir="server → load balancer" title="A readiness check that says why"
+HTTP/1.1 503 Service Unavailable  # Not ready: stop routing new requests here
+Content-Type: application/json
+Cache-Control: no-store  # Never serve a cached health answer
+  # Empty line: the body starts
+{"status":"starting","checks":{"config":"ok","db_pool":"ok","cache":"warming: 61%"}}  # Which part is not ready yet
+```
+
+<Callout kind="production" title="The health check that causes the outage">
+
+Never let a **liveness** probe depend on the database. When the database slows down, every pod’s liveness probe times out at once, the orchestrator restarts **perfectly healthy** pods in a wave, and the restarts hammer the database even harder. Liveness asks only "is this process stuck?". Run the expensive deep checks (test payments, test emails) from a **scheduler** every few minutes, not on every probe, which may fire every few seconds on every instance. We come back to probes in the [DevOps chapter](/backend/devops/).
+
+</Callout>
+
+## Monitoring and Observability
+
+(There is a [full chapter](/backend/observability/) on this later; here is the essence.) Monitoring detects errors **as they happen**, with **enough context to debug** them.
+
+- **Don’t only track error rates.** Track **performance**: slowing down is often the earliest sign that a service is about to fail.
+- Cover every source: **HTTP errors**, **database errors**, **external failures**, **business-logic errors**.
+- Performance metrics: **response times**, **resource usage**, **throughput**.
+- **Business metrics**: a **sudden drop in successful orders** can reveal a technical problem even while error rates look normal. Track successful logins, payments and so on.
+- **Logging**: **structured JSON logs**, easy to parse and enrich with metadata, collected by tools such as **Grafana** and **Loki** for dashboards, search and storage.
+
+## Responding to Errors
+
+Your first reaction decides whether an error stays small or becomes a crisis, and the right reaction depends on the **kind** of error and its **context**.
+
+```flow title="Responding to an error: retry what is transient, contain the rest"
+err: An error occurs {err}
+transient: Likely transient? [decision]
+safe: Safe to repeat? [decision]
+retry: Retry with backoff and jitter
+worked: Succeeded? [decision]
+done: Carry on {ok}
+degrade: Contain and degrade (cached data, fallback, feature off) {warn}
+err -> transient {main}
+transient -> safe: yes {main}
+safe -> retry: yes {main}
+retry -> worked {main}
+worked -> done: yes {main}
+worked -> degrade: no, budget spent
+transient -> degrade: no
+safe -> degrade: no
+```
+
+- **Recoverable errors** (an email failed to send, a network blip, a temporarily unavailable resource, an exhausted connection pool, a 429 or a 503): **retry**, with **exponential backoff** and **jitter**. Be careful **not to overwhelm a system that is already struggling**, and only retry operations that are **safe to repeat**: a GET, a PUT, or a POST that carries an idempotency key.
+- **Non-recoverable errors**, and recoverable ones that keep failing: **contain** them and **degrade gracefully**. Serve **cached data**, **turn off non-essential features**, offer **fallback** behaviour, and limit the blast radius.
+
+We will turn both into code at the end of the chapter.
+
+## Recovering from Errors
+
+### Automatic recovery
+
+Many errors can be fixed without a human: **restart** an unresponsive process, **clear a corrupted cache**, **switch to a backup system**. Design these carefully, because a clumsy automatic fix can make things worse. Test them, and find what works for each service.
+
+### Manual recovery
+
+Some errors need human judgement. **Document** the procedures, so that teammates and new hires know what to do during an incident, and **rehearse** them, so they can be carried out quickly under stress.
+
+### Data recovery
+
+Data is the **only tangible asset** a platform has: its users, transactions and orders. **Data integrity is priority number one.** Take **backups** at key moments, know how to **restore** from them, **replay transaction logs**, and use specialised recovery tools. Never corrupt data in the name of a quick fix. And a backup you have never restored is a hope, not a backup: practise the restore.
+
+## Propagation and Boundaries
+
+### Propagation control
+
+Not every error should be handled where it happens. Sometimes it should **propagate** upwards, to a level with **more context**, such as a stack trace and the request it belongs to. But keep the bubbling **under control**, or it will spread to other services, or crash the main one. Exception handling (`try/catch` in JavaScript, `try/except` in Python) gives this structure: **catch low-level errors, wrap them with context, and pass them up**, so they can be logged properly, turned into meaningful responses, or trigger recovery. In Go you do the same with `fmt.Errorf("load book %s: %w", id, err)`: the `%w` keeps the original error inside, so code further up can still recognise it. That leads straight to global error handling.
+
+### Error boundaries
+
+An error boundary is the point where errors **stop** propagating. In a system of services, boundaries keep one service’s failure from taking down the others. Use **separate processes**, **timeouts** at every service boundary, and **message queues** (such as **RabbitMQ**) for **asynchronous** communication, so a bug in one service stays inside it.
+
+```arch title="An error boundary: email is down, orders keep flowing"
+direction down
+orders: Orders service [service] (takes the order)
+pay: Payments API [payment] (3 s timeout)
+q: Message queue [queue] (order.placed)
+email: Email service [email] (crashed) {err}
+search: Search indexer [worker] (keeps working) {ok}
+orders -> pay: charge
+orders ~> q: publish
+q -x email: messages wait
+q ~> search: consume
+```
+
+The orders service never calls the email service directly. It publishes an "order placed" message and moves on. While the email service is down, its messages simply **wait in the queue**; when it comes back, it catches up. The synchronous call that does remain, to the payments API, has a **timeout**, so a slow provider costs three seconds, not a hung request.
+
+## The Final Safety Net: Global Error Handling
+
+This is one of my **favourite** mechanisms, and I build it into every backend. It is mostly a **one-time effort**, with small tweaks later, and it pays off **immediately**. In my view, it is **the most important error-handling strategy you can implement**.
+
+Recall the layers from [Chapter 10](/backend/controllers-services-repositories/): **routing** → **handler** (extract, deserialize, validate, bind) → **service** (orchestrates repository calls) → **repository** (leaf functions, one database operation each, like `getUserById`). A service that returns a user with their posts calls two repository methods.
+
+The idea: **wherever** an error happens, **let it bubble up** to one **global error-handling middleware**, which sits in the middleware layer and therefore sees every request and response. In exception-based languages (JavaScript, Python) you **throw** and catch it in the middleware. In Go, you **return** the error up through repository → service → handler → middleware.
+
+Use **custom error types**, which every language supports: validation errors from handlers, not-found and business errors from services, database errors from repositories. The middleware inspects the error’s type and returns the right HTTP response, typically with a **status code**, a **message**, and optional **field errors**.
+
+```arch title="Every error flows to one handler"
+h: Handler [code] (validation errors)
+s: Service [service] (not found, business rules)
+r: Repository [code] (driver and constraint errors)
+geh: Global error handler [gateway] (the last middleware) {accent}
+e400: 400 or 422 (field errors) {warn}
+e404: 404 (not found) {warn}
+e409: 409 (already exists) {warn}
+e500: 500 (generic message) {err}
+h, s, r -> geh
+geh -> e400, e404, e409, e500
+```
+
+Here is one of those errors making the whole trip: a client creates a book whose title already exists.
+
+```sequence title="A unique violation bubbles up to one place"
+C: Client [browser]
+M: Error handler [gateway] (last middleware)
+A: Your code [code] (handler → repo)
+D: Postgres [db]
+C -> A: POST /books
+    {"title":"Dune","authorId":7}
+A -> D: INSERT INTO books …
+D --> A: 23505 unique_violation {err}
+A --> M: error bubbles up {err}
+note over M: 23505 → 409
+M --> C: 409 Conflict {warn}
+    problem+json
+```
+
+No repository method had to know about HTTP, and none had to remember to handle duplicates. The middleware did it once, for every route.
+
+### Worked examples: a book platform like Goodreads
+
+| Scenario | Where the error comes from | Response |
+| --- | --- | --- |
+| POST /books with a \~700-character name (limit 500) | Handler validation | **422** with field errors, so the user can fix the data |
+| POST /books with a name that already exists | Database **unique constraint** violation (`23505`) | **409** "Book already exists" |
+| GET /books/123, which doesn’t exist (a broken or malicious link) | The driver’s **"no rows"** error | **404** "Book with ID 123 does not exist" |
+| POST /books with an authorId that doesn’t exist | Database **foreign key** violation (`23503`) | **422** "Author does not exist" |
+
+Two of those rows deserve a comment. A duplicate is a conflict with the **current state** of the server, so **409 Conflict** says more than a plain 400. And a missing author is a problem with a **field in the body**, not with the URL: `/books` exists, so a 404 would mislead the client into thinking it called the wrong endpoint. **422** says "I understood you, but `authorId` points nowhere". You will see APIs answer 400 or 404 in these cases too; what matters most is that you choose on purpose and stay consistent, and a global handler makes consistency automatic.
+
+### Why it is worth it
+
+1. **Robust and secure.** Nothing slips through. Without it, if one repository method **forgets** to handle a unique violation, the user gets a vague **500** instead of a helpful message.
+2. **Less repetition.** Otherwise every repository method needs the same checks for unique, foreign-key and no-rows errors, which is repetitive and **bug-prone**.
+
+## What the Client Sees: Problem Details
+
+Every error your API returns should have **the same shape**, so clients can handle errors in one place instead of guessing per endpoint. You could invent your own format, and many APIs did. But there is a standard: **RFC 9457, "Problem Details for HTTP APIs"** (2023, replacing RFC 7807). It defines a small JSON object, sent with the media type **`application/problem+json`**:
+
+| Member | Meaning |
+| --- | --- |
+| `type` | A URI naming the **kind** of problem. Use `about:blank` when the status code says it all. |
+| `title` | A short, human-readable summary of that kind. With `about:blank`, it is the status phrase, such as "Conflict". |
+| `status` | The HTTP status code, repeated in the body in case a proxy changes the real one. |
+| `detail` | A human-readable explanation of **this** occurrence. |
+| `instance` | A URI for this occurrence, often just the request path. |
+
+Anything else you add is an **extension member**: a request ID, or a list of field errors.
+
+```wire http label="Response" dir="server → client" title="A validation failure as RFC 9457 problem details"
+HTTP/1.1 422 Unprocessable Content
+Content-Type: application/problem+json  # Tells the client what shape to expect
+  # Empty line: the body starts
+{
+  "type": "https://api.example.com/problems/validation",  # A URI you own; it can link to docs
+  "title": "Your request is not valid",  # ^
+  "status": 422,
+  "errors": [  # An extension member: one entry per field
+    { "pointer": "#/title", "detail": "must be at most 500 characters" },  # ^
+    { "pointer": "#/authorId", "detail": "is required" }  # ^
+  ],
+  "instance": "/books",
+  "requestId": "req_7f3a9c"  # Another extension: the correlation ID to quote to support
+}
+```
+
+The `pointer` values are **JSON Pointers** into the request body, so a frontend can put each message next to the right form field. Notice what is **not** there: no stack trace, no SQL, no constraint names. A problem object is a message to the client, not a debugging dump.
+
+## Building the Global Error Handler
+
+Here is the handler in three stacks. Each one recognises the errors it knows (your own `AppError`, validation failures, and Postgres constraint violations by SQLSTATE), turns them into problem details, and treats everything else as a bug: a generic 500 for the client, full details in the logs.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="errors.js"
+// One base class carries everything the handler needs to build a response.
+export class AppError extends Error {
+  constructor(status, title, { detail, type = 'about:blank', errors } = {}) {
+    super(detail ?? title);
+    Object.assign(this, { status, title, detail, type, errors });
+  }
+}
+
+export class NotFoundError extends AppError {
+  constructor(what, id) {
+    super(404, 'Not Found', { detail: `${what} ${id} does not exist` });
+  }
+}
+
+export class ValidationError extends AppError {
+  constructor(errors) {   // [{ pointer: '#/title', detail: 'must be at most 500 characters' }]
+    super(422, 'Your request is not valid', {
+      type: 'https://api.example.com/problems/validation',
+      errors,
+    });
+  }
+}
+```
+
+```js title="app.js (Express 5)"
+import express from 'express';
+import { randomUUID } from 'node:crypto';
+import { AppError, NotFoundError } from './errors.js';
+import { books } from './books/service.js';
+import { logger } from './logger.js';
+
+const app = express();
+app.use(express.json());
+app.use((req, res, next) => {
+  req.id = req.get('X-Request-Id') ?? randomUUID();   // a correlation ID for every request
+  next();
+});
+
+app.get('/books/:id', async (req, res) => {
+  const book = await books.findById(req.params.id);
+  if (!book) throw new NotFoundError('Book', req.params.id);
+  res.json(book);
+});
+
+app.post('/books', async (req, res) => {
+  // May throw a ValidationError, or a Postgres error from the repository.
+  // Express 5 sends a rejected promise to the error handler for you.
+  const book = await books.create(req.body);
+  res.status(201).location(`/books/${book.id}`).json(book);
+});
+
+// Friendly messages for the constraints we know about.
+const CONSTRAINTS = {
+  books_title_key: [409, 'Conflict', 'A book with this title already exists'],
+  books_author_id_fkey: [422, 'Unprocessable Content', 'The author does not exist'],
+};
+
+function toProblem(err) {
+  if (err instanceof AppError) {
+    const { type, title, status, detail, errors } = err;
+    return { type, title, status, detail, errors };
+  }
+  if (err.type === 'entity.parse.failed') {                     // malformed JSON from express.json()
+    return { type: 'about:blank', title: 'Bad Request', status: 400, detail: 'The body is not valid JSON' };
+  }
+  if (err.code === '23505' || err.code === '23503') {           // Postgres unique / foreign key
+    const [status, title, detail] = CONSTRAINTS[err.constraint]
+      ?? (err.code === '23505' ? [409, 'Conflict'] : [422, 'Unprocessable Content']);
+    return { type: 'about:blank', title, status, detail };
+  }
+  return null;                                                  // unknown: treat it as a bug
+}
+
+// Registered last. Four parameters are how Express recognises an error handler.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);       // too late for a clean response: let Express close it
+  let problem = toProblem(err);
+  if (!problem) {
+    logger.error({ err, requestId: req.id, route: `${req.method} ${req.path}` }, 'unhandled error');
+    problem = { type: 'about:blank', title: 'Internal Server Error', status: 500 };   // nothing leaks
+  }
+  res.status(problem.status)
+    .type('application/problem+json')
+    .json({ ...problem, instance: req.originalUrl, requestId: req.id });   // undefined fields are dropped
+});
+
+app.listen(3000);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="errors.py (FastAPI)"
+import logging
+
+from asyncpg.exceptions import ForeignKeyViolationError, UniqueViolationError
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+log = logging.getLogger("app")
+
+
+class AppError(Exception):
+    def __init__(self, status: int, title: str, detail: str | None = None,
+                 type: str = "about:blank", errors: list | None = None):
+        super().__init__(detail or title)
+        self.status, self.title, self.detail, self.type, self.errors = status, title, detail, type, errors
+
+
+class NotFoundError(AppError):
+    def __init__(self, what: str, id: object):
+        super().__init__(404, "Not Found", f"{what} {id} does not exist")
+
+
+# Friendly messages for the constraints we know about.
+CONSTRAINTS = {
+    "books_title_key": (409, "Conflict", "A book with this title already exists"),
+    "books_author_id_fkey": (422, "Unprocessable Content", "The author does not exist"),
+}
+
+
+def problem(request: Request, status: int, title: str, **extra) -> JSONResponse:
+    body = {"type": "about:blank", "title": title, "status": status, **extra,
+            "instance": request.url.path,
+            "requestId": getattr(request.state, "request_id", None)}  # set by your request-ID middleware
+    return JSONResponse({k: v for k, v in body.items() if v is not None},
+                        status_code=status, media_type="application/problem+json")
+
+
+def register_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(AppError)
+    async def app_error(request: Request, exc: AppError):
+        return problem(request, exc.status, exc.title,
+                       type=exc.type, detail=exc.detail, errors=exc.errors)
+
+    @app.exception_handler(RequestValidationError)        # FastAPI's own validation failures
+    async def invalid(request: Request, exc: RequestValidationError):
+        errors = [{"pointer": "#/" + "/".join(map(str, e["loc"][1:])), "detail": e["msg"]}
+                  for e in exc.errors()]
+        return problem(request, 422, "Your request is not valid",
+                       type="https://api.example.com/problems/validation", errors=errors)
+
+    @app.exception_handler(UniqueViolationError)
+    @app.exception_handler(ForeignKeyViolationError)
+    async def constraint(request: Request, exc):
+        default = ((409, "Conflict", None) if isinstance(exc, UniqueViolationError)
+                   else (422, "Unprocessable Content", None))
+        status, title, detail = CONSTRAINTS.get(exc.constraint_name, default)
+        return problem(request, status, title, detail=detail)
+
+    @app.exception_handler(Exception)                     # the safety net
+    async def unhandled(request: Request, exc: Exception):
+        log.exception("unhandled error",
+                      extra={"request_id": getattr(request.state, "request_id", None)})
+        return problem(request, 500, "Internal Server Error")  # nothing internal leaks
+```
+
+```python title="main.py"
+from fastapi import FastAPI
+
+from .errors import NotFoundError, register_error_handlers
+
+app = FastAPI()
+register_error_handlers(app)
+
+
+@app.get("/books/{book_id}")
+async def get_book(book_id: int):
+    book = await books.find_by_id(book_id)       # your service layer
+    if book is None:
+        raise NotFoundError("Book", book_id)
+    return book
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="errors.go (net/http, Go 1.22+, pgx v5)"
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// Problem is an RFC 9457 problem details object.
+type Problem struct {
+	Type     string       `json:"type"`
+	Title    string       `json:"title"`
+	Status   int          `json:"status"`
+	Detail   string       `json:"detail,omitempty"`
+	Instance string       `json:"instance,omitempty"`
+	Errors   []FieldError `json:"errors,omitempty"`
+}
+
+type FieldError struct {
+	Pointer string `json:"pointer"`
+	Detail  string `json:"detail"`
+}
+
+// AppError is an error we expect, and know how to describe to the client.
+type AppError struct {
+	Status              int
+	Type, Title, Detail string
+	Errors              []FieldError
+}
+
+func (e *AppError) Error() string { return e.Title + ": " + e.Detail }
+
+// Friendly messages for the constraints we know about.
+var constraints = map[string]Problem{
+	"books_title_key":      {Status: 409, Title: "Conflict", Detail: "A book with this title already exists"},
+	"books_author_id_fkey": {Status: 422, Title: "Unprocessable Content", Detail: "The author does not exist"},
+}
+
+func toProblem(err error) (Problem, bool) {
+	var appErr *AppError
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &appErr):
+		return Problem{Type: appErr.Type, Title: appErr.Title, Status: appErr.Status,
+			Detail: appErr.Detail, Errors: appErr.Errors}, true
+	case errors.Is(err, pgx.ErrNoRows): // works through %w wrapping
+		return Problem{Title: "Not Found", Status: 404}, true
+	case errors.As(err, &pgErr) && (pgErr.Code == "23505" || pgErr.Code == "23503"):
+		if p, ok := constraints[pgErr.ConstraintName]; ok {
+			return p, true
+		}
+		if pgErr.Code == "23505" {
+			return Problem{Title: "Conflict", Status: 409}, true
+		}
+		return Problem{Title: "Unprocessable Content", Status: 422}, true
+	}
+	return Problem{}, false
+}
+
+// Handlers return errors; this adapter is the one place that turns them into responses.
+type handlerFunc func(w http.ResponseWriter, r *http.Request) error
+
+func handle(h handlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := h(w, r)
+		if err == nil {
+			return
+		}
+		p, known := toProblem(err)
+		if !known {
+			slog.ErrorContext(r.Context(), "unhandled error", "err", err, "path", r.URL.Path)
+			p = Problem{Title: "Internal Server Error", Status: 500} // nothing internal leaks
+		}
+		if p.Type == "" {
+			p.Type = "about:blank"
+		}
+		p.Instance = r.URL.Path
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(p.Status)
+		json.NewEncoder(w).Encode(p)
+	})
+}
+```
+
+```go title="routes.go"
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+)
+
+func routes(mux *http.ServeMux, store *Store) {
+	mux.Handle("GET /books/{id}", handle(func(w http.ResponseWriter, r *http.Request) error {
+		book, err := store.Book(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return fmt.Errorf("get book %s: %w", r.PathValue("id"), err) // add context, keep the cause
+		}
+		w.Header().Set("Content-Type", "application/json")
+		return json.NewEncoder(w).Encode(book)
+	}))
+}
+```
+
+</Tab>
+</Tabs>
+
+A duplicate title, from a terminal:
+
+```text frame="terminal" title="curl -i -X POST localhost:3000/books  (trimmed)"
+$ curl -i -X POST localhost:3000/books -H 'Content-Type: application/json' \
+       -d '{"title":"Dune","authorId":7}'
+HTTP/1.1 409 Conflict
+Content-Type: application/problem+json; charset=utf-8
+
+{"type":"about:blank","title":"Conflict","status":409,"detail":"A book with this title already exists","instance":"/books","requestId":"0b6f1c9e-3d2a-4f57-9a61-2c8e4d7b5a10"}
+```
+
+## Errors and Security
+
+### Don’t leak internals in error messages
+
+Compromising your **users’** security is as bad as compromising the platform’s, or worse, because it destroys **trust**. If raw database errors reach the client, complete with **table names, index names and constraint names**, attackers can use them to craft advanced **SQL injection** attacks. **Control every message.** In the **default branch** of your error handler, after checking for validation, uniqueness, business errors and the rest, return **500** with a **generic** message: "Something went wrong," or "Internal server error."
+
+<Callout kind="warning" title="Debug modes leak by default">
+
+Framework defaults are built for development. Express’s built-in error handler puts the **stack trace** in the response unless `NODE_ENV` is `production`. FastAPI with `debug=True` returns a full traceback page. In Go, `http.Error(w, err.Error(), 500)` sends the raw driver message, SQL included. A global handler with a generic default branch protects you from all three, whatever the environment says.
+
+</Callout>
+
+### Authentication messages
+
+Authentication is one of the **most attacked** parts of any system. The **OWASP Cheat Sheet Series** is an excellent reference for each workflow. As we saw in [Chapter 8](/backend/authentication-and-authorization/), never say "no user with this email" or "incorrect password"; say **"Invalid email or password."** An attacker trying many emails with one password learns which emails exist from the detailed version, and then **brute-forces** common passwords against them.
+
+### Don’t log sensitive information
+
+Never log **email addresses, passwords, API keys or card numbers**. Companies produce **hundreds of gigabytes of logs a day** and send them to several **external services** for storage and analysis, and in many **major data breaches**, it was the **logs** that leaked. Log the **user ID** instead of the email, plus a **correlation ID** (the request ID from Chapter 10) for context. Most logging libraries can **redact** fields by name (such as `authorization` or `password`), which catches the cases you forget.
+
+<Ornament />
+
+## Timeouts, Retries and Circuit Breakers
+
+Three patterns turn the advice about external services into code. They work together: a **timeout** turns a hang into an error, a **retry** gives a transient error a second chance, and a **circuit breaker** stops you retrying against something that is clearly down.
+
+### Timeouts on every outbound call
+
+Without a timeout, a hanging dependency holds your request, your connection and your memory **forever**. And the defaults won’t save you: Go’s `http.DefaultClient` and Python’s `requests` **never time out** unless you set one, and Node’s built-in `fetch` waits up to five minutes for response headers. Set one on every HTTP client, every database query and every cache call, based on what users can tolerate: often a few seconds.
+
+Timeouts also need to **shrink as you go deeper**. Your own handler must give up, and answer cleanly, **before** the load balancer in front of it gives up and sends the client a bare 504. And each call inside the handler must finish, retries included, before the handler’s deadline.
+
+```timeline title="Timeouts shrink as you go deeper" unit="s"
+Load balancer (then sends 504) | 0-60 idle "60 s"
+Your request deadline | 0-10 wait "10 s"
+Each payment API attempt | 0-3 send "3 s"
+Database query | 0-2 io "2 s"
+```
+
+### Retries with exponential backoff and jitter
+
+Retry only when **both** of these hold:
+
+1. **The error is likely transient**: a timeout, a dropped connection, **429**, **502**, **503**, **504**, a Postgres deadlock. Never retry a 400, 401, 403 or 422: the same request will fail the same way.
+2. **The operation is safe to repeat**: GET, PUT and DELETE are idempotent; a POST is safe only with an **idempotency key**, as we saw in the [HTTP chapter](/backend/http/).
+
+Then wait **longer after each failure**: that is **exponential backoff**. With a base of 100 ms, the ceilings are 100 ms, 200 ms, 400 ms, 800 ms, up to a cap. And pick a **random** wait between zero and that ceiling: that is **jitter**, and it matters more than it looks. When a dependency hiccups, **thousands of clients fail at the same moment**. Without jitter, they all retry at the same moment too, again and again, and the recovering service gets hit by synchronised waves.
+
+```timeline title="Three clients fail at the same moment (an illustration)" unit="ms"
+Client A (no jitter) | 0-20 err, 120-140 err, 340-360 err, 760-780 ok
+Client B (no jitter) | 0-20 err, 120-140 err, 340-360 err, 760-780 ok
+Client C (no jitter) | 0-20 err, 120-140 err, 340-360 err, 760-780 ok
+Client A (full jitter) | 0-20 err, 57-77 err, 228-248 ok
+Client B (full jitter) | 0-20 err, 102-122 ok
+Client C (full jitter) | 0-20 err, 33-53 err, 190-210 ok
+```
+
+The top three clients hit the server in lockstep, at 0, 120, 340 and 760 ms. The bottom three spread themselves out, so the server sees a trickle instead of a wave. The formula is one line: `wait = random(0, min(cap, base × 2^attempt))`, a variant AWS calls **full jitter**.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="retry.js (Node.js 22+)"
+const RETRYABLE = new Set([429, 502, 503, 504]);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Only for requests that are safe to repeat: GET, PUT, DELETE, or POST with an idempotency key.
+export async function fetchWithRetry(url, init = {},
+  { attempts = 4, baseMs = 100, capMs = 5_000, timeoutMs = 3_000 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    let res, err;
+    try {
+      res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });  // a timeout per attempt
+      if (!RETRYABLE.has(res.status)) return res;     // success, or an error a retry won't fix
+    } catch (e) {
+      err = e;                                        // network error or timeout
+    }
+    if (attempt === attempts) {
+      if (res) return res;
+      throw err;
+    }
+    // Full jitter: a random wait between 0 and the exponential ceiling.
+    let wait = Math.random() * Math.min(capMs, baseMs * 2 ** (attempt - 1));
+    const retryAfter = Number(res?.headers.get('retry-after'));   // seconds, if the server said so
+    if (retryAfter > 0) wait = Math.max(wait, retryAfter * 1000);
+    await res?.body?.cancel();                        // discard the body, free the connection
+    await sleep(wait);
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="retry.py (httpx)"
+import asyncio
+import random
+
+import httpx
+
+RETRYABLE = {429, 502, 503, 504}
+
+
+# Only for requests that are safe to repeat: GET, PUT, DELETE, or POST with an idempotency key.
+async def get_with_retry(client: httpx.AsyncClient, url: str,
+                         attempts: int = 4, base: float = 0.1, cap: float = 5.0) -> httpx.Response:
+    for attempt in range(1, attempts + 1):
+        res = None
+        try:
+            res = await client.get(url, timeout=3.0)          # a timeout per attempt
+            if res.status_code not in RETRYABLE:
+                return res                                    # success, or an error a retry won't fix
+        except httpx.TransportError:                          # connection errors and timeouts
+            if attempt == attempts:
+                raise
+        if attempt == attempts:
+            return res
+        # Full jitter: a random wait between 0 and the exponential ceiling.
+        wait = random.uniform(0, min(cap, base * 2 ** (attempt - 1)))
+        retry_after = res.headers.get("retry-after", "") if res is not None else ""
+        if retry_after.isdigit():                             # seconds, if the server said so
+            wait = max(wait, int(retry_after))
+        await asyncio.sleep(wait)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="retry.go (Go 1.22+)"
+package main
+
+import (
+	"context"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+var client = &http.Client{Timeout: 3 * time.Second} // a timeout per attempt
+
+func retryable(status int) bool {
+	return status == 429 || status == 502 || status == 503 || status == 504
+}
+
+// Only for requests that are safe to repeat: GET, PUT, DELETE, or POST with an idempotency key.
+func getWithRetry(ctx context.Context, url string) (*http.Response, error) {
+	const attempts = 4
+	base, ceiling := 100*time.Millisecond, 5*time.Second
+	for attempt := 1; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		res, err := client.Do(req)
+		if err == nil && !retryable(res.StatusCode) {
+			return res, nil // success, or an error a retry won't fix
+		}
+		if attempt == attempts {
+			return res, err
+		}
+		// Full jitter: a random wait between 0 and the exponential ceiling.
+		wait := time.Duration(rand.Int64N(int64(min(ceiling, base<<(attempt-1)))))
+		if res != nil {
+			if secs, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil {
+				wait = max(wait, time.Duration(secs)*time.Second) // the server said so
+			}
+			io.Copy(io.Discard, res.Body) // drain and close: the connection can be reused
+			res.Body.Close()
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="Retry at one layer only">
+
+Retries multiply. If the browser retries 3 times, your API retries its call to the orders service 3 times, and the orders service retries the database 3 times, one user click can become **27** database queries, exactly when the database is struggling. Pick **one** layer to retry, usually the one closest to the failure, and let the others fail fast. Cap the total with a **retry budget**: for example, stop retrying when retries already make up more than a tenth of your traffic.
+
+</Callout>
+
+<MCQ q="Which of these failures should your code retry automatically?" options={["A `400 Bad Request` from the payment API", "A `503` with `Retry-After: 2` on a `GET /rates`", "A `401` because your API key expired", "A `POST /charges` that timed out, sent without an idempotency key"]} answer={1}>
+
+The 503 is transient by definition, the server even says when to come back, and a GET is safe to repeat. A 400 or 401 will fail the same way every time. The timed-out POST might have succeeded on the server; retrying it without an idempotency key risks charging the card twice.
+
+</MCQ>
+
+### Circuit breakers
+
+Retries help with **blips**. But when a dependency is **properly down**, every request still waits for its timeouts and burns its retries, your threads and connections pile up behind it, and your own service slows to a crawl: one sick dependency drags down everything that calls it. A **circuit breaker** stops that, like the one in your house’s fuse box.
+
+```state title="A circuit breaker’s three states"
+direction down
+s: start [start]
+closed: Closed (calls go through) {ok}
+open: Open (calls fail fast) {err}
+half: Half-open (a few trial calls) {warn}
+s -> closed
+closed -> open: failures pass a threshold
+open -> half: cool-down ends
+half -> closed: trials succeed
+half -> open: a trial fails
+```
+
+- **Closed** is normal: calls go through, and the breaker counts failures (for example, over the last 30 seconds).
+- When failures cross a threshold, say half of the last 20 calls, it trips to **Open**: calls **fail immediately**, without touching the dependency. Your code serves the fallback: cached data, a default, or a clean 503.
+- After a **cool-down**, it moves to **Half-open** and lets a few trial calls through. If they succeed, it **closes** again; if any fails, it **opens** for another cool-down.
+
+Failing fast is the whole point: it gives the dependency room to recover, and it keeps your own threads, connections and users from waiting on something that won’t answer. You rarely write one by hand; well-tested libraries exist, such as **opossum** for Node.js, **pybreaker** for Python and **sony/gobreaker** for Go. Service meshes such as Istio can also do it outside your code.
+
+<MCQ q="A circuit breaker around the email provider is open. What happens to the next call?" options={["It is sent, and counted as a failure if it fails", "It fails immediately, without reaching the provider", "It waits until the provider recovers", "It is retried with backoff until it succeeds"]} answer={1}>
+
+That is what open means: fail fast, serve a fallback (for example, queue the email for later), and leave the provider alone until the cool-down ends and the breaker goes half-open.
+
+</MCQ>
+
+## Looking Back
+
+Errors are not exceptions to the plan; they **are** part of the plan. Most of what we did in this chapter is decided once, early: the error types, the one handler, the response shape, the timeouts. After that, every new endpoint gets good error handling for free.
+
+<KeyPoints title="Remember">
+
+- Errors are **inevitable**; plan for them. **Logic errors** are the most dangerous; **validation errors** are the easiest to handle.
+- Validate configuration at **startup**, and input at the **entry point**.
+- **Liveness** checks only the process; **readiness** says whether to send traffic; **deep checks** run on a schedule and alert humans.
+- Monitor **performance** and **business metrics**, not just error rates.
+- **Recoverable** errors: retry with **backoff and jitter**, only if transient **and** safe to repeat, at **one** layer. **Non-recoverable**: contain and degrade gracefully.
+- Put a **timeout** on every outbound call, and a **circuit breaker** on dependencies that can go down.
+- Bubble errors to one **global error handler** using **custom error types**, and answer with **RFC 9457** `application/problem+json`.
+- Never leak internals, use **generic authentication errors**, and never log sensitive data.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Fault tolerance | Continuing to work, perhaps in a reduced way, when parts fail. |
+| Logic error | Code that runs but produces wrong results. |
+| Constraint violation | An operation that breaks a database rule (unique, foreign key…). |
+| SQLSTATE | The five-character error code Postgres attaches to every error, such as `23505`. |
+| Deadlock | Operations waiting on each other in a circle. |
+| Health check | An endpoint that reports whether a service is working. |
+| Liveness probe | A check that the process is not stuck; failing it gets the process restarted. |
+| Readiness probe | A check that an instance can take traffic now; failing it removes the instance from the load balancer. |
+| Graceful degradation | Reducing functionality instead of failing completely. |
+| Error boundary | The point where an error stops propagating. |
+| Global error handler | The last middleware, turning any error into a consistent response. |
+| Custom error type | An error class carrying a status, code and details. |
+| Problem details | The RFC 9457 JSON format for API errors, served as `application/problem+json`. |
+| Correlation ID | An ID that links all log lines of one request. |
+| Exponential backoff | Waiting longer after each failed attempt, usually doubling. |
+| Jitter | Randomness added to retry waits, so clients don’t retry in lockstep. |
+| Retry amplification | Retries at several layers multiplying into many times the original load. |
+| Circuit breaker | A guard that stops calling a failing dependency for a while. |
+| Half-open | The breaker state that lets a few trial calls through to test recovery. |
+
+## Check Your Understanding
+
+<MCQ q="Your liveness probe runs `SELECT 1` against Postgres. Postgres slows down for a minute. What is the most likely result?" options={["Nothing: liveness probes are only informational", "Healthy pods are restarted in a wave, making the slowdown worse", "Traffic shifts smoothly to the healthiest pods", "Postgres is restarted by the orchestrator"]} answer={1}>
+
+Every pod’s probe times out together, so the orchestrator restarts all of them, even though the processes were fine. The restarts reconnect to the database at the same time, adding load. Keep dependencies out of liveness checks.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why are logic errors the most dangerous? Give the chapter’s example.">
+
+They don’t crash; they silently produce wrong results, possibly for months. A discount applied twice, creating negative shipping costs.
+
+</Question>
+
+<Question q="Name four kinds of database errors.">
+
+Connection errors, constraint violations, query errors and deadlocks.
+
+</Question>
+
+<Question q="Why can’t validation prevent unique-constraint violations, and what should you do instead?">
+
+Only the database knows what already exists. Turn the violation into a friendly message, such as "this email is already registered."
+
+</Question>
+
+<Question q="Why is a deadlock one of the few database errors that is safe to retry automatically?">
+
+Postgres aborts one of the transactions involved (SQLSTATE 40P01), so that transaction made no changes. Running it again is the same as running it for the first time.
+
+</Question>
+
+<Question q="What is the best case and the worst case for a missing configuration value?">
+
+Best: the app checks configuration at startup and refuses to start, while blue-green deployment keeps the old version running. Worst: it starts and fails with a 500 when a user reaches the feature.
+
+</Question>
+
+<Question q="What should a good health check verify beyond &quot;the process is running&quot;, and where should each kind of check live?">
+
+Database connectivity and query performance, external services (test transactions, emails, tokens), loaded configuration and populated caches. Liveness checks only the process; readiness checks whether this instance can serve now; deep checks of external services run on a schedule and alert humans.
+
+</Question>
+
+<Question q="Why monitor performance and business metrics, not just error rates?">
+
+Slowdowns often come before failures, and a drop in successful orders can reveal a problem while error rates look normal.
+
+</Question>
+
+<Question q="How do you respond to recoverable versus non-recoverable errors?">
+
+Recoverable: retry with exponential backoff and jitter, only if the error is transient and the operation safe to repeat, without overloading the system. Non-recoverable: contain and degrade gracefully with cached data, disabled extras and fallbacks.
+
+</Question>
+
+<Question q="Why add jitter to exponential backoff?">
+
+Clients that failed at the same moment would otherwise retry at the same moments too, hitting a recovering service in synchronised waves. Random waits spread the retries out.
+
+</Question>
+
+<Question q="Three layers each retry a failing call three times. How many calls can reach the bottom layer, and what should you do about it?">
+
+Up to 3 × 3 × 3 = 27. Retry at one layer only, let the others fail fast, and cap retries with a budget.
+
+</Question>
+
+<Question q="Describe the three states of a circuit breaker and what moves it between them.">
+
+Closed: calls pass and failures are counted; too many failures open it. Open: calls fail immediately; after a cool-down it goes half-open. Half-open: a few trial calls pass; success closes it, a failure opens it again.
+
+</Question>
+
+<Question q="What are the two main advantages of a global error handler?">
+
+Robustness (nothing slips through as a vague 500) and less repetition (no duplicated checks in every repository method).
+
+</Question>
+
+<Question q="What are the five standard members of an RFC 9457 problem object, and what media type does it use?">
+
+`type`, `title`, `status`, `detail` and `instance`, sent as `application/problem+json`. Anything else, such as field errors or a request ID, is an extension member.
+
+</Question>
+
+<Question q="Why answer 409 for a duplicate title and 422 for an unknown authorId, rather than 400 and 404?">
+
+A duplicate conflicts with the current state of the server, which is what 409 means. The unknown author is a bad field in the body; the URL `/books` exists, so 404 would suggest the wrong thing. 422 says the request was understood but its content is invalid.
+
+</Question>
+
+<Question q="What three security rules apply to errors?">
+
+Don’t leak internal details in messages; use generic authentication errors; never log sensitive data.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457): the standard error format, short and readable.
+- [Express: Error handling](https://expressjs.com/en/guide/error-handling.html): how error-handling middleware works, including async errors.
+- [Exponential Backoff and Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/), on the AWS Architecture Blog: the experiment behind "full jitter".
+- [Google SRE book: Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/): retries, timeouts, deadlines and overload, from people who run very large systems.
+- [Martin Fowler: Circuit Breaker](https://martinfowler.com/bliki/CircuitBreaker.html): the classic description of the pattern.
+- [OWASP Error Handling Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html): what never to show in an error.
+- [Kubernetes: Configure liveness, readiness and startup probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/).
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Mindset | Errors are normal; plan for them. |
+| Types | Logic, database, external service, input validation, configuration. |
+| Prevention | Liveness, readiness and scheduled deep checks; monitoring of errors, performance and business metrics. |
+| Response | Retry what is transient and safe to repeat; contain and degrade for the rest. |
+| Recovery | Automatic, manual (documented, rehearsed), data (backups, logs, practised restores). |
+| Structure | Controlled propagation, error boundaries, global error handler, custom types. |
+| Responses | RFC 9457 problem details: `type`, `title`, `status`, `detail`, `instance`, plus extensions. |
+| Resilience | Timeouts on every call; backoff with jitter at one layer; circuit breakers for dependencies that go down. |
+| Security | Generic messages, generic auth errors, no sensitive data in logs. |

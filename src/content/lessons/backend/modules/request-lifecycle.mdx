@@ -1,0 +1,207 @@
+---
+title: "HTTP and the Request Lifecycle"
+kind: module
+module: request-lifecycle
+summary: "From bytes on the wire to a handler"
+---
+
+## Overview
+
+This module follows a single request into your server. We start with HTTP itself (methods, status codes, headers, caching, CORS), then route the request, turn its bytes into data, decide who is asking and what they may do, validate the input, and finally organise the code that handles it into controllers, services, repositories and middleware.
+
+By the end, you should be able to read any web framework’s documentation and recognise each concept as something you already understand.
+
+## How the chapters fit together
+
+Every chapter in this module explains one step of the same journey. Follow a request from top to bottom, and each box tells you which chapter covers it.
+
+```flow title="One request through the server, each step labelled with its chapter"
+req: Request arrives [browser] (Ch 5: method, path, headers, body)
+route: Routing [gateway] (Ch 6: method + path pick a handler)
+deser: Deserialization [code] (Ch 7: JSON bytes become data)
+auth: Authentication, authorization [auth] (Ch 8: who are you? may you?)
+valid: Validation, transformation [firewall] (Ch 9: check, then normalise)
+ctrl: Controller [server] (Ch 10: HTTP in, HTTP out)
+svc: Service [service] (Ch 10: business rules)
+repo: Repository [code] (Ch 10: the only layer with SQL)
+ser: Serialization [code] (Ch 7: data becomes JSON)
+resp: Response [browser] (Ch 5: status, headers, body)
+e404: No route: 404 or 405 {warn}
+e401: Refused: 401 or 403 {err}
+e400: Invalid: 400 or 422 {warn}
+req -> route {main}
+route -> deser {main}
+deser -> auth {main}
+auth -> valid {main}
+valid -> ctrl {main}
+ctrl -> svc {main}
+svc -> repo {main}
+ctrl -> ser
+ser -> resp
+route -> e404
+auth -> e401
+valid -> e400
+```
+
+[Understanding HTTP](/backend/http/) describes what arrives and what leaves: the method, path, headers and body of the request, and the status code, headers and body of the response. [Routing](/backend/routing/) uses the method and path to pick one handler, or answers 404 (no such path) or 405 (path exists, method does not). [Serialization and deserialization](/backend/serialization/) turns the body’s bytes into data your language understands, and turns your result back into bytes on the way out. [Authentication and authorization](/backend/authentication-and-authorization/) answers two separate questions, who is calling (401 if we cannot tell) and whether they may do this (403 if not). [Validations and transformations](/backend/validation-and-transformation/) rejects malformed input with 400 or 422 before any business logic runs, and normalises what it accepts. Finally, [Controllers, services, repositories, middleware and context](/backend/controllers-services-repositories/) organises the code that does the work into layers, and shows how middleware and a per-request context carry cross-cutting concerns (request IDs, the current user, deadlines) through all of them.
+
+The order of the boxes is the logical order of the questions. In real frameworks, authentication often runs as global middleware before routing, and body parsing may happen inside the handler; the questions stay the same.
+
+## What you will be able to do
+
+<Outcomes>
+
+- Choose correct HTTP methods and status codes, and explain idempotency.
+- Explain CORS preflight requests and configure a server to allow a specific origin.
+- Design route tables with path and query parameters, versioning and catch-all routes.
+- Explain serialization and why JSON is the common contract between languages.
+- Compare sessions, JWTs, OAuth and API keys; implement RBAC checks.
+- Separate validation from transformation, and validate at the boundary.
+- Structure an application into handler, service and repository layers with middleware and request context.
+
+</Outcomes>
+
+## Key concepts
+
+<Definitions>
+  <Term name="Idempotency">Sending the same request several times has the same intended effect on the server as sending it once. GET, HEAD, OPTIONS, PUT and DELETE are idempotent by definition; POST is not, and PATCH is not in general.</Term>
+  <Term name="CORS">A browser mechanism that lets a server, through `Access-Control-Allow-*` response headers, allow pages from other origins to read its responses, which the same-origin policy otherwise blocks. It does not stop requests from being sent, and non-browser clients ignore it.</Term>
+  <Term name="Path vs query parameters">Path identifies a resource; query filters, sorts or paginates.</Term>
+  <Term name="Serialization">Turning in-memory data into a transferable format such as JSON, and back.</Term>
+  <Term name="Authentication vs authorization">Who you are vs what you are allowed to do.</Term>
+  <Term name="Middleware">Functions that wrap a request, for every route or a group of routes: logging, auth, rate limits, error handling.</Term>
+  <Term name="Request context">Per-request storage for user ID, request ID, deadlines and cancellation.</Term>
+</Definitions>
+
+## Cheat sheet
+
+| Situation | Status code |
+| --- | --- |
+| Created a resource | 201 Created (with a Location header) |
+| Accepted for async processing | 202 Accepted |
+| Success, no body | 204 No Content |
+| Malformed input (bad JSON, wrong types) | 400 Bad Request |
+| Well-formed but fails validation rules | 400, or 422 Unprocessable Content if your API distinguishes them |
+| Missing or invalid credentials | 401 Unauthorized (with a WWW-Authenticate header) |
+| Authenticated, not allowed | 403 Forbidden (or 404 to hide existence) |
+| No such route or resource | 404 Not Found |
+| Path exists, method does not | 405 Method Not Allowed (with an Allow header) |
+| Body in a format you do not accept | 415 Unsupported Media Type |
+| Conflict, e.g. duplicate | 409 Conflict |
+| Too many requests | 429 Too Many Requests (ideally with Retry-After) |
+| Unexpected server bug | 500 Internal Server Error |
+
+## Hands-on project: A secure notes API
+
+Build a small API that exercises every chapter in this module.
+
+### Project architecture
+
+```arch title="The notes API you will build"
+direction down
+fe: Frontend [browser] (localhost:5173)
+group api "Notes API: middleware wraps every handler" [server] {
+  ah: Auth handlers [code] (signup, login)
+  nh: Notes handlers [code] (schema validation)
+  as: Auth service [auth] (argon2id, sessions)
+  ns: Notes service [service] (ownership rules)
+  repo: Repositories [code] (the only SQL)
+}
+db: Database [db] (users, sessions, notes)
+fe -> ah, nh
+ah -> as
+nh -> ns
+as, ns -> repo
+repo -> db
+```
+
+### Steps
+
+<ProjectSteps id="backend-m2">
+  <Step>Routes: `POST /auth/signup`, `POST /auth/login`, `GET /notes`, `POST /notes`, `GET /notes/{id}`, `PATCH /notes/{id}`, `DELETE /notes/{id}`.</Step>
+  <Step>Hash passwords with argon2id or bcrypt; issue a session cookie (HttpOnly, Secure, SameSite=Lax) or a short-lived JWT.</Step>
+  <Step>Validate every body with a schema library (Zod, Pydantic, go-playground/validator); return 400 with field-level errors.</Step>
+  <Step>Enforce ownership: a user can only read their own notes; return 404 for others’ notes.</Step>
+  <Step>Add middleware for request IDs, structured logging, auth and a global error handler.</Step>
+  <Step>Split code into handler, service and repository layers; pass the request context down.</Step>
+  <Step>Configure CORS to allow only your frontend origin, and test the preflight with `curl -i -X OPTIONS` plus `Origin` and `Access-Control-Request-Method` headers (without them, it is not a preflight).</Step>
+</ProjectSteps>
+
+### Definition of done
+
+- `curl -i -X OPTIONS http://localhost:3000/notes -H "Origin: http://localhost:5173" -H "Access-Control-Request-Method: POST" -H "Access-Control-Request-Headers: content-type"` returns 204 with `Access-Control-Allow-Origin: http://localhost:5173` and `POST` listed in `Access-Control-Allow-Methods`.
+- The same preflight with `Origin: https://evil.example` gets no `Access-Control-Allow-Origin` header back.
+- `curl -i http://localhost:3000/notes` with no credentials returns 401 and a `WWW-Authenticate` header; it never returns 200 with an empty list.
+- `POST /notes` with `{"title": ""}` returns 400 (or 422) and a body that names the `title` field.
+- `GET`, `PATCH` and `DELETE` on another user’s note all return 404, and the note is unchanged afterwards.
+- The password column holds strings starting with `$argon2id$` or `$2b$`, never the password itself.
+- The login response sets a cookie with `HttpOnly`, `Secure` and `SameSite=Lax` (or returns a token whose `exp` is minutes away, not days).
+- Every response carries an `X-Request-Id` header, and the same ID appears in that request’s log lines.
+- A deliberately thrown error returns 500 with a generic JSON body (no stack trace), and is logged exactly once.
+- `grep` finds no SQL in your handlers and no HTTP request or response types in your repositories.
+
+## Practice exercises
+
+1. For each of GET, POST, PUT, PATCH and DELETE, give an example request and say whether it is idempotent. For PATCH, give one body that is idempotent and one that is not.
+2. Write the exact headers a browser sends in a CORS preflight, and the headers your server must return.
+3. Design a route table for a library system with books, authors and loans, including pagination and filters.
+4. Explain why a signed JWT stays valid until its `exp` unless the server keeps some state, and two ways teams work around it.
+5. Take a 200-line handler and refactor it into handler, service and repository layers.
+
+## Interview questions
+
+<QA q="PUT vs PATCH?">
+
+PUT replaces the whole resource with the representation sent, so it is idempotent by definition: sending it twice leaves the same state. PATCH applies a set of changes, and it is not idempotent in general. A JSON Patch that appends to an array, or a body that says “increment the counter”, changes more every time it is applied. A JSON Merge Patch that only sets fields to values is idempotent in effect. To make any PATCH safe against lost updates, make it conditional with `If-Match` and an ETag.
+
+</QA>
+
+<QA q="Session cookies or JWTs?">
+
+Sessions are stateful: the server stores the session, so logging someone out or revoking access is one delete. They suit first-party web apps. JWTs are self-contained and verifiable without a lookup, which is convenient across services, but a signed JWT stays valid until it expires. Revoking one early needs server-side state again: short-lived access tokens (minutes) with a revocable refresh token, or a denylist of token IDs (`jti`) checked on each request. A JWT in localStorage can also be read by any script that runs on the page after an XSS bug, while an HttpOnly cookie cannot. Many teams use sessions for browsers and tokens for service-to-service calls.
+
+</QA>
+
+<QA q="Where should validation happen?">
+
+At the boundary, as early as possible (handler or middleware), with business-rule checks in the service layer and database constraints as the last line of defence. Client-side validation improves the user experience, but it is never a security check: anyone can call the API without your frontend.
+
+</QA>
+
+<QA q="What is a preflight request?">
+
+An `OPTIONS` request the browser sends on its own before a cross-origin request that is not “simple”: for example a PUT, PATCH or DELETE, a request with an `Authorization` header, or a JSON `Content-Type`. It carries `Origin`, `Access-Control-Request-Method` and `Access-Control-Request-Headers`. The server answers, usually with 204, listing the allowed origin, methods and headers, optionally with `Access-Control-Max-Age` so the browser can cache the answer. Only if they match does the browser send the real request.
+
+</QA>
+
+<QA q="401 or 403?">
+
+401 Unauthorized means the request lacks valid credentials: none were sent, or the token is expired or invalid. The response must carry a `WWW-Authenticate` header naming how to authenticate, and the client may retry with credentials. 403 Forbidden means the server knows who you are (or does not need to) and refuses anyway; logging in again will not help. If even admitting that the resource exists leaks information, answer 404 instead of 403.
+
+</QA>
+
+<QA q="Is CORS a security control for your API?">
+
+Not for the API itself. Only browsers enforce CORS, and they enforce it to protect their users: it stops a page on another origin from reading your responses with the user’s cookies. curl, scripts and other servers ignore it completely. Your API still needs authentication, authorization and, for cookie-based sessions, CSRF protection. Never answer `Access-Control-Allow-Origin` with whatever `Origin` the request sent while also allowing credentials.
+
+</QA>
+
+<QA q="What belongs in a request context, and why not a global variable?">
+
+Values that belong to one request: the request ID, the authenticated user, a deadline and a cancellation signal. A server handles many requests at once, so a global variable would leak one user’s data into another user’s request. Context is passed down (explicitly in Go, through async-local storage in Node.js, context variables in Python) so every layer can log the same request ID, and so database calls stop when the client disconnects or the deadline passes.
+
+</QA>
+
+## Further reading
+
+<Reading>
+
+- [MDN: HTTP request methods](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Methods) — developer.mozilla.org
+- [MDN: HTTP response status codes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status) — developer.mozilla.org
+- [MDN: Cross-Origin Resource Sharing (CORS)](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS) — developer.mozilla.org
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html) — rfc-editor.org
+- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html) — cheatsheetseries.owasp.org
+- [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) — cheatsheetseries.owasp.org
+- [OWASP Input Validation Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html) — cheatsheetseries.owasp.org
+
+</Reading>

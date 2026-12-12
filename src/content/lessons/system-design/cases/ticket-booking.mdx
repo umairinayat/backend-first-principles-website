@@ -1,0 +1,662 @@
+---
+title: "Ticket Booking Flash Sale (Ticketmaster)"
+kind: case
+number: 38
+level: hard
+module: cases-hard
+summary: "Sell 50,000 seats to two million people who arrive in the same minute: a virtual waiting room that admits buyers at the rate the system can serve, seat holds that expire, one conditional write that makes overselling impossible, and payments that never charge for a seat you did not get."
+---
+
+A big concert goes on sale at 10:00. By 10:01 two million people are trying to buy 50,000 seats. Two very different problems hide in that sentence. The first is **correctness**: a seat must never be sold twice, even when a thousand people click it in the same millisecond. That one is small and precise, and the database solves it with a single conditional write. The second is **survival**: two million browsers refreshing at once would flatten any backend, and fans who wait an hour and then see an error page are not forgiving. That one is solved by not letting most of the traffic reach the backend at all: a virtual waiting room in front, seat holds with an expiry in the middle, and careful ordering of payment steps at the end.
+
+<Outcomes>
+
+- Size an on-sale from one burst assumption and show that the database is not the bottleneck; the arrival spike is.
+- Build a virtual waiting room that admits buyers at the rate the booking system can serve them, with signed passes.
+- Make overselling impossible with a conditional update, and explain why "read, then write" is not enough.
+- Design seat holds that expire without a race, and a payment flow that never charges for a lost seat.
+- Discuss fairness, bots and hot sections.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Browse an event and its seat map, or ask for "best available" in a section.
+- **Hold** up to a few seats for 10 minutes while paying.
+- **Confirm** (pay) or release the hold; get tickets.
+- Wait in a **queue** during an on-sale and see your position.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Never sell a seat twice**: strong consistency on inventory.
+- Survive **100 times** normal traffic in the first minutes.
+- **Fair**: arrival order after the sale opens; no advantage from refreshing or bots.
+- Never charge a buyer who did not get the seats.
+
+</div>
+</Columns>
+
+Out of scope: secondary resale markets, dynamic pricing, venue configuration tools and delivering the tickets themselves (mobile wallet passes). Say so, and keep the time for inventory and the burst.
+
+## 2. Estimates
+
+One assumption: **2 million people arrive in the first minute for a single 50,000-seat stadium show**. Add two behavioural guesses: a buyer takes **2.5 seats** on average and spends about **5 minutes** checking out.
+
+```text title="Back of the envelope"
+Arrivals     2 M ÷ 60 s                               ≈ 33,000 new visitors/s at the open
+Unqueued     2 M browsers refreshing every 2 s        = 1 M requests/s   (what we must prevent)
+Orders       50,000 seats ÷ 2.5 seats per order       = 20,000 orders can succeed
+Demand       2 M ÷ 20,000                             = 100 people per possible order
+Admission    3,000 shoppers inside at once ÷ 5 min    = 600 admitted per minute (10/s)
+Sell-out     20,000 orders ÷ 600 per minute           ≈ 33 minutes
+DB writes    ~3 hold attempts per order × 20,000      = 60,000 conditional updates ≈ 30/s
+Queue state  2 M entries × ~100 B                     ≈ 200 MB: one Redis sorted set
+```
+
+Three conclusions:
+
+1. **The database is not the problem.** Thirty conditional updates per second, all on one event's rows, is a light load for a single Postgres primary. The problem is the 33,000 arrivals per second and the million refreshes per second they would generate if nothing stopped them.
+2. **Admission is a dial.** How many shoppers are "inside" at once (3,000 here) sets the load on the booking path and how long the sale lasts. Turn it up if the backend is healthy, down if it is not.
+3. **Most people will not get a ticket.** At 100 people per possible order, the queue's most important message is "sold out", sent early, and fairness matters more than speed.
+
+## 3. API
+
+Holding seats is the key write. It needs the user's identity and a **queue pass** proving the user was admitted:
+
+```wire http label="POST https://api.tix.example/v1/events/evt_42/holds" dir="client → server" title="Hold two seats"
+POST /v1/events/evt_42/holds HTTP/1.1  # Holds belong to an event
+Host: api.tix.example  # The API host, behind the waiting room
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Who is buying
+Queue-Pass: eyJlIjoiZXZ0XzQyIiwidSI6ImFuYSIs….iZK_lDW1…  # Signed pass from the waiting room
+Content-Type: application/json  # How to read the body
+Content-Length: 29  # ^
+  # Empty line: headers end
+{"seats":["A-12-7","A-12-8"]}  # Exactly 29 bytes
+```
+
+```wire http label="Response" dir="server → client" title="201 Created: the seats are yours for 10 minutes"
+HTTP/1.1 201 Created  # The hold exists
+Location: /v1/holds/7f3c9a2e-1b4d-4c8a-9e21-5d0f3b6a8c47  # Confirm or release it here
+Content-Type: application/json  # How to read the body
+Content-Length: 131  # ^
+  # Empty line: headers end
+{"holdId":"7f3c9a2e-1b4d-4c8a-9e21-5d0f3b6a8c47","seats":["A-12-7","A-12-8"],"totalCents":19000,"expiresAt":"2026-12-12T10:10:00Z"}  # Exactly 131 bytes
+```
+
+If either seat was taken a moment earlier, the answer is `409 Conflict` with `{"error":"seat_taken","seats":["A-12-8"]}`, and **neither** seat is held: a hold is all or nothing.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/events/{id}/queue` | Join the waiting room | `202` with a queue ticket and position | `429` too many joins from one client |
+| `GET /v1/queue/{ticket}` | Poll position; returns the pass once admitted | `200` | `404` unknown ticket |
+| `GET /v1/events/{id}/seats?section=` | Seat map, cached for a second or two | `200` | `403` no valid pass |
+| `POST /v1/events/{id}/holds` | Hold specific seats, or best available | `201` | `403` no pass, `409` seat taken, `422` over the per-buyer limit |
+| `DELETE /v1/holds/{id}` | Release a hold early | `204` | `404` |
+| `POST /v1/holds/{id}/confirm` | Pay and turn the hold into an order; needs `Idempotency-Key` | `201` | `402` card declined, `410` hold expired, `422` key reused with a different body |
+
+`410 Gone` is the honest answer for an expired hold: the seats existed and were yours, and they are not coming back.
+
+## 4. Data model
+
+Inventory is one row per seat, and the row carries its own state. Everything the booking path needs to decide "can this buyer have this seat" is in that row, so the decision can be a single conditional statement.
+
+```sql title="schema.sql"
+CREATE TABLE seats (
+  event_id    bigint      NOT NULL,
+  seat_id     text        NOT NULL,                 -- 'A-12-7': section, row, number
+  section     text        NOT NULL,
+  price_cents int         NOT NULL,
+  status      text        NOT NULL DEFAULT 'available'
+              CHECK (status IN ('available', 'held', 'sold')),
+  hold_id     uuid,                                 -- set while held or sold
+  held_until  timestamptz,                          -- a hold is only valid before this
+  order_id    bigint,
+  PRIMARY KEY (event_id, seat_id)
+);
+
+-- "Best available in section B": only free seats are indexed, so the index shrinks as the sale goes on.
+CREATE INDEX seats_free ON seats (event_id, section, seat_id) WHERE status = 'available';
+
+CREATE TABLE orders (
+  order_id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id         bigint NOT NULL,
+  event_id        bigint NOT NULL,
+  hold_id         uuid   NOT NULL UNIQUE,            -- at most one order per hold
+  idempotency_key text   NOT NULL UNIQUE,            -- a retried confirm finds the first result
+  amount_cents    int    NOT NULL,
+  payment_ref     text,                              -- the payment provider's ID
+  status          text   NOT NULL,                   -- pending, paid, refunded
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+```
+
+Why these keys fit: every booking query names one event, so `(event_id, seat_id)` is both the primary key and the natural **partition key**. One event's 50,000 rows live together on one database, so a multi-seat hold is a single-node transaction with no distributed coordination. Different events go to different shards; a single show, even a huge one, is small data with a modest write rate.
+
+## 5. Architecture
+
+```arch title="On-sale architecture: the queue in front, one conditional write at the back"
+direction down
+user: Buyers [user] (2 M browsers)
+cdn: CDN [cdn] (event page, queue page)
+wr: Waiting room [queue] (Redis sorted set)
+api: Booking API × N [server] (checks the pass)
+db: Inventory DB [db] (seats, holds, orders)
+pay: Payments [payment] (authorize, capture)
+user -> cdn: pages, queue polls
+cdn -> wr: join, position
+user -> api: hold, confirm + pass {main}
+api -> db: conditional UPDATE {main}
+api -> pay
+```
+
+The **CDN** serves the event page, the queue page and the seat map images, so the static part of the spike never reaches us. The **waiting room** is a separate, tiny service: it records arrivals, reports positions and hands out signed passes. The **booking API** is stateless and rejects any request without a valid pass, which it can check locally because the pass is signed. The **inventory database** is the single source of truth for seats. A small **sweeper** job turns expired holds back into available seats so they reappear in the seat map.
+
+Press Play to watch a sale:
+
+<Viz kind="flow" spec={{"nodes":[["u","Buyers",70,190,"client"],["cdn","CDN (static pages)",250,60,"cdn"],["wr","Virtual waiting room",250,190,"queue"],["api","Booking service",470,190],["db","Inventory DB",690,100,"db"],["pay","Payments",690,290,"ext"]],"scenarios":[{"name":"Flash sale","steps":[["u","cdn","load event page","Static content is served by the CDN, not your servers."],["u","wr","join queue","A virtual waiting room admits users at a rate the backend can handle."],["wr","api","admitted (token)","Only admitted users can call booking APIs."],["api","db","UPDATE seats SET status=held WHERE id=A12 AND status=available","A conditional update claims the seat atomically. Exactly one buyer can win it."],["db","api","1 row updated","","ok"],["api","u","hold for 10 min","Hold with an expiry so abandoned carts release seats."],["u","api","confirm + pay (idempotency key)",""],["api","pay","charge",""],["pay","api","ok","","ok"],["api","db","status=sold","Seat sold exactly once.","ok"]]}]}} />
+
+### Hold, pay, confirm
+
+```sequence title="Hold, pay, confirm: the seat is sold exactly once"
+U: Buyer [browser]
+A: Booking API [server]
+D: Inventory DB [db]
+P: Payments [payment]
+U -> A: POST /holds (2 seats)
+A -> D: claim if available
+D --> A: 2 rows {ok}
+A --> U: 201 hold, expires 10:10
+... buyer types card details ...
+U -> A: POST /holds/7f3c…/confirm
+A -> P: authorize 190.00
+P --> A: authorized {ok}
+A -> D: sell if hold valid
+alt hold still valid
+D --> A: 2 rows {ok}
+A -> P: capture
+A --> U: 201 order {ok}
+else hold expired
+D --> A: 0 rows {err}
+A -> P: void
+A --> U: 410 Gone {err}
+end
+```
+
+The order of the last steps is the point. **Authorize** first (the bank reserves the money but does not move it), **then** convert the hold to a sale with a conditional update, **then capture**. If the hold expired while the buyer was typing, the update changes no rows, and we void the authorization: the buyer is never charged for seats they did not get. Doing it the other way round (charge, then try to mark the seats sold) creates refunds, support tickets and angry fans.
+
+Each seat moves through a small lifecycle:
+
+```state title="A seat's life during an on-sale"
+s: start [start]
+avail: Available {ok}
+held: Held {warn}
+sold: Sold {accent}
+s -> avail
+avail -> held: claimed
+held -> avail: expired
+held -> sold: paid in time
+sold -> avail: refunded
+```
+
+## 6. Never selling a seat twice
+
+The bug everyone writes first is "read, then write": `SELECT status`, see `available`, then `UPDATE … SET status = 'held'`. Two requests can both read `available` before either writes, and both succeed. The fix is to make the check and the change **one atomic statement**, or to lock the row between them.
+
+<Compare left="Pessimistic: lock, then write" right="Conditional write (optimistic)">
+<div>
+
+`SELECT … FOR UPDATE` locks the seat rows, the application checks them, then updates and commits.
+
+- Easy to reason about: whoever holds the lock decides.
+- Every buyer of a popular seat **waits** in line for the lock, holding a connection while they wait.
+- Overlapping multi-seat requests can **deadlock**; Postgres detects it and aborts one.
+
+</div>
+<div>
+
+One `UPDATE` whose `WHERE` clause states the precondition: "only if still available".
+
+- No lock is held between a read and a write, because there is no separate read.
+- The loser finds **zero rows** changed and gets `409` immediately.
+- The rule lives in one statement that is easy to review and test.
+
+</div>
+</Compare>
+
+This is the claim. It treats a hold whose time has passed as free, so correctness never depends on the sweeper having run:
+
+```sql title="Hold seats: all or nothing"
+BEGIN;
+
+UPDATE seats
+SET    status = 'held',
+       hold_id = $1,                                   -- a fresh UUID for this hold
+       held_until = now() + interval '10 minutes'
+WHERE  event_id = $2
+AND    seat_id = ANY($3)                               -- e.g. '{A-12-7,A-12-8}'
+AND    (status = 'available'
+        OR (status = 'held' AND held_until < now()))   -- an expired hold is a free seat
+RETURNING seat_id;
+
+-- The application compares the returned seats with $3.
+-- All of them: COMMIT and answer 201.  Fewer: ROLLBACK and answer 409 with the missing ones.
+COMMIT;
+```
+
+Why two simultaneous claims cannot both win: in Postgres's default `READ COMMITTED` mode, the second `UPDATE` to reach a row waits for the first transaction's row lock. When the first commits, Postgres **re-checks the `WHERE` clause against the new version of the row**; the seat is now `held` with a future `held_until`, so it no longer matches and the second claim gets no row. Exactly one buyer wins, with no application locks.
+
+Confirming is the same idea, conditioned on the hold still being valid:
+
+```sql title="Confirm: only a live hold becomes a sale"
+UPDATE seats
+SET    status = 'sold', order_id = $2
+WHERE  hold_id = $1 AND status = 'held' AND held_until > now()
+RETURNING seat_id;     -- as many rows as the hold had: capture the payment; zero rows: void it, answer 410
+```
+
+The `orders` table's unique `idempotency_key` covers the other classic failure: a buyer double-clicks Pay, or the network drops the response and the app retries. The second request finds the existing order and returns it instead of charging again. (See the [payments](/system-design/cases/payments/) case for idempotency in depth.)
+
+## 7. The virtual waiting room
+
+Rate limiting alone does not work for an on-sale. Answering `429 Too Many Requests` to 1.9 million people makes them all retry, so the load stays and fairness disappears: whoever's retry lands first wins. A waiting room turns the same spike into an orderly line:
+
+- **Join**: each arrival gets a score in a sorted set. Before the sale opens, scores are **random**, so arriving at 09:40 or 09:59 makes no difference and nobody gains by refreshing. After the opening, the score is the arrival order.
+- **Wait**: the browser polls its position every few seconds. Positions are cheap reads (`ZRANK`), and the queue page itself is static, served from the CDN.
+- **Admit**: once a second, a single job lets in as many people as there are free places inside (`maxActive` minus current shoppers) and gives each a **signed pass** bound to the user, the event and an expiry.
+- **Verify**: booking servers check the pass signature locally. No lookup, no shared state, so the booking path scales by adding servers.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="waiting-room.js"
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+const SECRET = process.env.QUEUE_SECRET ?? 'dev-only-secret';
+const sign = (data) => createHmac('sha256', SECRET).update(data).digest('base64url');
+
+// One waiting room per on-sale. In production the queue is a Redis sorted set
+// (join = ZADD NX, position = ZRANK, admit = ZPOPMIN); a sorted array stands in for it here.
+export class WaitingRoom {
+  queue = [];              // [{ userId, score }], lowest score first
+  scores = new Map();      // userId -> score: joining twice keeps your place
+  active = new Map();      // userId -> pass expiry: shoppers currently inside
+  arrivals = 0;
+
+  constructor({ eventId, opensAt, maxActive, passMs = 15 * 60_000 }) {
+    Object.assign(this, { eventId, opensAt, maxActive, passMs });
+  }
+
+  join(userId, now = Date.now()) {
+    if (!this.scores.has(userId)) {
+      // Before the sale opens, everyone gets a random place; after that, first come, first served.
+      const score = now < this.opensAt ? Math.random() : 1 + this.arrivals++;
+      this.scores.set(userId, score);
+      let lo = 0, hi = this.queue.length;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (this.queue[m].score < score) lo = m + 1; else hi = m; }
+      this.queue.splice(lo, 0, { userId, score });
+    }
+    return this.position(userId);
+  }
+
+  position(userId) { return this.queue.findIndex((e) => e.userId === userId); }   // -1: not waiting
+
+  // Run every second: admit only as many people as there are free places inside.
+  admit(now = Date.now()) {
+    for (const [u, exp] of this.active) if (exp <= now) this.active.delete(u);
+    const free = Math.max(0, this.maxActive - this.active.size);
+    return this.queue.splice(0, free).map(({ userId }) => {
+      const exp = now + this.passMs;
+      this.active.set(userId, exp);
+      const payload = Buffer.from(JSON.stringify({ e: this.eventId, u: userId, exp })).toString('base64url');
+      return { userId, pass: `${payload}.${sign(payload)}` };
+    });
+  }
+
+  leave(userId) { this.active.delete(userId); }      // bought or gave up: frees a place
+
+  // Booking servers check a pass locally: it is signed, so there is nothing to look up.
+  static verify(pass, eventId, now = Date.now()) {
+    const [payload, mac = ''] = pass.split('.');
+    const want = Buffer.from(sign(payload)), got = Buffer.from(mac);
+    if (got.length !== want.length || !timingSafeEqual(got, want)) return null;
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString());
+    return claims.e === eventId && claims.exp > now ? claims.u : null;
+  }
+}
+
+const room = new WaitingRoom({ eventId: 'evt_42', opensAt: 1_000, maxActive: 2 });
+for (const u of ['ana', 'ben', 'cy']) room.join(u, 500);     // early: shuffled among themselves
+room.join('dee', 1_200);                                     // 3 (fourth in line)
+const passes = room.admit(1_300);                            // two people go in
+WaitingRoom.verify(passes[0].pass, 'evt_42', 1_400);         // that person's user ID
+WaitingRoom.verify(passes[0].pass, 'evt_99', 1_400);         // null: pass is for another event
+room.position('dee');                                        // 1
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="waiting_room.py"
+import base64, bisect, hashlib, hmac, json, os, random, time
+
+SECRET = os.environ.get("QUEUE_SECRET", "dev-only-secret").encode()
+
+def b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+def sign(data: str) -> str:
+    return b64(hmac.new(SECRET, data.encode(), hashlib.sha256).digest())
+
+# One waiting room per on-sale. In production the queue is a Redis sorted set
+# (join = ZADD NX, position = ZRANK, admit = ZPOPMIN); a sorted list stands in for it here.
+class WaitingRoom:
+    def __init__(self, event_id, opens_at, max_active, pass_ms=15 * 60_000):
+        self.event_id, self.opens_at, self.max_active, self.pass_ms = event_id, opens_at, max_active, pass_ms
+        self.queue = []          # [(score, user_id)], lowest score first
+        self.scores = {}         # user_id -> score: joining twice keeps your place
+        self.active = {}         # user_id -> pass expiry: shoppers currently inside
+        self.arrivals = 0
+
+    def join(self, user_id, now=None):
+        now = time.time() * 1000 if now is None else now
+        if user_id not in self.scores:
+            # Before the sale opens, everyone gets a random place; after that, first come, first served.
+            if now < self.opens_at:
+                score = random.random()
+            else:
+                score = 1 + self.arrivals
+                self.arrivals += 1
+            self.scores[user_id] = score
+            bisect.insort(self.queue, (score, user_id))
+        return self.position(user_id)
+
+    def position(self, user_id):
+        return next((i for i, (_, u) in enumerate(self.queue) if u == user_id), -1)
+
+    # Run every second: admit only as many people as there are free places inside.
+    def admit(self, now=None):
+        now = time.time() * 1000 if now is None else now
+        self.active = {u: exp for u, exp in self.active.items() if exp > now}
+        free = max(0, self.max_active - len(self.active))
+        admitted, self.queue = self.queue[:free], self.queue[free:]
+        passes = []
+        for _, user_id in admitted:
+            exp = now + self.pass_ms
+            self.active[user_id] = exp
+            payload = b64(json.dumps({"e": self.event_id, "u": user_id, "exp": exp}).encode())
+            passes.append({"user_id": user_id, "pass": f"{payload}.{sign(payload)}"})
+        return passes
+
+    def leave(self, user_id):
+        self.active.pop(user_id, None)   # bought or gave up: frees a place
+
+    # Booking servers check a pass locally: it is signed, so there is nothing to look up.
+    @staticmethod
+    def verify(pass_, event_id, now=None):
+        now = time.time() * 1000 if now is None else now
+        payload, _, mac = pass_.partition(".")
+        if not hmac.compare_digest(mac, sign(payload)):
+            return None
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return claims["u"] if claims["e"] == event_id and claims["exp"] > now else None
+
+
+room = WaitingRoom("evt_42", opens_at=1_000, max_active=2)
+for u in ["ana", "ben", "cy"]:
+    room.join(u, now=500)                              # early: shuffled among themselves
+room.join("dee", now=1_200)                            # 3 (fourth in line)
+passes = room.admit(now=1_300)                         # two people go in
+WaitingRoom.verify(passes[0]["pass"], "evt_42", now=1_400)   # that person's user ID
+WaitingRoom.verify(passes[0]["pass"], "evt_99", now=1_400)   # None: pass is for another event
+room.position("dee")                                   # 1
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="waitingroom.go"
+package waitingroom
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"math/rand/v2"
+	"sort"
+	"strings"
+)
+
+var secret = []byte("dev-only-secret") // load from configuration in real code
+
+func sign(data string) string {
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte(data))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+type entry struct {
+	userID string
+	score  float64
+}
+
+type claims struct {
+	E   string `json:"e"`
+	U   string `json:"u"`
+	Exp int64  `json:"exp"`
+}
+
+type Pass struct{ UserID, Token string }
+
+// One waiting room per on-sale. In production the queue is a Redis sorted set
+// (join = ZADD NX, position = ZRANK, admit = ZPOPMIN); a sorted slice stands in for it here.
+type WaitingRoom struct {
+	EventID   string
+	OpensAt   int64 // Unix milliseconds
+	MaxActive int
+	PassMs    int64
+	queue     []entry            // lowest score first
+	scores    map[string]float64 // joining twice keeps your place
+	active    map[string]int64   // shoppers inside -> pass expiry
+	arrivals  int
+}
+
+func New(eventID string, opensAt int64, maxActive int) *WaitingRoom {
+	return &WaitingRoom{EventID: eventID, OpensAt: opensAt, MaxActive: maxActive, PassMs: 15 * 60_000,
+		scores: map[string]float64{}, active: map[string]int64{}}
+}
+
+func (w *WaitingRoom) Join(userID string, now int64) int {
+	if _, ok := w.scores[userID]; !ok {
+		// Before the sale opens, everyone gets a random place; after that, first come, first served.
+		score := rand.Float64()
+		if now >= w.OpensAt {
+			score = 1 + float64(w.arrivals)
+			w.arrivals++
+		}
+		w.scores[userID] = score
+		i := sort.Search(len(w.queue), func(i int) bool { return w.queue[i].score >= score })
+		w.queue = append(w.queue, entry{})
+		copy(w.queue[i+1:], w.queue[i:])
+		w.queue[i] = entry{userID, score}
+	}
+	return w.Position(userID)
+}
+
+func (w *WaitingRoom) Position(userID string) int {
+	for i, e := range w.queue {
+		if e.userID == userID {
+			return i
+		}
+	}
+	return -1 // not waiting
+}
+
+// Run every second: admit only as many people as there are free places inside.
+func (w *WaitingRoom) Admit(now int64) []Pass {
+	for u, exp := range w.active {
+		if exp <= now {
+			delete(w.active, u)
+		}
+	}
+	free := min(max(0, w.MaxActive-len(w.active)), len(w.queue))
+	var out []Pass
+	for _, e := range w.queue[:free] {
+		exp := now + w.PassMs
+		w.active[e.userID] = exp
+		body, _ := json.Marshal(claims{w.EventID, e.userID, exp})
+		payload := base64.RawURLEncoding.EncodeToString(body)
+		out = append(out, Pass{e.userID, payload + "." + sign(payload)})
+	}
+	w.queue = w.queue[free:]
+	return out
+}
+
+func (w *WaitingRoom) Leave(userID string) { delete(w.active, userID) } // frees a place
+
+// Booking servers check a pass locally: it is signed, so there is nothing to look up.
+func Verify(token, eventID string, now int64) (string, bool) {
+	payload, mac, _ := strings.Cut(token, ".")
+	if !hmac.Equal([]byte(mac), []byte(sign(payload))) {
+		return "", false
+	}
+	body, err := base64.RawURLEncoding.DecodeString(payload)
+	var c claims
+	if err != nil || json.Unmarshal(body, &c) != nil || c.E != eventID || c.Exp <= now {
+		return "", false
+	}
+	return c.U, true
+}
+```
+
+</Tab>
+</Tabs>
+
+Two properties make this robust. The admission job is the **only** writer that removes people from the queue, so it can run as a single process (with a standby) and never double-admit. And because passes are signed rather than stored, losing the waiting room's Redis does not throw out the shoppers already inside; it only pauses new admissions.
+
+<Callout kind="warning" title="A pass is a bearer token">
+
+Anyone holding the pass can use it, so bind it to the user ID and check that the authenticated user matches, keep its lifetime short, and allow only one active hold per pass. Otherwise one admitted account can sell its pass to a bot farm.
+
+</Callout>
+
+## 8. Deep dives
+
+### Hot sections and "best available"
+
+When everyone looks at the same seat map, everyone clicks the same front-row seats, and most claims fail with `409`. Two changes help. Offer **"best available"** as the main path: the server picks free seats in the requested section and price band, choosing among them with some randomness so that concurrent requests rarely collide; the user only picks a section. And treat the seat map as a **hint**: cache it for a second or two (stale by a moment is fine, because the claim is authoritative), and refresh the user's view after a failed claim.
+
+### Expiring holds
+
+A hold has to end even if the buyer closes the tab. Three pieces work together:
+
+- The **claim treats expired holds as free** (the `held_until < now()` clause), so a seat is claimable the instant its hold ends, sweeper or not.
+- The **confirm requires `held_until > now()`**, so a buyer cannot pay for a hold that has lapsed, even by a second.
+- A **sweeper** runs every few seconds: `UPDATE seats SET status = 'available', hold_id = NULL WHERE status = 'held' AND held_until < now()`. It exists for the seat map and the partial index, not for correctness.
+
+Some designs keep holds in Redis (`SET hold:evt_42:A-12-7 <holdId> NX PX 600000`) because a key with a TTL expires by itself. It is fast, but the sale must still be recorded in the database, so you now have two systems that must agree about every seat. Keeping the hold in the seat row is simpler and fast enough at 30 writes per second.
+
+### Fairness and bots
+
+At 100 people per possible order, bots are the real adversary. The usual layers: **randomise everyone who arrived before the opening** so scripts gain nothing by arriving first; give **one queue place per account** and verify accounts (phone number, purchase history) before the sale; some sellers use **pre-registration**, such as Ticketmaster's Verified Fan programme, to decide who may join at all; put a **bot challenge** at queue entry, not at checkout, where it would cost real fans their seats; and enforce **per-buyer seat limits** in the hold, against the account rather than the card.
+
+### When the sale itself is too big
+
+A single event's inventory lives on one database primary, which is plenty at tens of writes per second. If one event ever outgrew it, partition by **section**: each section's seats on a different shard, with holds limited to one section so that a claim never spans shards.
+
+## 9. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Waiting room Redis fails | New joins and positions fail | Replica with failover; passes are signed, so shoppers already inside continue |
+| Booking API slows down | Holds time out; buyers retry | Lower `maxActive`: admission is the pressure valve |
+| Buyer pays after the hold expired | Charged for nothing | Authorize, then conditional confirm, then capture; void on zero rows |
+| Double click on Pay, or a retry | Two orders, two charges | Unique `Idempotency-Key`; the retry returns the first order |
+| Sweeper stops | Expired seats look taken in the map | Claims treat expired holds as free; alert on the oldest expired hold |
+| Inventory primary fails mid-sale | Holds and confirms fail | Synchronous replica and fast failover; pause admissions during the switch |
+| Bots hold seats they never buy | Real fans see "sold out", then seats reappear | One hold per pass, short holds, per-account limits |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the two problems early: "Correctness is one conditional update on a seat row; survival is keeping two million people away from that row." Derive the numbers to show the database is not the bottleneck, then spend time on the waiting room (randomised before the opening, admission driven by capacity, signed passes), holds that expire without a race, and authorize-confirm-capture so nobody pays for a lost seat. Interviewers listen for "read then write is a race", for an idempotency key on payment, and for what you do about bots.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Two buyers click seat A-12-7 in the same millisecond. Which approach guarantees exactly one of them gets it?" options={["Read the seat's status, and update it if it is available", "UPDATE … WHERE status = 'available' and check how many rows changed", "Check a Redis cache of seat status before writing", "Disable the seat's button in the browser after the first click"]} answer={1}>
+
+The conditional update makes the check and the change one atomic step. The second update waits for the first transaction's row lock, re-checks its `WHERE` clause against the committed row, and changes nothing. Reading first leaves a gap in which both buyers see `available`; a cache or the browser cannot coordinate two different users.
+
+</MCQ>
+
+<MCQ q="A seat's hold expired 30 seconds ago, but the sweeper has not run yet. A new buyer tries to hold it. What should happen?" options={["409: the row still says held", "The hold succeeds, because the claim treats an expired hold as available", "The request waits until the sweeper runs", "The original buyer keeps it until they come back"]} answer={1}>
+
+The claim's `WHERE` clause accepts `status = 'held' AND held_until < now()`, so expiry takes effect at exactly the right moment and correctness never depends on a background job. The sweeper only tidies up the seat map.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why use a waiting room instead of answering 429 to everyone above capacity?">
+
+A `429` tells two million clients to retry, so the load never goes down and the winner is whoever's retry lands first: neither scalable nor fair. A waiting room accepts everyone cheaply (one sorted-set entry each), serves a static page from the CDN, and admits people in order at exactly the rate the booking system can handle.
+
+</Question>
+
+<Question q="Derive the admission rate from the booking system's capacity.">
+
+Decide how many concurrent shoppers the booking path can serve, say 3,000. If a shopper stays about 5 minutes, places free up at 3,000 ÷ 5 = 600 per minute, or 10 per second. The admission job lets in exactly as many people as there are free places, so the rate adapts automatically when shoppers finish faster or slower.
+
+</Question>
+
+<Question q="Why authorize the card before confirming the seats, and capture only afterwards?">
+
+Authorization reserves the money without moving it. Confirming the seats is the step that can fail (the hold may have expired). If it fails, voiding an authorization costs nothing and the buyer is never charged. Capturing first would mean charging, discovering the seats are gone, and refunding.
+
+</Question>
+
+<Question q="Why randomise the order of people who arrive before the sale opens?">
+
+Otherwise the queue rewards whoever arrives earliest or refreshes most, which favours scripts and people who can sit at a screen for an hour. Shuffling everyone who arrived before the opening makes the exact arrival time irrelevant; after the opening, first come, first served is fair again.
+
+</Question>
+
+<Question q="What does the Idempotency-Key on confirm protect against?">
+
+A retried confirm: a double click, a timeout followed by a retry, or a mobile app resending after reconnecting. The key is unique in the orders table, so the second request finds the order created by the first and returns it, instead of creating a second order and charging twice.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Two problems: correctness (one row, one conditional write) and survival (keep the crowd away from that row).
+- A waiting room randomises early arrivals, admits by capacity, and issues signed, short-lived passes.
+- Claim seats with `UPDATE … WHERE status = 'available'`, all or nothing; never read then write.
+- Expired holds are free in the claim itself; the sweeper is housekeeping.
+- Authorize, confirm conditionally, then capture; void if the confirm changes no rows.
+- At 100 buyers per ticket, fairness and bots matter more than raw speed.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [PostgreSQL: transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html): how `READ COMMITTED` re-checks an `UPDATE`'s condition after waiting for a row lock.
+- [PostgreSQL: explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html): row-level locks, `FOR UPDATE` and deadlock detection.
+- [Redis: sorted sets](https://redis.io/docs/latest/develop/data-types/sorted-sets/): `ZADD`, `ZRANK` and `ZPOPMIN`, the waiting room's building blocks.
+- [Stripe: idempotent requests](https://docs.stripe.com/api/idempotent_requests): how a payment API makes retries safe.
+- [Stripe: place a hold on a payment method](https://docs.stripe.com/payments/place-a-hold-on-a-payment-method): authorize now, capture later.
+
+</Reading>

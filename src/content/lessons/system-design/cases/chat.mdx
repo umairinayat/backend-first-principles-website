@@ -1,0 +1,518 @@
+---
+title: "Chat System (WhatsApp / Slack)"
+kind: case
+number: 7
+level: medium
+module: cases-medium
+summary: "Real-time one-to-one and group messaging for hundreds of millions of users: WebSocket gateways that only hold connections, a per-conversation sequence number for ordering, client message IDs for exactly-once effect, a session store for routing, sync on reconnect, receipts as high-water marks and push for offline devices."
+---
+
+A chat system has to do two things that pull in different directions. It must feel instant, so the server pushes messages over connections that stay open for hours, which means holding tens of millions of sockets at once. And it must never lose or reorder a message, even though phones lose signal mid-send, servers crash, and the same user is on a phone and a laptop at the same time. The design that results is surprisingly simple: a thin layer of gateways that only hold connections, a message service that gives every message a number within its conversation before acknowledging it, and a sync protocol that lets any device catch up from the last number it saw.
+
+<Outcomes>
+
+- Estimate messages per second, storage and the number of open connections, and see which one shapes the design.
+- Explain how a WebSocket connection is opened and what flows over it.
+- Order messages with per-conversation sequence numbers and make retries safe with client message IDs.
+- Route a message to whichever gateway holds the recipient, or to push when they are offline.
+- Choose a fan-out model for small groups and very large channels, and store receipts as high-water marks.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- One-to-one and group conversations, text and media.
+- Real-time delivery to online users; delivery when offline devices come back.
+- Sent, delivered and read receipts; online presence; typing indicators.
+- Several devices per user, all in sync.
+- Message history; push notifications.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Low latency: under about 200 ms between online users in the same region.
+- Durable: an acknowledged message is never lost.
+- Ordered within a conversation, the same on every device.
+- Hundreds of millions of concurrent connections.
+
+</div>
+</Columns>
+
+Out of scope: voice and video calls (a separate real-time media system), search over history, and moderation. Media files are uploaded to object storage and sent as links, like any other upload.
+
+## 2. Estimates
+
+Assumptions: **500 million daily users sending 40 messages each**, 30% of them online at the busiest time.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Messages     500 M × 40 = 20 B a day ÷ 86,400 s        ≈ 230,000 /s   (peak ×2 ≈ 460,000 /s)
+Storage      ~100 B of text + ~100 B of IDs and metadata ≈ 200 B a message
+             20 B × 200 B = 4 TB a day                   ≈ 1.5 PB a year, before 3× replication
+Connections  30% of 500 M online at peak                 = 150 M open WebSockets
+             assume ~100,000 connections per gateway     ≈ 1,500 gateways
+Presence     150 M sessions × ~100 B in Redis            ≈ 15 GB
+Fan-out      a message to a group of 100                 = 100 deliveries
+```
+
+Three conclusions:
+
+1. **Connections are the scarce resource, not bandwidth.** 230,000 small messages a second is moderate; 150 million sockets that stay open for hours is not. Put them on a dedicated gateway tier that does nothing else, so deploying business logic never drops connections.
+2. **The store is append-heavy and read by conversation.** Almost every read is "the latest messages in conversation X" or "messages after number N". A wide-column store partitioned by conversation, with cheap appends, fits.
+3. **Groups multiply delivery work.** Writes are counted once, but deliveries are counted per member and per device, so very large groups need a different model.
+
+## 3. API
+
+The app opens one WebSocket and keeps it. It starts as an ordinary HTTP request that asks to switch protocols:
+
+```wire http label="GET wss://chat.example.com/v1/ws" dir="client → server" title="Opening the connection: an HTTP request asking to upgrade"
+GET /v1/ws HTTP/1.1  # wss:// is WebSocket over TLS, port 443
+Host: chat.example.com  # Our gateway tier, behind an L4 load balancer
+Upgrade: websocket  # Switch this TCP connection to WebSocket
+Connection: Upgrade  # ^
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==  # Random 16 bytes, base64; proves the server speaks WebSocket
+Sec-WebSocket-Version: 13  # RFC 6455
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Native apps; browsers cannot set headers here, so use a cookie or a token in the first frame
+```
+
+```wire http label="Response" dir="server → client" title="101: from here on, the connection carries frames, not HTTP"
+HTTP/1.1 101 Switching Protocols  # The only response; the connection stays open
+Upgrade: websocket  # ^
+Connection: Upgrade  # ^
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=  # base64(SHA-1(key + a fixed GUID)), as RFC 6455 defines
+```
+
+After that, both sides send small JSON frames whenever they like:
+
+```wire json label="Frames on the open WebSocket" dir="client ⇄ server" title="Send, ack, deliver: three frames for one message"
+{"type":"send","conversationId":"c_9","clientMsgId":"7f3c2a10","body":"On my way"}  # Alice → server, 82 bytes; the client ID makes retries safe
+{"type":"ack","clientMsgId":"7f3c2a10","seq":1,"ts":1765530000123}  # Server → Alice, 66 bytes: stored as number 1 (one tick)
+{"type":"message","conversationId":"c_9","seq":1,"from":"u_42","body":"On my way"}  # Server → Bob, 82 bytes
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/ws` (WebSocket) | Frames: `send`, `ack`, `message`, `receipt`, `presence`, `typing` | `101` | `401` bad token, `429` too many connections |
+| `GET /v1/sync?cursor=` | Everything that changed since the device's cursor | `200` | `410` cursor too old: full resync |
+| `GET /v1/conversations/{id}/messages?before=&limit=50` | Scroll back through history | `200` | `403` not a member |
+| `POST /v1/conversations` | Create a group | `201` | `400` |
+| `POST /v1/conversations/{id}/members` | Add or remove members | `200` | `403` not an admin |
+| `POST /v1/devices` | Register a push token for this device | `201` | `400` |
+
+## 4. Data model
+
+```sql title="schema.cql (Cassandra / ScyllaDB)"
+-- Messages: one partition per conversation and bucket, newest first.
+CREATE TABLE messages (
+  conversation_id  bigint,
+  bucket           int,        -- seq / 10000: a busy conversation never grows one huge partition
+  seq              bigint,     -- assigned by the server, 1, 2, 3 … within the conversation
+  sender_id        bigint,
+  client_msg_id    text,       -- the sender's ID, for deduplicating retries
+  body             blob,       -- ciphertext when end-to-end encrypted
+  created_at       timestamp,
+  PRIMARY KEY ((conversation_id, bucket), seq)
+) WITH CLUSTERING ORDER BY (seq DESC);
+
+CREATE TABLE conversation_members (
+  conversation_id  bigint,
+  user_id          bigint,
+  role             text,
+  PRIMARY KEY (conversation_id, user_id)
+);
+
+-- Per user and conversation: receipts are high-water marks, not one row per message.
+CREATE TABLE user_conversations (
+  user_id          bigint,
+  conversation_id  bigint,
+  delivered_seq    bigint,     -- "delivered up to 41"
+  read_seq         bigint,     -- "read up to 37"
+  muted            boolean,
+  PRIMARY KEY (user_id, conversation_id)
+);
+```
+
+```text title="Session store (Redis): which gateway holds each device"
+session:u_42   →  { "phone-1": "gw-0117", "laptop-2": "gw-0832" }   TTL 60 s, refreshed by heartbeats
+```
+
+Every read the app makes names a conversation: the latest page, or everything after a number. With `(conversation_id, bucket)` as the partition key those are single-partition reads in `seq` order, and because the bucket is derived from `seq`, a reader always knows which partition holds the number it wants. Discord has written publicly about storing messages in Cassandra and later ScyllaDB with a similar shape: channel plus a time bucket as the partition key, ordered by message ID.
+
+## 5. Architecture
+
+```arch title="Chat: gateways hold connections, the message service orders and routes"
+direction down
+app: Phones and browsers [mobile] (one WebSocket each)
+lb: L4 load balancer [gateway]
+gw: Chat gateways × N [server] (hold sockets only)
+msg: Message service × N [service] (order, store, route)
+sess: Session store [cache] (user → gateways)
+db: Message store [db] (Cassandra / ScyllaDB)
+push: APNs / FCM [external] (offline devices)
+app <-> lb {main}
+lb <-> gw {main}
+gw -> msg: send {main}
+msg -> db: append {main}
+msg -> sess: where is Bob?
+msg ~> push: offline
+```
+
+The message service delivers by calling the gateway that holds the recipient's connection (directly, or through a pub/sub channel per gateway). Gateways are deliberately thin: they authenticate the socket, forward frames and write the session entry, so they almost never need redeploying.
+
+<Viz kind="flow" spec={{"nodes":[["a","Alice",70,100,"client"],["b","Bob",70,300,"client"],["g1","Chat gateway 1",270,100,"lb"],["g2","Chat gateway 2",270,300,"lb"],["msg","Message service",480,200,"svc"],["db","Message store",700,90,"db"],["ps","Pub/sub (who is where)",700,200,"queue"],["push","Push notifications",700,320,"ext"]],"scenarios":[{"name":"Bob online","steps":[["a","g1","send (WebSocket)","Alice is connected to gateway 1 over a WebSocket."],["g1","msg","message",""],["msg","db","persist","Store first so the message is never lost; assign a sequence number."],["msg","g1","ack ✓","Alice sees one tick.","ok"],["msg","ps","publish to Bob","Look up which gateway holds Bob’s connection.","async"],["ps","g2","deliver",""],["g2","b","message","Bob receives it in real time.","ok"],["b","g2","delivered receipt","Receipts flow back the same way (two ticks).","async"]]},{"name":"Bob offline","steps":[["a","g1","send",""],["g1","msg","message",""],["msg","db","persist",""],["msg","ps","Bob online?","No live connection.","err"],["msg","push","notify Bob","Send a push notification via APNs/FCM.","async"],["b","g2","reconnect: since seq 1042","On reconnect, Bob syncs everything after his last seen sequence number."],["g2","b","missed messages","","ok"]]}]}} />
+
+### One message, step by step
+
+```sequence title="Alice to Bob: stored and numbered before anyone is told"
+A: Alice [mobile]
+G: Gateways [server]
+M: Message service [service]
+B: Bob [mobile]
+A -> G: send c_9, 7f3c2a10
+G -> M: append
+note over M: seq = 1, write to store
+M --> G: ack seq 1
+G --> A: ack: one tick {ok}
+M ~> G: deliver to Bob's gateway
+G -> B: message seq 1
+B --> G: delivered up to 1
+G ~> A: receipt: two ticks {ok}
+```
+
+If Bob has no live session, the message service sends a push notification instead; the message itself is already stored, and Bob's app fetches it with `GET /v1/sync` when it opens.
+
+On Alice's phone, each message moves through a few states, and the ticks users see are exactly these:
+
+```state title="A sent message on the sender's device"
+pending: Pending (clock) {warn}
+sent: Sent (one tick)
+delivered: Delivered (two ticks)
+read: Read {ok}
+pending -> pending: retry, same clientMsgId
+pending -> sent: ack with seq
+sent -> delivered: delivered receipt
+delivered -> read: read receipt
+```
+
+## 6. Ordering and exactly-once effect
+
+Networks give at-least-once delivery at best: a send whose ack is lost must be retried, and a message pushed to a device that disconnects mid-frame must be pushed again. The design accepts duplicates on the wire and removes their effect at both ends:
+
+- **Sender to server**: the client generates `clientMsgId` once per message and reuses it on every retry. The server remembers recent IDs and returns the original ack for a repeat instead of storing the message twice.
+- **Server to device**: every message carries its conversation's `seq`. A device that already has a number ignores it; a device that sees a jump (it has 1, receives 3) knows it missed something and asks for everything after its last number.
+
+The numbers come from **one owner per conversation**: sends are routed by `conversation_id` (consistent hashing over message-service instances), and the owner increments a counter and stores the message before acknowledging. Timestamps from phones cannot do this job: clocks differ, and two messages sent in the same millisecond have no defined order.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="conversation.js"
+// Server side: the single owner of a conversation assigns sequence numbers and drops duplicates.
+export class Conversation {
+  constructor() {
+    this.seq = 0;                 // last assigned number; restored from the store on failover
+    this.messages = [];           // stands in for the message store
+    this.acks = new Map();        // senderId:clientMsgId → ack (in production: a TTL cache)
+  }
+
+  // Idempotent: a retried send with the same clientMsgId gets the original ack back.
+  append(senderId, clientMsgId, body, now = Date.now()) {
+    const key = `${senderId}:${clientMsgId}`;
+    const seen = this.acks.get(key);
+    if (seen) return { ...seen, duplicate: true };
+    const msg = { seq: ++this.seq, senderId, clientMsgId, body, ts: now };
+    this.messages.push(msg);      // persist before acknowledging
+    const ack = { seq: msg.seq, ts: msg.ts };
+    this.acks.set(key, ack);
+    return { ...ack, duplicate: false };
+  }
+
+  // Sync after reconnecting: everything after the last sequence number the device has.
+  since(lastSeq, limit = 100) {
+    return this.messages.filter((m) => m.seq > lastSeq).slice(0, limit);
+  }
+}
+
+// Client side: apply a pushed message, or notice a gap and ask for what is missing.
+export function onPush(device, msg) {
+  if (msg.seq <= device.lastSeq) return 'duplicate';      // already have it: redelivery
+  if (msg.seq > device.lastSeq + 1) return 'gap';         // missed some: call since(lastSeq)
+  device.lastSeq = msg.seq;
+  return 'applied';
+}
+
+// const c = new Conversation();
+// c.append('u_42', '7f3c2a10', 'On my way', 1000)  → { seq: 1, ts: 1000, duplicate: false }
+// c.append('u_42', '7f3c2a10', 'On my way', 1500)  → { seq: 1, ts: 1000, duplicate: true }   (retry)
+// c.append('u_7', '91be004d', 'See you', 2000)     → { seq: 2, ... }
+// c.append('u_42', 'a0c4e7f2', 'Running late', 3000) → { seq: 3, ... }
+// const bob = { lastSeq: 1 };
+// onPush(bob, { seq: 3 }) → 'gap';  c.since(1) → seq 2 'See you', seq 3 'Running late'
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="conversation.py"
+import time
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Conversation:
+    """Server side: the single owner of a conversation assigns sequence numbers and drops duplicates."""
+    seq: int = 0                                     # last assigned number; restored on failover
+    messages: list[dict] = field(default_factory=list)            # stands in for the message store
+    acks: dict[tuple[str, str], dict] = field(default_factory=dict)  # in production: a TTL cache
+
+    def append(self, sender_id: str, client_msg_id: str, body: str, now: float | None = None) -> dict:
+        """Idempotent: a retried send with the same client_msg_id gets the original ack back."""
+        key = (sender_id, client_msg_id)
+        if key in self.acks:
+            return {**self.acks[key], "duplicate": True}
+        self.seq += 1
+        msg = {"seq": self.seq, "sender_id": sender_id, "client_msg_id": client_msg_id,
+               "body": body, "ts": time.time() if now is None else now}
+        self.messages.append(msg)                    # persist before acknowledging
+        self.acks[key] = {"seq": msg["seq"], "ts": msg["ts"]}
+        return {**self.acks[key], "duplicate": False}
+
+    def since(self, last_seq: int, limit: int = 100) -> list[dict]:
+        """Sync after reconnecting: everything after the last sequence number the device has."""
+        return [m for m in self.messages if m["seq"] > last_seq][:limit]
+
+
+def on_push(device: dict, msg: dict) -> str:
+    """Client side: apply a pushed message, or notice a gap and ask for what is missing."""
+    if msg["seq"] <= device["last_seq"]:
+        return "duplicate"                           # already have it: redelivery
+    if msg["seq"] > device["last_seq"] + 1:
+        return "gap"                                 # missed some: call since(last_seq)
+    device["last_seq"] = msg["seq"]
+    return "applied"
+
+# c.append("u_42", "7f3c2a10", "On my way", 1000) → {'seq': 1, 'ts': 1000, 'duplicate': False}
+# c.append("u_42", "7f3c2a10", "On my way", 1500) → {'seq': 1, 'ts': 1000, 'duplicate': True}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="conversation.go"
+package chat
+
+import (
+	"sync"
+	"time"
+)
+
+type Message struct {
+	Seq         int64
+	SenderID    string
+	ClientMsgID string
+	Body        string
+	TS          time.Time
+}
+
+type Ack struct {
+	Seq       int64
+	TS        time.Time
+	Duplicate bool
+}
+
+// Conversation is owned by one server: it assigns sequence numbers and drops duplicates.
+type Conversation struct {
+	mu       sync.Mutex
+	seq      int64          // last assigned number; restored from the store on failover
+	messages []Message      // stands in for the message store
+	acks     map[string]Ack // sender:clientMsgID → ack; in production a TTL cache
+}
+
+func NewConversation() *Conversation { return &Conversation{acks: map[string]Ack{}} }
+
+// Append is idempotent: a retried send with the same clientMsgID gets the original ack back.
+func (c *Conversation) Append(senderID, clientMsgID, body string, now time.Time) Ack {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := senderID + ":" + clientMsgID
+	if a, ok := c.acks[key]; ok {
+		a.Duplicate = true
+		return a
+	}
+	c.seq++
+	m := Message{Seq: c.seq, SenderID: senderID, ClientMsgID: clientMsgID, Body: body, TS: now}
+	c.messages = append(c.messages, m) // persist before acknowledging
+	a := Ack{Seq: m.Seq, TS: m.TS}
+	c.acks[key] = a
+	return a
+}
+
+// Since returns up to limit messages after lastSeq, for a device that is catching up.
+func (c *Conversation) Since(lastSeq int64, limit int) []Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []Message
+	for _, m := range c.messages {
+		if m.Seq > lastSeq {
+			out = append(out, m)
+			if len(out) == limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+type Device struct{ LastSeq int64 }
+
+// OnPush applies a pushed message, or reports a gap the device must fill with Since.
+func OnPush(d *Device, m Message) string {
+	switch {
+	case m.Seq <= d.LastSeq:
+		return "duplicate" // already have it: redelivery
+	case m.Seq > d.LastSeq+1:
+		return "gap" // missed some
+	}
+	d.LastSeq = m.Seq
+	return "applied"
+}
+```
+
+</Tab>
+</Tabs>
+
+In production the counter lives with the owner in memory, and every message is written to the store with its number before the ack goes out. When an owner fails, the new one reads the highest stored `seq` for the conversation and continues from there. A simpler alternative is an atomic counter per conversation in Redis (`INCR`), at the cost of one more network hop per message.
+
+## 7. Deep dives
+
+### Routing to the right gateway
+
+When a device connects, its gateway writes `session:{user}` in Redis with a short TTL that heartbeats refresh, so entries for crashed gateways disappear on their own. To deliver, the message service reads the recipient's entry and sends the frame to each listed gateway, one per device. A stale entry only costs a failed delivery: the message is already stored, and the device's next sync fetches it.
+
+### Groups: fan-out on write or on read
+
+<Compare left="Fan-out on write (small groups)" right="Fan-out on read (large channels)">
+<div>
+
+- Store once; push to every member's online devices and update each member's sync feed.
+- Delivery work grows with group size: fine for 2 to a few hundred members.
+- Every member gets real-time delivery and accurate receipts.
+
+</div>
+<div>
+
+- Store once in the channel's timeline; members' apps pull it when they open the channel.
+- Online viewers of the channel get a light "new message in channel" signal, not the full fan-out.
+- Needed for channels with tens of thousands of members; per-member read receipts usually dropped.
+
+</div>
+</Compare>
+
+### Receipts as high-water marks
+
+Storing "read" for every message and every member would multiply rows by group size. Instead each member stores one number per conversation: delivered up to `seq`, read up to `seq`. Reading message 42 implies reading 1 to 41. A message is read by everyone when every member's `read_seq` is at least its number, which the sender's app can compute from the members' marks.
+
+### Offline devices and sync
+
+Push notifications through APNs and FCM wake the app; they are hints, not the delivery channel, because they can be delayed or dropped. The real delivery is sync: each device keeps a cursor into the user's feed of changes (new messages, edits, receipts across all conversations) and asks for everything after it. Fan-out on write appends to that feed; a cursor that is too old gets `410` and the app does a full resync of recent conversations.
+
+### Presence and typing
+
+Presence is derived from sessions: online while a heartbeat keeps the session alive, "last seen" written when it expires. Broadcasting every change to every contact is expensive and rarely useful, so a common approach is to send presence only to users who have that conversation open, and to send typing indicators as fire-and-forget frames that are never stored.
+
+### End-to-end encryption
+
+With end-to-end encryption the server stores and forwards ciphertext only; keys are agreed between devices, typically with the Signal protocol, which WhatsApp's security whitepaper describes using. Every device has its own keys, so a message to a user with three devices is encrypted for each of them, and groups commonly use sender keys so a message is encrypted once for the group. The consequences for the backend: no server-side search or content moderation, push notifications carry no plaintext, and adding a device needs a key exchange rather than a history download from the server.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Gateway crashes | 100,000 connections drop at once | Clients reconnect with jittered backoff to another gateway and sync from their cursor |
+| Ack lost after the message was stored | Sender retries | Same `clientMsgId`, so the server returns the original ack; no duplicate |
+| Push delayed or dropped | Offline user learns late | The app syncs whenever it opens; push is only a wake-up hint |
+| Stale session entry | Delivery to a dead gateway fails | TTL on sessions; the stored message reaches the device at its next sync |
+| Message-service owner fails | Sends for its conversations pause | Ownership moves; the new owner resumes from the highest stored `seq` |
+| Huge group or channel | Fan-out storm | Fan-out on read above a size threshold |
+| Gateway deploy | Mass reconnect | Drain gateways gradually; keep logic out of the gateway tier |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the numbers that matter: "230,000 messages a second is fine; 150 million open sockets is the hard part, so gateways are their own tier." Then the correctness story in one breath: the server stores and numbers each message per conversation before acking, the client's message ID makes retries idempotent, and devices sync from their last number, so duplicates and gaps are both handled. Name the routing (session store, user to gateway), the fan-out split between small groups and big channels, receipts as high-water marks, and push as a hint rather than delivery. If time remains, explain what end-to-end encryption takes away from the server.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why does the server give each message a sequence number within its conversation, instead of ordering messages by the sender's timestamp?" options={["Timestamps take more space", "Phone clocks differ and drift, so timestamps can contradict the order the server accepted messages; one owner assigning numbers gives every device the same order and makes gaps detectable", "WebSocket requires sequence numbers", "Cassandra cannot sort by timestamp"]} answer={1}>
+
+A single owner per conversation turns concurrency into a total order: every device sorts by the same number. Numbers are also dense, so a device holding 1 that receives 3 knows message 2 is missing and can ask for it.
+
+</MCQ>
+
+<MCQ q="Alice's message is stored, but the ack never reaches her phone, so it sends again. What prevents a duplicate?" options={["WebSocket drops repeated frames", "The retry carries the same clientMsgId, so the server returns the original ack instead of storing it again", "Bob's phone hides messages with the same text", "The server waits before storing anything"]} answer={1}>
+
+The client generates the ID once per message and reuses it on every retry. The server keeps recent IDs per sender, so a repeat is recognised and answered with the first ack, `seq` included. Identical text is not a duplicate: people really do send "ok" twice.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Estimate messages per second for 500 million daily users sending 40 messages each.">
+
+500 M × 40 = 20 B a day ÷ 86,400 ≈ 230,000 per second on average, roughly 460,000 at a 2× peak. Deliveries are higher, because group messages fan out to every member's devices.
+
+</Question>
+
+<Question q="Bob is connected to a different gateway from Alice. How does her message reach him?">
+
+The message service looks up `session:bob` in the session store, which lists the gateway for each of his devices, and sends the frame to those gateways (directly or through a per-gateway pub/sub channel). Each gateway writes it to Bob's socket.
+
+</Question>
+
+<Question q="Bob's phone was offline for a day. What happens when it reconnects?">
+
+It opens a WebSocket, registers its session, and asks for everything after its sync cursor. Messages were stored when they were sent, so nothing depended on him being online; the push notifications he got earlier were only hints.
+
+</Question>
+
+<Question q="How do you store read receipts in a group of 200 without a row per message per member?">
+
+Store one high-water mark per member per conversation: read up to `seq`. Reading message 42 implies all earlier ones. A message is read by everyone when every member's mark is at least its number.
+
+</Question>
+
+<Question q="Why use fan-out on read for a channel with 50,000 members?">
+
+Fan-out on write would turn each message into 50,000 deliveries and feed updates, most to people not looking at the channel. Storing it once and letting members pull the timeline when they open the channel costs one write and only the reads that actually happen.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Gateways only hold connections; the hard number is concurrent sockets, not messages.
+- Store and number each message per conversation before acknowledging it.
+- Client message IDs make sends idempotent; sequence numbers make delivery gaps visible.
+- Route through a session store; push is a hint, sync from a cursor is the delivery.
+- Fan out on write for small groups, on read for large channels; receipts are high-water marks.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [RFC 6455: The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455): the upgrade handshake and framing.
+- [Discord: How Discord stores trillions of messages](https://discord.com/blog/how-discord-stores-trillions-of-messages): partitioning messages by channel and time bucket, and the move to ScyllaDB.
+- [Signal: technical documentation](https://signal.org/docs/): the double ratchet and X3DH key agreement behind end-to-end encrypted messaging.
+- [Notifications case](/system-design/cases/notifications/): push delivery through APNs and FCM.
+
+</Reading>

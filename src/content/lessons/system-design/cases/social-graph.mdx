@@ -1,0 +1,527 @@
+---
+title: "Social Graph (Followers / Friends)"
+kind: case
+number: 25
+level: medium
+module: cases-medium
+summary: "Store 200 billion follow edges and answer \"who do I follow\", \"who follows me\", mutual friends and people you may know in milliseconds: estimates, API, edges stored twice, supernodes, counters and breadth-first search."
+---
+
+Almost every feature of a social product asks the graph a question. The feed asks who you follow; notifications ask who follows you; privacy checks ask whether two people are friends; growth asks who you might know. The questions are simple, but there are hundreds of thousands of them a second over hundreds of billions of edges, and a few accounts have a hundred million followers. The design lesson is that a "graph problem" at this scale is mostly a sharded key-value problem, with one or two hops of breadth-first search on top.
+
+<Outcomes>
+
+- Size the edge store and the query load from users and average degree.
+- Explain why each edge is stored twice, sharded once by each endpoint.
+- Keep the two copies and the counters consistent without distributed transactions.
+- Handle supernodes: pagination, counters and fan-out for accounts with 100 M followers.
+- Compute mutual friends and friend suggestions with sorted intersections and bounded breadth-first search.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Follow and unfollow (directed); friends are a follow in both directions.
+- List followers and following, newest first, with counts.
+- "Does A follow B?" for any pair, fast (feed, privacy and notification services ask constantly).
+- Mutual friends of two users; "people you may know".
+- Block a user, which removes edges both ways and prevents new ones.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Point checks in a few milliseconds; list pages in tens of milliseconds.
+- Some accounts have **100 M+ followers**.
+- A user sees their own follow at once; other views and counts may lag seconds.
+- No lost edges: the two copies must converge.
+
+</div>
+</Columns>
+
+Out of scope: the feed itself (see the [news feed](/system-design/cases/news-feed/) case, the graph's biggest client), ranking models for suggestions beyond simple counts, and general graph analytics such as community detection.
+
+## 2. Estimates
+
+Assumptions, rounded:
+
+```text title="Back of the envelope"
+Assume    1 B users, 200 edges each on average; 500 M daily active users
+          each active user causes 100 graph queries a day (feed, privacy, notifications)
+
+Edges     1 B × 200                               = 200 B edges
+Storage   200 B × 2 copies × 16 bytes (two IDs)   ≈ 6.4 TB, about 15–20 TB with time and indexes
+Reads     500 M × 100 ÷ 86,400 s                  ≈ 580,000 /s
+Writes    1 B follows and unfollows a day         ≈ 12,000 /s, × 2 copies
+Celebrity 100 M followers × 8 bytes               = 800 MB for one list
+```
+
+What follows:
+
+1. **The data is big but not huge.** Twenty terabytes spread over a few dozen shards is ordinary. Sharding by user ID is enough; no exotic store is needed.
+2. **Almost every query starts from one user.** "Followers of X", "does X follow Y", "X's friends": all are lookups or range scans keyed by one ID. Keep each user's list on one shard and cache the hot ones.
+3. **A celebrity's list is a dataset of its own.** 800 MB cannot be returned, cached or iterated in one request: paginate everything, and never count by scanning.
+
+Multi-hop questions grow exponentially. With 200 friends each, the number of people reachable is at most:
+
+```chart bar scale=log unit="people" title="People within n hops, at most (200 friends each)"
+1 hop: 200
+2 hops: 40000 {accent}
+3 hops: 8000000
+4 hops: 1600000000 {err}
+```
+
+Two hops is a few tens of thousands of IDs: fine online. Three hops is millions: an offline job. (Facebook measured the average distance between two of its users at 3.57 in 2016, which is why four hops reaches almost everyone.)
+
+## 3. API
+
+Following is a `PUT` on a relationship resource: following twice is harmless, and the response is the same.
+
+```wire http label="PUT https://api.example.com/v1/me/following/2" dir="client → server" title="Follow: idempotent, no body needed"
+PUT /v1/me/following/2 HTTP/1.1  # Create (or confirm) the edge me → 2
+Host: api.example.com  # ^
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # "me" comes from the token, never the URL
+Content-Length: 0  # The URL says everything
+```
+
+```wire http label="GET https://api.example.com/v1/users/2/followers?limit=2" dir="server → client" title="One page of a follower list"
+HTTP/1.1 200 OK  # Newest followers first
+Content-Type: application/json  # How to read the body
+Content-Length: 112  # ^
+  # Empty line: headers end
+{"users":[{"id":"8812","handle":"ayesha"},{"id":"9031","handle":"ali.k"}],  # Hydrated from the user cache
+ "nextCursor":"MTczNDAwMDAwMDo5MDMx"}  # Opaque (time, id) of the last row; 112 bytes in all
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `PUT /v1/me/following/{userId}` | Follow | `204` | `403` blocked, `404` no such user, `429` |
+| `DELETE /v1/me/following/{userId}` | Unfollow | `204` | `404` |
+| `GET /v1/users/{id}/followers?cursor=` | Followers, newest first | `200` | `403` private, `404` |
+| `GET /v1/users/{id}/following?cursor=` | Following, newest first | `200` | `403`, `404` |
+| `GET /v1/users/{a}/relationship/{b}` | Follows, followed by, blocked | `200` | `404` |
+| `GET /v1/users/{a}/mutual/{b}?limit=` | Mutual friends | `200` | `403` |
+| `GET /v1/me/suggestions` | People you may know | `200` | none |
+| `PUT /v1/me/blocks/{userId}` | Block | `204` | `404` |
+
+## 4. Data model
+
+```sql title="schema.sql (sharded by the first column)"
+-- "Who does src follow?" One user's whole list lives on one shard.
+CREATE TABLE following (
+  src_id     bigint,
+  dst_id     bigint,
+  state      smallint    NOT NULL DEFAULT 1,   -- 1 active, 0 removed: keeps late events orderable
+  updated_at timestamptz NOT NULL,             -- the newest change wins
+  PRIMARY KEY (src_id, dst_id)                 -- "does src follow dst?" is a point lookup
+);
+CREATE INDEX following_recent ON following (src_id, updated_at DESC, dst_id);
+
+-- "Who follows dst?" The same edges, sharded by the other end.
+CREATE TABLE followers (
+  dst_id     bigint,
+  src_id     bigint,
+  state      smallint    NOT NULL DEFAULT 1,
+  updated_at timestamptz NOT NULL,
+  PRIMARY KEY (dst_id, src_id)
+);
+CREATE INDEX followers_recent ON followers (dst_id, updated_at DESC, src_id);
+
+-- Counting 100 M rows per request is not an option.
+CREATE TABLE edge_counts (
+  user_id   bigint PRIMARY KEY,
+  following bigint NOT NULL DEFAULT 0,
+  followers bigint NOT NULL DEFAULT 0
+);
+```
+
+Why two tables: a table sharded by `src_id` answers "who does X follow?" from one shard, but "who follows X?" would have to ask every shard. No single sharding key serves both directions, so every edge is written twice, once under each endpoint. Twitter's FlockDB stored its graph exactly this way (forward and backward rows, each with a state for removed edges), and Facebook's TAO keeps typed associations together with their inverses, as time-ordered lists per object, in a cache in front of sharded MySQL.
+
+The `state` column matters more than it looks. Deleting the row on unfollow loses information: if a delayed "follow" event arrives after the "unfollow", it would resurrect the edge. Keeping the row with `state = 0` and the time of the change lets every writer apply "the newest change wins".
+
+## 5. Architecture
+
+```arch title="Social graph: forward edge now, reverse edge and counts through a queue"
+direction down
+app: Apps and services [mobile] (feed, privacy, notifications)
+gs: Graph service × N [server] (stateless)
+cache: Adjacency cache [cache] (hot lists, counts)
+fwd: Following shards [db] (by src_id)
+q: Edge events [stream] (Kafka)
+rw: Edge writer [worker] (idempotent)
+rev: Followers shards [db] (by dst_id)
+cnt: Counters [db]
+sug: Suggestions [worker] (offline, daily)
+app -> gs {main}
+gs -> cache: reads {main}
+gs -> fwd: 1. write
+gs ~> q: 2. event
+q ~> rw
+rw -> rev: upsert
+rw -> cnt: ± 1
+q ~> sug
+```
+
+A follow writes the forward edge synchronously (so the follower sees it immediately, read from the primary for their own requests) and publishes an event. A worker applies the event to the followers shard and the counters with idempotent upserts, so a retry or a duplicate event changes nothing. Reads hit the adjacency cache first: hot lists (celebrities' first pages, active users' following lists) and counts. The suggestions job consumes the same events and recomputes "people you may know" offline.
+
+<Viz kind="flow" spec={{"nodes":[["u","App",70,190,"client"],["gs","Graph service",270,190,"svc"],["c","Graph cache",480,60,"cache"],["s1","Shard by src (following)",680,140,"db"],["s2","Shard by dst (followers)",680,290,"db"],["sug","Suggestions (batch)",480,330,"svc"]],"scenarios":[{"name":"Follow","steps":[["u","gs","Zain follows Ayesha",""],["gs","s1","add Zain → Ayesha","Write to the shard owning Zain’s following list."],["gs","s2","add Ayesha ← Zain","And the shard owning Ayesha’s followers list (async repair if this fails)."],["gs","c","invalidate both lists","","ok"]]},{"name":"Mutual friends","steps":[["u","gs","mutual(Zain, Ali)",""],["gs","c","both friend lists","Two single-shard reads."],["gs","u","intersection: 12 people","Intersect sorted ID lists in memory.","ok"],["sug","s1","friends-of-friends nightly","Suggestions are computed offline and ranked.","async"]]}]}} />
+
+### A follow, step by step
+
+```sequence title="Zain (1) follows Ayesha (2): two shards, no distributed transaction"
+U: App [mobile]
+G: Graph service [server]
+F: Shard of 1 [db] (following)
+R: Shard of 2 [db] (followers)
+U -> G: PUT /v1/me/following/2
+G -> F: upsert (1, 2) state=1
+F --> G: ok
+G --> U: 204 No Content {ok}
+G ~> R: via queue: upsert (2, 1) state=1
+R --> G: ok (a retry is harmless)
+note over G,R: counts: 1 following +1, 2 followers +1
+```
+
+The two shards are never updated in one transaction. The forward write is the commit point; the reverse write is guaranteed by the durable queue and made safe to repeat by the upsert. A nightly repair job compares the two tables shard by shard and fixes any edge present in one direction only.
+
+## 6. Walking the graph
+
+This is the heart of the case: the multi-edge questions, done with sorted lists and bounded breadth-first search.
+
+**Mutual friends** of A and B is the intersection of two adjacency lists. Each list is one single-shard read (usually cached), and if both are kept sorted by ID the intersection is one linear merge, `O(a + b)`. When one list is enormous (a celebrity's 100 M followers), do not fetch it: iterate the small list and probe the big one with point lookups, `O(a × log b)`.
+
+**People you may know** starts from friends of friends. Walk two hops out with breadth-first search and count, for each candidate, how many of your friends know them; the count is the strongest single signal. Cap how many neighbours you read from any one node, so a friend who follows 50,000 accounts does not dominate the result or the cost.
+
+**Degrees of separation** ("2nd-degree connection") is breadth-first search level by level, stopping at a maximum depth. The frontier grows by a factor of the average degree each level, so give up after two or three hops. Searching from both ends at once and stopping when the frontiers meet (bidirectional BFS) explores about 2 × 200² nodes for a three-hop path instead of 200³.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="graph.js"
+// Mutual friends: intersect two sorted adjacency lists in one pass, O(a + b).
+export function mutual(a, b) {
+  const out = [];
+  for (let i = 0, j = 0; i < a.length && j < b.length; ) {
+    if (a[i] === b[j]) { out.push(a[i]); i++; j++; }
+    else if (a[i] < b[j]) i++;
+    else j++;
+  }
+  return out;
+}
+
+// People you may know: walk two hops out and count how many of my friends know each candidate.
+export function suggest(graph, me, limit = 10, maxFanout = 1000) {
+  const friends = new Set(graph.get(me) ?? []);
+  const counts = new Map();
+  for (const f of friends)
+    for (const ff of (graph.get(f) ?? []).slice(0, maxFanout))     // cap supernodes
+      if (ff !== me && !friends.has(ff)) counts.set(ff, (counts.get(ff) ?? 0) + 1);
+  return [...counts].sort((x, y) => y[1] - x[1] || x[0] - y[0]).slice(0, limit);
+}
+
+// Degrees of separation: breadth-first search, level by level, giving up after maxDepth.
+export function distance(graph, from, to, maxDepth = 3) {
+  if (from === to) return 0;
+  const seen = new Set([from]);
+  let frontier = [from];
+  for (let depth = 1; depth <= maxDepth && frontier.length; depth++) {
+    const next = [];
+    for (const u of frontier)
+      for (const v of graph.get(u) ?? []) {
+        if (v === to) return depth;
+        if (!seen.has(v)) { seen.add(v); next.push(v); }
+      }
+    frontier = next;
+  }
+  return null;                       // farther than maxDepth, or not connected
+}
+
+// Friendships 1-2, 1-3, 1-4, 2-3, 2-5, 3-5, 3-6, 4-6, 5-7, 6-8, 7-9, stored in both lists:
+// mutual(graph.get(1), graph.get(5))  -> [ 2, 3 ]
+// suggest(graph, 1)                   -> [ [ 5, 2 ], [ 6, 2 ] ]   (user, mutual friends)
+// distance(graph, 1, 7)               -> 3
+// distance(graph, 1, 9)               -> null   (4 hops away; distance(graph, 1, 9, 4) -> 4)
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="graph.py"
+from collections import defaultdict
+
+def mutual(a: list[int], b: list[int]) -> list[int]:
+    """Intersect two sorted adjacency lists in one pass, O(a + b)."""
+    out, i, j = [], 0, 0
+    while i < len(a) and j < len(b):
+        if a[i] == b[j]:
+            out.append(a[i]); i += 1; j += 1
+        elif a[i] < b[j]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+def suggest(graph, me: int, limit: int = 10, max_fanout: int = 1000) -> list[tuple[int, int]]:
+    """People you may know: two hops out, counting how many of my friends know each candidate."""
+    friends = set(graph[me])
+    counts: dict[int, int] = defaultdict(int)
+    for f in friends:
+        for ff in graph[f][:max_fanout]:                      # cap supernodes
+            if ff != me and ff not in friends:
+                counts[ff] += 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+
+def distance(graph, start: int, goal: int, max_depth: int = 3) -> int | None:
+    """Degrees of separation: breadth-first, level by level, giving up after max_depth."""
+    if start == goal:
+        return 0
+    seen, frontier = {start}, [start]
+    for depth in range(1, max_depth + 1):
+        nxt = []
+        for u in frontier:
+            for v in graph[u]:
+                if v == goal:
+                    return depth
+                if v not in seen:
+                    seen.add(v); nxt.append(v)
+        if not nxt:
+            break
+        frontier = nxt
+    return None                     # farther than max_depth, or not connected
+
+# With the same eleven friendships as the Node.js tab:
+# mutual(graph[1], graph[5])   -> [2, 3]
+# suggest(graph, 1)            -> [(5, 2), (6, 2)]
+# distance(graph, 1, 7)        -> 3
+# distance(graph, 1, 9)        -> None; distance(graph, 1, 9, 4) -> 4
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="graph.go"
+package graph
+
+import (
+	"cmp"
+	"slices"
+)
+
+// Graph maps a user ID to its adjacency list, sorted ascending.
+type Graph map[int64][]int64
+
+// Mutual intersects two sorted adjacency lists in one pass, O(len(a) + len(b)).
+func Mutual(a, b []int64) []int64 {
+	var out []int64
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch {
+		case a[i] == b[j]:
+			out = append(out, a[i])
+			i++
+			j++
+		case a[i] < b[j]:
+			i++
+		default:
+			j++
+		}
+	}
+	return out
+}
+
+type Candidate struct {
+	ID     int64
+	Mutual int
+}
+
+// Suggest walks two hops out and counts how many of my friends know each candidate.
+func Suggest(g Graph, me int64, limit, maxFanout int) []Candidate {
+	friends := map[int64]bool{}
+	for _, f := range g[me] {
+		friends[f] = true
+	}
+	counts := map[int64]int{}
+	for _, f := range g[me] {
+		fof := g[f]
+		if len(fof) > maxFanout {
+			fof = fof[:maxFanout] // cap supernodes
+		}
+		for _, ff := range fof {
+			if ff != me && !friends[ff] {
+				counts[ff]++
+			}
+		}
+	}
+	out := make([]Candidate, 0, len(counts))
+	for id, n := range counts {
+		out = append(out, Candidate{id, n})
+	}
+	slices.SortFunc(out, func(x, y Candidate) int {
+		return cmp.Or(cmp.Compare(y.Mutual, x.Mutual), cmp.Compare(x.ID, y.ID))
+	})
+	return out[:min(limit, len(out))]
+}
+
+// Distance is breadth-first search, level by level; ok is false beyond maxDepth.
+func Distance(g Graph, from, to int64, maxDepth int) (depth int, ok bool) {
+	if from == to {
+		return 0, true
+	}
+	seen := map[int64]bool{from: true}
+	frontier := []int64{from}
+	for depth = 1; depth <= maxDepth && len(frontier) > 0; depth++ {
+		var next []int64
+		for _, u := range frontier {
+			for _, v := range g[u] {
+				if v == to {
+					return depth, true
+				}
+				if !seen[v] {
+					seen[v] = true
+					next = append(next, v)
+				}
+			}
+		}
+		frontier = next
+	}
+	return 0, false
+}
+```
+
+</Tab>
+</Tabs>
+
+At production scale the same functions run on different data: `suggest` runs as a daily batch job over the whole graph (a distributed join of the edge table with itself), writing the top candidates per user to a key-value store, with an online version only for brand-new users whose lists are short. `mutual` runs online, on two cached lists.
+
+<Compare left="Sharded key-value store + cache" right="General graph database">
+<div>
+
+Adjacency lists in sharded SQL or wide-column tables, a graph API in front, a cache tier.
+
+- One-hop queries (the vast majority) are single-shard lookups.
+- Scales horizontally to hundreds of billions of edges; operationally familiar.
+- Multi-hop queries are written by hand, and expensive ones run offline.
+- What FlockDB and TAO, both documented publicly, chose.
+
+</div>
+<div>
+
+A database whose query language walks edges natively (for example Cypher in Neo4j).
+
+- Deep traversals and pattern queries are easy to express and fast on one machine.
+- Traversals that cross shards are the hard part: every hop may be a network call.
+- A great fit for fraud rings, knowledge graphs, recommendations on smaller graphs.
+- Overkill for "list followers" at 580,000 queries a second.
+
+</div>
+</Compare>
+
+## 7. Deep dives
+
+### Supernodes
+
+An account with 100 M followers breaks every "load the list" assumption. Paginate every list with a `(updated_at, id)` cursor and cap page sizes. Never count by scanning: maintain `edge_counts`, and because a celebrity can gain thousands of followers a minute, avoid a single hot counter row. Either batch increments in the edge writer (one `+412` per second instead of 412 `+1`s) or split the counter into N sub-counters chosen at random and sum them on read. Anything that must touch every follower (the feed's fan-out, a notification) runs as paged background jobs, never in a request.
+
+### Membership checks
+
+"Does A follow B?" is the most frequent query of all: the feed asks it, privacy checks ask it, notifications ask it. It is a primary-key point lookup on `following (A, B)`, served from cache. Cache negative answers too; most pairs of users are not connected.
+
+### Unfollow, block and ordering
+
+Unfollow is the same path as follow with `state = 0`. Both writers apply a change only if its `updated_at` is newer than the stored one, so events applied late or twice cannot resurrect an edge. A block writes a block edge, removes follows in both directions, and is checked before any new follow is accepted.
+
+### Caching
+
+Cache hot adjacency lists in pages, not whole: the first page of a celebrity's followers is read constantly, the ten-thousandth almost never. Invalidate on writes for the two users involved, and route a user's reads of their own lists to the primary for a short while after they change them, so they always see their own follow.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Reverse-edge write fails | B's follower list misses A | Durable queue with retries; idempotent upserts; nightly two-way repair |
+| Celebrity gains followers fast | Hot counter row, write contention | Batched increments or sharded counters |
+| A shard holding a supernode is hot | Slow pages for that account | Cache first pages; read replicas; strict pagination |
+| Follow and unfollow arrive out of order | Edge in the wrong state | Soft delete with `updated_at`; newest change wins |
+| Stale cache after a follow | User does not see their own follow | Invalidate on write; read-your-writes from the primary |
+| Suggestion job fails | No new suggestions | Serve yesterday's results; they age gracefully |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start from the access patterns, not the word "graph": "Nearly every query starts from one user, so store adjacency lists keyed by user and shard by that key. One key cannot serve both directions, so every edge is written twice, forward synchronously and backward through a queue, idempotently, with a repair job." Then cover supernodes (pagination, counters that do not scan, background fan-out), show mutual friends as a sorted intersection, and bound breadth-first search at two hops online. Naming FlockDB or TAO as real systems built this way is a plus; insisting on a graph database is a minus.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why is each follow edge stored twice, once sharded by the follower and once by the followee?" options={["For durability: the second copy is a backup", "So that both &quot;who does X follow&quot; and &quot;who follows X&quot; are single-shard reads", "Because SQL cannot store directed edges", "To make unfollow faster"]} answer={1}>
+
+A table sharded by follower keeps "who X follows" on one shard but scatters "who follows X" across all of them. Storing the reverse copy sharded by followee makes both questions a range scan on one shard. Durability comes from replication, not from this.
+
+</MCQ>
+
+<MCQ q="Everyone has about 200 friends. At most how many people can a three-hop breadth-first search from one user reach?" options={["600", "40,000", "8 million", "1.6 billion"]} answer={2}>
+
+Each hop multiplies the frontier by the average degree: 200, then 200² = 40,000, then 200³ = 8 million (an upper bound, since friends overlap). That is why two hops run online and anything deeper runs offline or with bidirectional search.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Estimate the storage for the edges.">
+
+1 B users × 200 edges = 200 B edges. Two copies × 16 bytes (two 64-bit IDs) ≈ 6.4 TB, and roughly 15–20 TB with timestamps, state and indexes. Spread over a few dozen shards, with replicas.
+
+</Question>
+
+<Question q="How do you compute mutual friends when one of the two users has 100 million followers?">
+
+Do not load the big list. Iterate the smaller list and probe the big one with point lookups on the primary key (or a cached membership structure), which costs the size of the small list times a lookup instead of reading 100 M IDs.
+
+</Question>
+
+<Question q="The reverse-edge write fails after the forward edge was stored. What happens?">
+
+The event stays in the durable queue and is retried; the upsert makes the retry harmless. Until then, A sees that they follow B, but B's follower list misses A for a short time. A nightly repair job compares both tables and fixes any edge that exists in only one direction.
+
+</Question>
+
+<Question q="Why keep unfollowed edges with state 0 instead of deleting the row?">
+
+So that late or duplicated events can be ordered. With the row and its `updated_at`, a delayed "follow" older than the "unfollow" is ignored. With the row gone, it would recreate the edge.
+
+</Question>
+
+<Question q="Why compute people-you-may-know offline?">
+
+Two hops for every user is about 40,000 candidates each, for a billion users, and the results change slowly. A daily batch over the whole edge table is far cheaper than doing it per request, and stale-by-a-day suggestions are fine.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Most graph queries start from one user: adjacency lists keyed and sharded by user ID.
+- Store every edge twice, one copy per endpoint; forward synchronously, reverse through a queue, idempotently, with repair.
+- Soft-delete edges with a timestamp so the newest change wins.
+- Supernodes: paginate everything, keep counters that never scan, fan out in background jobs.
+- Mutual friends are a sorted intersection; suggestions are a two-hop count, computed offline.
+- Breadth-first search explodes by the average degree per hop: stop at two online.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [TAO: Facebook's Distributed Data Store for the Social Graph](https://www.usenix.org/conference/atc13/technical-sessions/presentation/bronson) (USENIX ATC 2013): objects, associations and their inverses, behind a cache.
+- [FlockDB](https://github.com/twitter-archive/flockdb): Twitter's adjacency-list store, with forward and backward copies of every edge.
+- [Facebook Research: Three and a half degrees of separation](https://research.facebook.com/blog/2016/2/three-and-a-half-degrees-of-separation/): the 3.57 average distance, measured.
+- [Partitioning (sharding)](/system-design/data/#partitioning-sharding), in this course.
+
+</Reading>

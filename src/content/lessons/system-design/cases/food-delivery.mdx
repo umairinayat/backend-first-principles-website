@@ -1,0 +1,547 @@
+---
+title: "Food Delivery (DoorDash / Foodpanda)"
+kind: case
+number: 19
+level: medium
+module: cases-medium
+summary: "Order food and track a courier to the door: an idempotent order with an explicit state machine, authorise-then-capture payments, 125,000 courier pings a second in Redis GEO, batched dispatch timed to when the food is ready, and live tracking for 720,000 active orders."
+---
+
+Food delivery is a three-sided marketplace running on a clock. A customer orders, a restaurant cooks, and a courier has to be at the counter as the food comes out: too early and the courier waits unpaid, too late and the food goes cold. Behind that sit three different engineering problems. The **order** must never be lost or charged twice, and it moves through many hands. The **courier positions** are a firehose of tiny writes that only matter for a few seconds. And **dispatch**, deciding which courier gets which order, is an optimisation problem that greedy rules solve badly. This case takes each in turn.
+
+<Outcomes>
+
+- Size order traffic, courier location updates and live-tracking pushes from a few assumptions.
+- Model an order as an explicit state machine with conditional updates and events.
+- Authorise a card at checkout and capture at delivery, with compensations when things go wrong.
+- Store and query live courier positions with Redis GEO, and handle stale couriers.
+- Assign couriers in batches rather than first-come-first-served, and time dispatch to food readiness.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Find open restaurants that deliver to the customer's address; browse menus.
+- Place and pay for an order; the restaurant accepts it and states a prep time.
+- Dispatch a courier, with offers they can accept or decline.
+- Live courier tracking and an ETA that updates as things change.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Orders are never lost and never charged twice, even with retries.
+- Courier positions are a few seconds fresh.
+- Dinner peaks several times the daily average, all in the same city hours.
+- A failure in tracking or ETA must not stop orders from being placed.
+
+</div>
+</Columns>
+
+Out of scope: restaurant onboarding, courier payouts, promotions and ratings. Ride sharing solves a closely related matching problem with one passenger and no kitchen; see the [ride-sharing case](/system-design/cases/ride-sharing/).
+
+## 2. Estimates
+
+Assumptions: **5 million orders a day**, with the dinner peak at **5 times** the daily average; **500,000 couriers** online at the peak, each sending a position every **4 seconds**; an order is active for about **40 minutes**; customers view about **20 menus** per order placed.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Orders       5 M ÷ 86,400 s                              ≈ 58 /s average
+  peak       × 5                                         ≈ 290 /s, call it 300 /s
+Positions    500,000 couriers ÷ 4 s                      = 125,000 writes/s
+  bytes      × ~100 bytes                                ≈ 12.5 MB/s
+  latest     500,000 × ~100 bytes                        = 50 MB: fits in memory easily
+Active       Little's law: 300 orders/s × 2,400 s        = 720,000 orders in flight at peak
+Tracking     720,000 customers, one position per 4 s     = 180,000 pushes/s
+Menus        300 orders/s × 20 views                     = 6,000 reads/s, very cacheable
+```
+
+What the numbers say:
+
+1. **Orders are modest; positions are not.** 300 writes a second fits one well-run relational database. 125,000 position writes a second do not belong there: they are overwritten every 4 seconds and need an in-memory store.
+2. **Only the latest position matters for dispatch.** 50 MB of current positions fits in a single Redis node. History (for disputes and for training ETA models) goes to a stream and cold storage instead.
+3. **Tracking is a fan-out problem.** 180,000 pushes a second to 720,000 open connections need a dedicated gateway tier, as in the [live comments case](/system-design/cases/live-comments/).
+
+## 3. API
+
+Placing an order is the request that must never happen twice. The client generates an idempotency key once per checkout and sends it on every retry:
+
+```wire http label="POST https://api.food.example/v1/orders" dir="client → server" title="Place an order, safely retryable"
+POST /v1/orders HTTP/1.1  # Create an order
+Host: api.food.example  # Public API
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…  # The customer
+Idempotency-Key: 8d1f6c2e-5b7a-4e0c-9a3d-2f4b6e8c1a07  # Same key on retry: same order, one charge
+Content-Type: application/json  # How to read the body
+Content-Length: 124  # ^
+  # Empty line: headers end
+{"restaurantId":"r_2231","items":[{"id":"m_17","qty":2},{"id":"m_40","qty":1}],"addressId":"a_9","paymentMethodId":"pm_4xq"}  # Prices come from the server, never the client
+```
+
+```wire http label="Response" dir="server → client" title="Placed: card authorised, not yet charged"
+HTTP/1.1 201 Created  # The order exists
+Location: https://api.food.example/v1/orders/o_77k1  # Its address; tracking hangs off it
+Content-Type: application/json  # How to read the body
+Content-Length: 81  # ^
+  # Empty line: headers end
+{"id":"o_77k1","state":"placed","total":"23.40","currency":"EUR","etaMinutes":34}  # Money as a decimal string
+```
+
+Couriers send a tiny update every few seconds. It is the highest-volume request in the system, so it carries nothing but position:
+
+```wire http label="POST https://api.food.example/v1/couriers/me/location" dir="courier app → server" title="One position update, every 4 seconds"
+POST /v1/couriers/me/location HTTP/1.1  # Latest position
+Host: api.food.example  # Courier-facing API
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…  # The courier
+Content-Type: application/json  # How to read the body
+Content-Length: 85  # ^
+  # Empty line: headers end
+{"lat":41.03691,"lng":28.98502,"heading":270,"speed":6.2,"at":"2026-12-12T18:41:07Z"}  # Device time: discard out-of-order updates
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/restaurants?lat=&lng=&cuisine=` | Open restaurants that deliver here | `200` | `400` |
+| `POST /v1/orders` | Place an order (idempotent) | `201`, or `200` on replay | `402` card declined, `409` restaurant closed or item sold out |
+| `GET /v1/orders/{id}/track` | WebSocket: state changes and courier position | `101` | `404`, `403` not your order |
+| `POST /v1/orders/{id}/cancel` | Cancel before pickup | `200` | `409` already picked up |
+| `POST /v1/couriers/me/location` | Courier position | `204` | `429` too frequent |
+| `POST /v1/offers/{id}/accept` | Courier accepts an offer | `200` | `410` offer expired or given to someone else |
+
+## 4. Data model
+
+The order is a small row with a lot of history. Its state lives in one column, guarded so that only legal transitions succeed:
+
+```state title="An order's life; every arrow is one conditional update"
+s: start [start]
+placed: Placed (card authorised)
+accepted: Accepted (by the restaurant)
+assigned: Assigned (courier accepted)
+picked: Picked up (scanned)
+delivered: Delivered (card captured) {ok}
+cancelled: Cancelled (hold released) {err}
+s -> placed
+placed -> accepted
+accepted -> assigned
+assigned -> picked
+picked -> delivered
+placed -> cancelled: rejected
+accepted -> cancelled: cancelled
+```
+
+```sql title="orders.sql"
+CREATE TABLE orders (
+  id               text PRIMARY KEY,
+  customer_id      bigint NOT NULL,
+  restaurant_id    text NOT NULL,
+  courier_id       bigint,
+  state            text NOT NULL CHECK (state IN
+                     ('placed','accepted','assigned','picked_up','delivered','cancelled')),
+  total_cents      int NOT NULL,                 -- integer money, computed on the server
+  payment_intent   text NOT NULL,                -- the provider's authorisation, captured at delivery
+  ready_at         timestamptz,                  -- from the restaurant's prep time
+  idempotency_key  uuid NOT NULL UNIQUE,         -- a retried POST finds the existing order
+  version          int NOT NULL DEFAULT 0,
+  created_at       timestamptz NOT NULL DEFAULT now()
+);
+
+-- A transition succeeds only from the expected state, so two actors cannot both win.
+UPDATE orders
+SET    state = 'assigned', courier_id = $2, version = version + 1
+WHERE  id = $1 AND state = 'accepted';           -- 0 rows: someone else moved it first
+
+CREATE TABLE order_events (                      -- append-only; also written to an outbox for Kafka
+  order_id  text NOT NULL,
+  seq       int  NOT NULL,
+  kind      text NOT NULL,                       -- placed, accepted, assigned, picked_up …
+  at        timestamptz NOT NULL DEFAULT now(),
+  data      jsonb,
+  PRIMARY KEY (order_id, seq)
+);
+```
+
+Courier positions live in Redis, one geo set per city, holding only couriers available for work:
+
+```text title="Redis: live positions (GEOADD and GEOSEARCH, Redis 6.2+)"
+GEOADD   couriers:idle:ist  28.98502 41.03691 c_42          # longitude first, then latitude
+ZADD     couriers:seen:ist  1797100867 c_42                 # last update time, for the sweeper
+GEOSEARCH couriers:idle:ist FROMLONLAT 28.9784 41.0082 BYRADIUS 3 km ASC COUNT 20 WITHDIST
+                                                            # nearest 20 idle couriers to a restaurant
+```
+
+Geo set members do not expire on their own, so a courier whose phone died would stay "idle" forever. A second sorted set of last-seen times lets a sweeper remove anyone silent for, say, 30 seconds. When a courier accepts an offer, they leave the idle set.
+
+## 5. Architecture
+
+```arch title="Orders in a database, positions in Redis, events through Kafka"
+direction down
+cust: Customer app [mobile]
+cour: Courier app [mobile]
+gw: API gateway [gateway]
+ord: Order service [service] (state machine)
+pay: Payment provider [payment] (authorise, capture)
+db: Orders DB [db]
+k: Kafka [stream] (order events)
+dis: Dispatch [worker] (batches every few s)
+geo: Courier positions [cache] (Redis GEO)
+trk: Tracking gateway [service] (WebSockets)
+cust -> gw {main}
+cour -> gw
+gw -> ord {main}
+ord -> pay
+ord -> db {main}
+db ~> k
+k ~> dis
+k ~> trk
+dis -> geo
+gw -> geo
+trk ~> cust
+```
+
+The order service owns the state machine and the payment calls; everything else reacts to its events. Dispatch reads events to know which orders need couriers, and Redis to know where couriers are. The tracking gateway subscribes to an order's events and its courier's position, and pushes both to the customer. Restaurants receive orders on a tablet connected the same way. Press Play to follow one order from checkout to the door:
+
+<Viz kind="flow" spec={{"nodes":[["c","Customer",70,120,"client"],["ord","Order service",280,120,"svc"],["pay","Payments",280,300,"ext"],["r","Restaurant tablet",500,40,"client"],["dis","Dispatch",500,200,"svc"],["geo","Courier locations",700,120,"cache"],["d","Courier",700,300,"client"]],"scenarios":[{"name":"Order to door","steps":[["c","ord","POST /orders","Idempotency key prevents double orders on retry."],["ord","pay","authorise card","Authorise now, capture at delivery."],["ord","r","new order","Restaurant accepts and gives prep time."],["ord","dis","dispatch when ready − travel time","Time the courier to arrive just as food is ready."],["dis","geo","couriers near restaurant","GEOSEARCH, then score by distance, batching and acceptance rate."],["dis","d","offer",""],["d","dis","accept","","ok"],["d","geo","location every 4 s","Streamed to the customer over WebSocket.","async"],["ord","c","delivered","","ok"]]}]}} />
+
+### From checkout to the door
+
+```sequence title="Authorise, cook, dispatch on time, capture on delivery"
+C: Customer [mobile]
+O: Orders [service]
+D: Dispatch [worker]
+R: Courier [mobile]
+C -> O: POST /orders + key
+note over O: authorise card; placed
+O --> C: 201 placed
+note over O: restaurant accepts, 15 min
+O -> D: needs courier by 18:55
+note over D: wait until ready − travel
+D -> D: batch, assign
+D -> R: offer o_77k1
+alt accepts within 30 s
+R --> D: accept {ok}
+else declines or silent
+D -> D: next best courier {warn}
+end
+R -> O: picked up
+R -> O: delivered
+O --> C: delivered; capture {ok}
+```
+
+## 6. Dispatch
+
+### When to send a courier
+
+Sending the nearest courier the moment an order is placed wastes their time: they arrive and wait for 15 minutes while the kitchen cooks. Instead, dispatch aims for the courier to arrive as the food is ready. With a ready time from the restaurant's prep estimate and a travel time from the routing engine, the order enters the matching pool at roughly `ready_at − travel time − a safety margin`. Both inputs are predictions, so the plan is revised as the restaurant updates its status and as couriers move.
+
+### Who to send: batch, don't grab
+
+The obvious rule, "each new order takes the nearest free courier", fails in a busy city. An early order grabs the one courier that a later order needed far more, and the later order is left with someone across town. A common approach is to collect the orders of the last few seconds and solve them together as an **assignment problem**: choose a courier for every order so the total cost is lowest. Here the cost is minutes until pickup; production systems combine pickup time, expected wait at the restaurant, delivery lateness, and whether one courier can carry two orders on the same route.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="dispatch.mjs"
+// Batched dispatch: collect the orders of the last few seconds, then assign them together.
+// cost[o][c] = minutes until courier c can pick up order o (drive time, or prep time if longer).
+
+function greedy(cost) {               // first come, first served: each order takes the best free courier
+  const taken = new Set(), pick = [];
+  for (const row of cost) {
+    let best = -1;
+    for (let c = 0; c < row.length; c++) if (!taken.has(c) && (best < 0 || row[c] < row[best])) best = c;
+    taken.add(best);
+    pick.push(best);
+  }
+  return pick;
+}
+
+function assignBatch(cost) {          // exact minimum total; couriers ≥ orders, up to ~15 couriers
+  const n = cost.length, m = cost[0].length;
+  const best = new Array(1 << m).fill(Infinity), from = new Array(1 << m).fill(-1);
+  best[0] = 0;                        // best[mask]: cheapest way to give the first k orders
+  let done = -1;                      //   to the k couriers in mask
+  for (let mask = 0; mask < 1 << m; mask++) {
+    if (best[mask] === Infinity) continue;
+    let k = 0;
+    for (let x = mask; x; x &= x - 1) k++;             // orders placed so far
+    if (k === n) { if (done < 0 || best[mask] < best[done]) done = mask; continue; }
+    for (let c = 0; c < m; c++) {
+      if (mask & (1 << c)) continue;                   // courier already used
+      const next = mask | (1 << c), total = best[mask] + cost[k][c];
+      if (total < best[next]) { best[next] = total; from[next] = c; }
+    }
+  }
+  const pick = new Array(n);
+  for (let mask = done, k = n - 1; k >= 0; k--) { pick[k] = from[mask]; mask ^= 1 << from[mask]; }
+  return pick;
+}
+
+const couriers = ['c1', 'c2', 'c3', 'c4'];
+const cost = [                        // minutes to pickup
+  [4, 5, 12, 15],                     // order A
+  [3, 11, 13, 14],                    // order B
+  [9, 6, 7, 16],                      // order C
+];
+for (const [name, pick] of [['greedy', greedy(cost)], ['batched', assignBatch(cost)]]) {
+  const total = pick.reduce((t, c, o) => t + cost[o][c], 0);
+  console.log(name.padEnd(8), pick.map((c, o) => 'ABC'[o] + '->' + couriers[c]).join(' '), '=', total, 'min');
+}
+// greedy   A->c1 B->c2 C->c3 = 22 min
+// batched  A->c2 B->c1 C->c3 = 15 min
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="dispatch.py"
+# Batched dispatch: collect the orders of the last few seconds, then assign them together.
+# cost[o][c] = minutes until courier c can pick up order o (drive time, or prep time if longer).
+import math
+
+
+def greedy(cost):                      # first come, first served: each order takes the best free courier
+    taken, pick = set(), []
+    for row in cost:
+        best = min((c for c in range(len(row)) if c not in taken), key=lambda c: row[c])
+        taken.add(best)
+        pick.append(best)
+    return pick
+
+
+def assign_batch(cost):                # exact minimum total; couriers >= orders, up to ~15 couriers
+    n, m = len(cost), len(cost[0])
+    best = [math.inf] * (1 << m)       # best[mask]: cheapest way to give the first k orders
+    came_from = [-1] * (1 << m)        #   to the k couriers in mask
+    best[0] = 0
+    done = -1
+    for mask in range(1 << m):
+        if best[mask] == math.inf:
+            continue
+        k = bin(mask).count("1")       # orders placed so far
+        if k == n:
+            if done < 0 or best[mask] < best[done]:
+                done = mask
+            continue
+        for c in range(m):
+            if mask & (1 << c):        # courier already used
+                continue
+            nxt, total = mask | (1 << c), best[mask] + cost[k][c]
+            if total < best[nxt]:
+                best[nxt], came_from[nxt] = total, c
+    pick, mask = [0] * n, done
+    for k in range(n - 1, -1, -1):
+        pick[k] = came_from[mask]
+        mask ^= 1 << came_from[mask]
+    return pick
+
+
+couriers = ["c1", "c2", "c3", "c4"]
+cost = [                               # minutes to pickup
+    [4, 5, 12, 15],                    # order A
+    [3, 11, 13, 14],                   # order B
+    [9, 6, 7, 16],                     # order C
+]
+for name, pick in [("greedy", greedy(cost)), ("batched", assign_batch(cost))]:
+    total = sum(cost[o][c] for o, c in enumerate(pick))
+    print(f"{name:<8}", " ".join(f"{'ABC'[o]}->{couriers[c]}" for o, c in enumerate(pick)), "=", total, "min")
+# greedy   A->c1 B->c2 C->c3 = 22 min
+# batched  A->c2 B->c1 C->c3 = 15 min
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="dispatch.go"
+package dispatch
+
+import (
+	"math"
+	"math/bits"
+)
+
+// Greedy is first come, first served: each order takes the best courier still free.
+// On the example costs it picks A->c1, B->c2, C->c3 for 22 minutes in total.
+func Greedy(cost [][]int) []int {
+	taken := map[int]bool{}
+	pick := make([]int, 0, len(cost))
+	for _, row := range cost {
+		best := -1
+		for c := range row {
+			if !taken[c] && (best < 0 || row[c] < row[best]) {
+				best = c
+			}
+		}
+		taken[best] = true
+		pick = append(pick, best)
+	}
+	return pick
+}
+
+// AssignBatch finds the exact minimum total cost (couriers >= orders, up to ~15 couriers).
+// best[mask] is the cheapest way to give the first k orders to the k couriers in mask.
+// On the example costs it picks A->c2, B->c1, C->c3 for 15 minutes.
+func AssignBatch(cost [][]int) []int {
+	n, m := len(cost), len(cost[0])
+	best := make([]int, 1<<m)
+	from := make([]int, 1<<m)
+	for i := range best {
+		best[i], from[i] = math.MaxInt, -1
+	}
+	best[0] = 0
+	done := -1
+	for mask := 0; mask < 1<<m; mask++ {
+		if best[mask] == math.MaxInt {
+			continue
+		}
+		k := bits.OnesCount(uint(mask)) // orders placed so far
+		if k == n {
+			if done < 0 || best[mask] < best[done] {
+				done = mask
+			}
+			continue
+		}
+		for c := 0; c < m; c++ {
+			if mask&(1<<c) != 0 { // courier already used
+				continue
+			}
+			next, total := mask|1<<c, best[mask]+cost[k][c]
+			if total < best[next] {
+				best[next], from[next] = total, c
+			}
+		}
+	}
+	pick := make([]int, n)
+	for mask, k := done, n-1; k >= 0; k-- {
+		pick[k] = from[mask]
+		mask ^= 1 << from[mask]
+	}
+	return pick
+}
+```
+
+</Tab>
+</Tabs>
+
+Greedy gives A the nearest courier, c1, at 4 minutes. That leaves B, whose only nearby courier was also c1, with an 11-minute pickup: 22 minutes in total. Solving the batch together sends c2 to A (one minute worse) and c1 to B (eight minutes better): 15 minutes. The exact search above grows as 2 to the power of the number of couriers, so it suits small batches; at city scale the same problem is solved with the Hungarian algorithm (polynomial time), min-cost flow, or heuristics, on candidate couriers pre-filtered by `GEOSEARCH`. The batch window is a trade-off: a few seconds of waiting buys better matches, but every second of waiting is a second of delay.
+
+### Offers and acceptance
+
+Couriers can decline. Dispatch sends an offer with a deadline (say 30 seconds); the accept is a conditional update (`WHERE state = 'accepted'` on the order, plus the offer still being open), so a late accept after the offer moved to someone else gets `410 Gone`. Declines and timeouts return the order to the next batch, and acceptance history becomes part of the cost.
+
+## 7. Deep dives
+
+### Payments: authorise, then capture
+
+At checkout the card is **authorised**: the bank holds the amount but no money moves. On delivery the order service **captures** the final amount, which may differ from the hold (a tip, a missing item refunded). If the order is cancelled before pickup, the hold is released instead. Holds do not last forever (Stripe documents about 7 days for most online card payments), which is far longer than any delivery. Every call to the provider carries an idempotency key derived from the order ID, so a retried capture never charges twice. See the [payments case](/system-design/cases/payments/) for the ledger behind it.
+
+### Compensations, not distributed transactions
+
+An order touches the restaurant, a courier and a payment provider, none of which can join one database transaction. Each step is a local transaction plus an event, and each failure has a defined undo: the restaurant rejects → release the hold and tell the customer; no courier within 10 minutes → widen the search radius, then offer a cancellation; the courier cancels after pickup → reassign with high priority. This is the saga pattern, and the state machine makes the legal undo for each state explicit.
+
+### ETA
+
+The customer-facing ETA is a sum of predictions: remaining prep time, courier travel to the restaurant, handover time, and travel to the customer. A common approach is to train models on past deliveries (per restaurant, time of day, weather, distance) and to recompute the ETA on every event: accepted, courier assigned, picked up, and as the courier's position moves. The ETA service is advisory, so if it fails the order flow continues with a cruder estimate.
+
+### Search and menus
+
+Restaurant search is a geo query plus filters (open now, cuisine, delivery zone polygon contains the address). A search index with geo support or a geohash-bucketed cache serves it; menus change rarely and are cached at the edge with versioned keys, invalidated when the restaurant edits them. Item availability ("sold out") is the exception: it must be checked against the source of truth at checkout, which is why `POST /v1/orders` can return `409`. The [proximity service case](/system-design/cases/proximity-service/) goes deeper on geo indexing.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Customer retries a slow checkout | Duplicate order | Idempotency key: the retry returns the first order |
+| Restaurant rejects or never answers | Order stuck | Timeout to cancelled; release the hold; notify |
+| Courier phone goes silent | Dispatched to a ghost | Last-seen sweeper removes them from the idle set |
+| Two dispatchers offer the same courier | Double assignment | Conditional update on order and courier state |
+| Redis positions node lost | Dispatch blind for seconds | Replica; positions are rebuilt within one 4 s cycle |
+| Dinner peak in one city | Slow matching, long waits | Partition dispatch by city or zone; scale per region |
+| Payment provider down | Cannot authorise | Fail checkout fast and clearly; never take the order unpaid |
+| Tracking gateway restart | Customers lose the map | Clients reconnect and fetch current state; orders unaffected |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the three workloads by their numbers: 300 orders a second in a relational database with a state machine; 125,000 position writes a second in memory (Redis GEO), latest value only; 180,000 tracking pushes a second through a gateway tier. Make the order idempotent and the payment authorise-then-capture. Then spend time on dispatch: time it to food readiness, and assign in batches because greedy nearest-courier choices strand later orders. Mention stale couriers, offer timeouts and compensations to show you have thought about the failures.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why assign couriers in batches every few seconds instead of giving each new order the nearest free courier immediately?" options={["Batches are cheaper to send over the network", "Greedy choices can take the one courier a later order needed, raising total pickup time; solving the batch together minimises it", "Couriers can only accept offers in batches", "Redis GEOSEARCH only works on batches"]} answer={1}>
+
+In the example, greedy gave order A the nearest courier and left order B with an 11-minute pickup: 22 minutes in total. Assigning the batch together cost A one minute and saved B eight: 15 minutes. The price is a few seconds of waiting while the batch fills.
+
+</MCQ>
+
+<MCQ q="The card was authorised at checkout, then the restaurant rejects the order. What should happen to the money?" options={["Capture it, then issue a refund", "Release (void) the authorisation: nothing was charged, so nothing needs refunding", "Do nothing: the hold will expire by itself", "Keep the hold until a different restaurant accepts"]} answer={1}>
+
+Authorising first means no money has moved. Releasing the hold frees it straight away, which is cleaner and cheaper than capture-then-refund, and does not leave the customer waiting days for an expiring hold. The release call carries an idempotency key like every other payment call.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive courier position writes per second and the memory needed for the latest positions.">
+
+500,000 couriers ÷ 4 seconds = 125,000 writes a second. At about 100 bytes each, the latest position of every courier is about 50 MB, small enough for one Redis node with a replica.
+
+</Question>
+
+<Question q="Why is UPDATE orders SET state = 'assigned' … WHERE id = $1 AND state = 'accepted' safe against two dispatchers?">
+
+The database applies the update atomically and only if the order is still in `accepted`. The first dispatcher's update changes the state; the second matches zero rows and knows it lost, so the order never ends up with two couriers.
+
+</Question>
+
+<Question q="What goes wrong if dispatch sends the nearest courier the moment an order is placed?">
+
+The courier arrives long before the food is ready and waits, unpaid and unavailable for other orders. Dispatch should aim for arrival at the ready time: roughly ready time minus travel time.
+
+</Question>
+
+<Question q="Redis geo sets have no per-member expiry. How do you stop dead phones staying &quot;idle&quot;?">
+
+Keep a sorted set of last-update times next to the geo set. A sweeper removes members whose last update is older than a threshold (for example 30 seconds) from both sets. Couriers who accept an order also leave the idle set.
+
+</Question>
+
+<Question q="Why authorise at checkout and capture at delivery instead of charging immediately?">
+
+The final amount can change (tips, missing items), and the order can be cancelled. An authorisation holds the money without moving it, so cancellation is a release rather than a refund, and the capture uses the final amount.
+
+</Question>
+
+<Question q="How many orders are in flight at the dinner peak, and why does it matter?">
+
+Little's law: 300 orders a second × 2,400 seconds (40 minutes) = 720,000 active orders. Each has a customer watching a map, so the tracking tier must hold that many connections and push about 180,000 updates a second.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Three workloads, three stores: orders in a relational database, live positions in Redis GEO, history in a stream.
+- The order is an explicit state machine; every transition is a conditional update plus an event.
+- Idempotency keys on order creation and on every payment call; authorise at checkout, capture at delivery.
+- Dispatch for food readiness, and assign in batches: greedy nearest-courier choices strand later orders.
+- Sweep stale couriers; offers have deadlines; late accepts get `410`.
+- Failures are handled with compensations, not distributed transactions.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Redis: GEOSEARCH](https://redis.io/docs/latest/commands/geosearch/): radius and box queries over geo sets.
+- [Hungarian algorithm (Wikipedia)](https://en.wikipedia.org/wiki/Hungarian_algorithm): the classic polynomial-time solution to the assignment problem.
+- [Stripe: place a hold on a payment method](https://docs.stripe.com/payments/place-a-hold-on-a-payment-method): authorise now, capture later, and how long holds last.
+- [Stripe: idempotent requests](https://docs.stripe.com/api/idempotent_requests): retrying payment calls safely.
+- [microservices.io: Saga](https://microservices.io/patterns/data/saga.html): compensations across services.
+
+</Reading>

@@ -1,0 +1,9 @@
+---
+import { withBase } from '../../lib/courses';
+interface Props { src: string; caption?: string; alt?: string; wide?: boolean }
+const { src, caption, alt, wide } = Astro.props;
+---
+<figure class:list={['diagram', 'fig', 'legacy', { wide }]}>
+  <img src={withBase(src)} alt={alt ?? caption ?? ''} loading="lazy" decoding="async" />
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>

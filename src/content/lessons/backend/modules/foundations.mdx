@@ -1,0 +1,156 @@
+---
+title: "Foundations"
+kind: module
+module: foundations
+summary: "What a backend is, and how to study it"
+---
+
+## Overview
+
+Before we write a single handler, we need a map. This module explains what a backend actually is, why it exists, and why learning it from first principles beats memorising one framework after another. It ends with the roadmap that the rest of the course follows.
+
+Treat this module as orientation. You will not build much yet, but every later module refers back to the picture you form here: a client sends a request across the internet, a server receives it, runs logic, talks to data stores, and sends a response.
+
+## How the chapters fit together
+
+The four chapters look at the same thing, one request travelling from a browser to your code and back, from different distances. Each box below names the chapter that explains that part of the trip.
+
+```flow title="One request, and the Foundations chapter that explains each part"
+user: Browser [browser] (Ch 2: a sandbox, not a server)
+dns: DNS [dns] (Ch 2: name to IP address)
+fw: Firewall [firewall] (Ch 2: only 80 and 443 open)
+proxy: Reverse proxy [gateway] (Ch 2: TLS, then a local port)
+os: Kernel, runtime, framework [cpu] (Ch 1: the layers beneath your code)
+h: Your handler [code] (Ch 4: every principle, in request order)
+data: Database [db] (Ch 2: why data lives on a server)
+lang: Go, Node.js, Python, Rust [terminal] (Ch 3: same ideas, any language)
+user -> dns
+user => fw {main}
+fw -> proxy {main}
+proxy -> os {main}
+os -> h {main}
+h -> data {main}
+lang --> h
+```
+
+[What Is a Backend, and Why Do We Need One?](/backend/what-is-a-backend/) follows the request through every stop: the DNS lookup on the side, the firewall, the reverse proxy and finally your process, and explains why the database and the business rules can never move into the browser. [Walk the Path of a True Backend Engineer](/backend/walk-the-path/) zooms into the last stop and shows the layers a request climbs before your handler runs: network card, kernel, runtime and framework. [Why Learn Backend from First Principles?](/backend/why-first-principles/) explains why we study the ideas on this path rather than one language’s tools: the same request reaches a Go, Node.js or Rust server in exactly the same way. [The Roadmap](/backend/roadmap/) then lays every later chapter onto the handler’s part of the trip, in the order a request meets them.
+
+## What you will be able to do
+
+<Outcomes>
+
+- Explain, in your own words, what a backend does and why the browser cannot do it alone.
+- Trace a request from a browser through DNS, the network, a reverse proxy and an application server.
+- Distinguish framework knowledge from first-principles knowledge, and say why the second transfers between languages.
+- Describe the three stages of the course and how the topics depend on each other.
+- Set up a study routine: read, draw, rebuild, explain.
+
+</Outcomes>
+
+## Key concepts
+
+<Definitions>
+  <Term name="Client">Anything that sends a request: a browser, a mobile app, another server, a script.</Term>
+  <Term name="Server">A long-running process listening on a port, turning requests into responses.</Term>
+  <Term name="Backend">The server-side system: application code, data stores, queues and the infrastructure that runs them.</Term>
+  <Term name="Reverse proxy">A server in front of your application (Nginx, Caddy, a cloud load balancer) that accepts client connections, usually terminates TLS, and forwards each request to the right process.</Term>
+  <Term name="Request lifecycle">The path a request takes from client to server and back, through every layer.</Term>
+  <Term name="First principles">Understanding the underlying mechanism, so tools become interchangeable implementations of known ideas.</Term>
+</Definitions>
+
+## Cheat sheet
+
+| Question | Short answer |
+| --- | --- |
+| Why not do everything in the browser? | Security (secrets, validation), shared data, heavy work, and trust. |
+| What makes code "backend"? | It runs on machines you control and serves many clients. |
+| Is DNS a hop the request passes through? | No. It is a lookup on the side; the request then goes straight to the IP address. |
+| Where does TLS usually end? | At the reverse proxy or load balancer, which forwards plain HTTP to your process on a private port. |
+| What stays the same across languages? | HTTP, data modelling, caching, queues, security, scaling ideas. |
+| What changes between languages? | Syntax, libraries, concurrency primitives, ecosystem conventions. |
+
+## Hands-on project: Hello, request
+
+Build the smallest possible backend in any language and observe a request end to end.
+
+### Project architecture
+
+```arch title="What you will build: one server, two clients"
+curl: curl [terminal] (your terminal)
+page: Web page [browser] (another port)
+srv: Your server [server] (localhost:8080)
+srv2: Same server [code] (second language)
+curl -> srv: GET /hello
+page -> srv: fetch /time
+srv -x page: page may not read it
+curl -> srv2: same checks
+```
+
+### Steps
+
+<ProjectSteps id="backend-m1">
+  <Step>Write a server that listens on port 8080 and answers `GET /hello` with JSON `{ "message": "hello" }`.</Step>
+  <Step>Call it with `curl -v` and read every line: the request line, headers, status line and response headers.</Step>
+  <Step>Add a `GET /time` route that returns the server time, and call it with `fetch` from a page served on another port. The request reaches your server, but the browser refuses to let the page read the response. Note why (this is CORS, which you will meet in Module 2).</Step>
+  <Step>Draw the full path of one request on paper: browser, DNS, TCP, your server, response.</Step>
+  <Step>Rewrite the same server in a second language. Write down which parts were identical in concept.</Step>
+</ProjectSteps>
+
+### Definition of done
+
+- `curl -i http://localhost:8080/hello` returns `HTTP/1.1 200 OK`, a `Content-Type: application/json` header, and the body `{"message":"hello"}`.
+- `curl -i http://localhost:8080/nope` returns 404, not 200 and not a crash.
+- `curl -i -X POST http://localhost:8080/hello` returns 405 Method Not Allowed (or 404 if your router does not distinguish, and you can say why).
+- `curl -s http://localhost:8080/time` returns a UTC timestamp in ISO 8601 form, such as `2026-12-12T09:30:00Z`.
+- In the browser’s Network tab, the cross-origin `fetch('http://localhost:8080/time')` shows the request reaching your server with status 200, and the Console shows a CORS error, because the response has no `Access-Control-Allow-Origin` header.
+- Your drawing names DNS, the TCP (and TLS) handshake, the request, your handler and the response, in that order.
+- The second-language server passes every check above without changing the commands.
+
+## Practice exercises
+
+1. List five things a mobile banking app must do on a server, and explain why each cannot run on the phone.
+2. Pick a framework you know. Name the first-principle idea behind three of its features (for example, middleware is a chain of functions around a handler).
+3. Explain to a non-programmer, in five sentences, what happens when they open a website.
+4. Run `dig +short` and `curl -sI` against an API you use, and say which step of the request path each command shows.
+
+## Interview questions
+
+<QA q="What happens when you type a URL into the browser and press Enter?">
+
+The browser parses the URL and checks its caches. DNS resolves the host name to an IP address. The browser opens a TCP connection to that address (a QUIC connection for HTTP/3) and, for HTTPS, runs a TLS handshake that also checks the server’s certificate. It sends an HTTP request; a CDN, load balancer or reverse proxy may answer or forward it to the application server, which runs its logic and perhaps queries a database. A response with a status, headers and body comes back, and the browser parses and renders it, requesting further assets (CSS, JavaScript, images) along the way.
+
+</QA>
+
+<QA q="What is the difference between frontend and backend?">
+
+The frontend runs on the user’s device and handles presentation and interaction. The backend runs on servers you control and owns data, business rules, security and integrations shared by all clients.
+
+</QA>
+
+<QA q="Why learn concepts rather than a single framework?">
+
+Frameworks change every few years; HTTP, databases, caching and concurrency do not. Concepts let you pick up any framework quickly and debug below its abstractions.
+
+</QA>
+
+<QA q="Why can’t the frontend talk to the database directly?">
+
+Everything that runs in the browser is under the user’s control: they can read the code, change it, and replay requests with any values. Database credentials shipped to the browser are credentials given to everyone, and nothing would stop a user from reading or changing other users’ rows. The backend is the trust boundary: it holds the secrets, checks who is asking, enforces the business rules, and shares a small pool of database connections among thousands of clients.
+
+</QA>
+
+<QA q="What does a reverse proxy do, and why put one in front of your app?">
+
+It accepts connections from clients and forwards each request to an application process on a private port. On the way it typically terminates TLS, picks the right backend by host name or path, balances load across instances, buffers slow clients, compresses responses and serves static files. Your application can then listen on `localhost` and stay unreachable from the internet except through the proxy.
+
+</QA>
+
+## Further reading
+
+<Reading>
+
+- [MDN: An overview of HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Overview) — developer.mozilla.org
+- [MDN: How the web works](https://developer.mozilla.org/en-US/docs/Learn_web_development/Getting_started/Web_standards/How_the_web_works) — developer.mozilla.org
+- [MDN: What is a URL?](https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/What_is_a_URL) — developer.mozilla.org
+
+</Reading>

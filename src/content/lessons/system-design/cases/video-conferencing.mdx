@@ -1,0 +1,480 @@
+---
+title: "Video Conferencing (Zoom / Google Meet)"
+kind: case
+number: 46
+level: hard
+module: cases-hard
+summary: "Real-time audio and video between many participants with low latency on unreliable networks: mesh vs SFU vs MCU, simulcast and per-subscriber layer selection, WebRTC signalling with SDP, NAT traversal with ICE, STUN and TURN, a 150 ms latency budget, and regional SFUs that cascade."
+---
+
+A video call has a deadline that most systems never face: audio that arrives a quarter of a second late is worse than audio that never arrives. So the design gives up things other backends take for granted. Media travels over **UDP**, lost packets are concealed rather than retransmitted, and quality drops gracefully instead of stalling. The central architectural decision is the **topology**: do participants send to each other directly (mesh), through a server that forwards streams without decoding them (SFU), or through a server that mixes everything into one stream (MCU)? Almost every large service today uses SFUs, and the rest of the design follows from that choice: simulcast, per-subscriber layer selection, regional servers and NAT traversal.
+
+<Outcomes>
+
+- Compare mesh, SFU and MCU by bandwidth and server cost, with numbers.
+- Walk through joining a call: signalling, SDP offer and answer, ICE, DTLS and SRTP.
+- Write the SFU's per-subscriber layer selection over simulcast streams.
+- Budget mouth-to-ear latency and explain jitter buffers, loss concealment and congestion control.
+- Scale to many meetings and large ones: room placement, cascading SFUs, TURN and recording.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Create and join meetings; audio, video and screen sharing.
+- Meetings from 2 to 1,000+ participants; mute, raise hand, chat.
+- Recording to the cloud.
+- Works in browsers (WebRTC) and native apps.
+
+</div>
+<div>
+
+#### Non-functional
+
+- One-way mouth-to-ear delay under about **150 ms** where possible.
+- Survives packet loss, jitter and changing networks (Wi-Fi to 4G).
+- Adapts each receiver's quality to their own bandwidth and screen.
+- Media encrypted in transit; servers near participants worldwide.
+
+</div>
+</Columns>
+
+Out of scope: calendar integration, live captions and webinars with tens of thousands of view-only attendees, which are better served by low-latency streaming (see the [video streaming](/system-design/cases/video-streaming/) case).
+
+## 2. Estimates
+
+Assume a **720p** camera stream at **1.5 Mbps**, simulcast layers of **150, 500 and 1,500 kbps**, and a **10-person** meeting where each person sees the speaker large and the others as small tiles.
+
+```text title="Back of the envelope"
+Mesh       each sends 9 × 1.5 Mbps                    = 13.5 Mbps up, 13.5 Mbps down
+SFU        up: 3 simulcast layers 0.15 + 0.5 + 1.5    = 2.15 Mbps
+           down: speaker 1.5 + 8 tiles × 0.15         = 2.7 Mbps
+MCU        up 1.5, down 1.5 (one mixed stream)        but the server decodes 10 and encodes per layout
+Fleet      10 M participants at peak (assumption)     ≈ 21.5 Tbps into SFUs, 27 Tbps out
+Per server 1,000 participants (assumption)            ≈ 4.9 Gbps and ≈ 700,000 packets/s
+```
+
+```chart bar unit="Mbps" title="Per participant in a 10-person call, 720p at 1.5 Mbps (assumptions in the text)"
+Mesh, upload: 13.5 {err}
+Mesh, download: 13.5 {err}
+SFU, upload (simulcast): 2.15 {accent}
+SFU, download: 2.7 {accent}
+MCU, upload: 1.5 {ok}
+MCU, download: 1.5 {ok}
+```
+
+The conclusions:
+
+1. **Mesh stops working at about four or five people.** Few home connections can upload 13.5 Mbps, and each phone would be encoding nine streams.
+2. **The SFU keeps everyone's upload small and lets downloads be tailored**, at the cost of a forwarding server. It does not decode video, so a server handles many participants; its limit is packets per second, not CPU for codecs.
+3. **The MCU minimises client bandwidth but is expensive to run** (decode and re-encode everything, on the server, in real time) and adds encoding latency. It survives where clients are very weak or must receive a single stream, such as dial-in or legacy room systems.
+
+## 3. API
+
+Meeting management is ordinary HTTPS. Joining returns where to connect:
+
+```wire http label="POST https://api.meet.example/v1/meetings/77/join" dir="server → client" title="200 OK: which SFU to use, and how to reach it"
+HTTP/1.1 200 OK  # Response to {"displayName":"Zain","camera":true,"mic":false}
+Content-Type: application/json  # How to read the body
+Cache-Control: no-store  # Contains short-lived credentials
+Content-Length: 211  # ^
+  # Empty line: headers end
+{"participantId":"p_6Hz","sfu":"wss://sfu-fra-12.meet.example/rtc","token":"eyJhbGciOiJFUzI1NiJ9…","iceServers":[{"urls":"turns:turn-fra.meet.example:443","username":"1797069600:p_6Hz","credential":"Yh3…"}]}  # 211 bytes (each … is 3)
+```
+
+The client then opens a WebSocket for **signalling** and sends an **SDP offer**: a text description of the media it wants to send and receive. The part that matters for an SFU is simulcast, one camera sent as three encodings:
+
+```wire label="SDP offer, video section (excerpt)" dir="client → SFU, via signalling" title="Simulcast: one camera, three encodings"
+m=video 9 UDP/TLS/RTP/SAVPF 96  # Video over SRTP, payload type 96
+a=mid:1  # Media section ID, used for bundling on one port
+a=sendonly  # This client publishes video here
+a=rtpmap:96 VP8/90000  # Codec and its RTP clock rate
+a=rid:q send  # Encoding "q": quarter resolution
+a=rid:h send  # Encoding "h": half
+a=rid:f send  # Encoding "f": full
+a=simulcast:send q;h;f  # Send all three at once (RFC 8853)
+```
+
+| Interface | Purpose | Notes |
+| --- | --- | --- |
+| `POST /v1/meetings` | Create a meeting | `201` with ID and join link |
+| `POST /v1/meetings/{id}/join` | Admit a participant, pick an SFU, issue a token and TURN credentials | `200`; `403` not admitted or meeting locked |
+| WebSocket `/rtc` | Signalling: SDP offer and answer, ICE candidates, mute, layout, active speaker | One per participant, to the SFU's region |
+| SRTP over UDP | Audio and video packets | TURN over TCP or TLS on port 443 when UDP is blocked |
+| `POST /v1/meetings/{id}/recordings` | Start recording | `202`; the recorder joins as a hidden participant |
+
+## 4. Data model
+
+```sql title="meetings.sql: durable state, small and rarely written"
+CREATE TABLE meetings (
+  meeting_id   bigint PRIMARY KEY,
+  host_id      bigint NOT NULL,
+  title        text,
+  settings     jsonb  NOT NULL DEFAULT '{}',   -- waiting room, recording allowed, max participants
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE participations (               -- who was in which meeting, for history and billing
+  meeting_id   bigint NOT NULL REFERENCES meetings (meeting_id),
+  participant  text   NOT NULL,
+  user_id      bigint,                       -- null for guests
+  joined_at    timestamptz NOT NULL,
+  left_at      timestamptz,
+  PRIMARY KEY (meeting_id, participant)
+);
+```
+
+```text title="Live state (in memory, with a TTL)"
+room:77            → sfu-fra-12, created 18:04:11Z        which SFU hosts the meeting (Redis, TTL refreshed)
+sfu:sfu-fra-12     → load 612 participants, 3.1 Gbps       for placement decisions
+inside the SFU     → publishers, their layers, each subscriber's layout and bandwidth estimate
+```
+
+The split matters: the database records facts that must survive (meetings, history, recordings), while who is publishing what lives **only in the SFU's memory**, changes many times a second and is rebuilt by reconnecting if the SFU dies.
+
+## 5. Architecture
+
+```arch title="Video calls: signalling over WebSocket, media over UDP through regional SFUs"
+direction down
+user: Participants [user] (browsers, apps)
+sig: Signalling × N [gateway] (WebSocket)
+dir: Room directory [cache] (room → SFU)
+turn: TURN relays [server] (UDP blocked? relay)
+sfu: SFU × N [server] (per region, cascaded)
+rec: Recorder [worker] (joins as a participant)
+obj: Recordings [storage]
+user -> sig: join, SDP, ICE
+sig -> dir
+user -> sfu: SRTP over UDP {main}
+user -> turn
+turn -> sfu
+sfu ~> rec
+rec -> obj
+```
+
+**Signalling** servers handle joins and relay SDP and control messages; they look up (or choose) the meeting's SFU in the **room directory**. Media goes from each participant to the **SFU** over UDP, or through a **TURN relay** when a firewall blocks UDP. A **recorder** joins like a hidden participant, receives the streams and writes a file to **object storage**. Signalling and media are separate on purpose: signalling is low-volume and reliable (TCP), media is high-volume and latency-critical (UDP).
+
+Press Play to watch a join and the SFU forwarding different layers to different people:
+
+<Viz kind="flow" spec={{"nodes":[["a","Ali",70,90,"client"],["b","Sara",70,300,"client"],["sig","Signalling server",300,190,"lb"],["sfu","SFU media server",540,190,"svc"],["c","Zain",760,90,"client"],["rec","Recorder",760,300,"svc"]],"scenarios":[{"name":"Join","steps":[["a","sig","join room 77","Signalling assigns the nearest SFU for the room."],["sig","a","SFU address + ICE","","ok"],["a","sfu","DTLS handshake, send 3 simulcast layers","Ali uploads one stream in three qualities (1080p/360p/180p)."],["b","sfu","join + send",""]]},{"name":"Forward media","steps":[["a","sfu","video (SRTP/UDP)","UDP: late packets are useless, so no retransmission waits."],["sfu","b","high layer","Sara has good bandwidth.","ok"],["sfu","c","low layer","Zain is on weak mobile data, so the SFU forwards the 180p layer without transcoding.","ok"],["sfu","rec","copy for recording","","async"]]}]}} />
+
+### Joining a call
+
+```sequence title="Joining a call"
+A: Ali [browser]
+S: Signalling [gateway]
+F: SFU [server]
+Z: Zain [mobile]
+A -> S: join room 77
+S --> A: SFU, token, TURN creds
+A -> S: SDP offer (3 layers)
+S -> F: offer
+F --> S: answer
+S --> A: answer
+A -> F: ICE checks, DTLS
+A -> F: SRTP: 180p, 360p, 720p
+F -> Z: 180p only {ok}
+```
+
+After the SDP exchange, **ICE** finds a working network path: the client gathers candidate addresses (its local address, its public address as seen by a **STUN** server, and a **TURN** relay address) and tests pairs with connectivity checks. Once a pair works, a **DTLS** handshake on that path derives the keys, and media flows as **SRTP** (encrypted RTP). Most clients reach the SFU directly because the SFU has a public address; TURN is the fallback for networks that block UDP, typically relaying over TLS on port 443.
+
+Connections change during a call, for example when a phone leaves Wi-Fi:
+
+```state title="A participant's connection"
+joining: Joining
+connected: Connected {ok}
+reconnecting: Reconnecting {warn}
+left: Left
+joining -> connected: ICE + DTLS done
+connected -> reconnecting: network changed
+reconnecting -> connected: ICE restart
+reconnecting -> left: 30 s timeout
+connected -> left: hang up
+```
+
+An **ICE restart** finds a new path without leaving the meeting; the SFU keeps the participant's place for a grace period so others see a frozen tile, not someone leaving and rejoining.
+
+## 6. The SFU's core decision: which layer to whom
+
+Each publisher sends three simulcast layers. For every subscriber, the SFU repeatedly decides which layer of each publisher to forward, from two inputs: the subscriber's **estimated downlink bandwidth** (from congestion-control feedback) and their **layout** (the speaker's big tile needs 720p; a thumbnail never does). Give everyone something, then spend what is left on the most important tiles first, and pause video, keeping audio, rather than stall:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="allocate.js"
+const LAYERS = [150, 500, 1500];   // kbps of each simulcast layer: 180p, 360p, 720p (our example)
+
+// For one subscriber: which layer of each publisher to forward, within their downlink budget.
+// views are in priority order (active speaker first); maxLayer caps a tile at what it can display.
+export function allocate(budgetKbps, views) {
+  const layer = new Map(views.map((v) => [v.publisher, -1]));   // -1 = video paused (audio continues)
+  let used = 0;
+  for (const v of views) {                    // pass 1: the lowest layer for everyone that fits
+    if (used + LAYERS[0] <= budgetKbps) { layer.set(v.publisher, 0); used += LAYERS[0]; }
+  }
+  for (let upgraded = true; upgraded; ) {     // pass 2: one step up at a time, highest priority first
+    upgraded = false;
+    for (const v of views) {
+      const l = layer.get(v.publisher);
+      if (l < 0 || l >= v.maxLayer) continue;
+      const extra = LAYERS[l + 1] - LAYERS[l];
+      if (used + extra <= budgetKbps) {
+        layer.set(v.publisher, l + 1);
+        used += extra;
+        upgraded = true;
+        break;                                // restart, so the speaker is upgraded before thumbnails
+      }
+    }
+  }
+  return Object.fromEntries([...layer].map(([p, l]) => [p, l < 0 ? 'paused' : LAYERS[l]]));
+}
+
+const views = [
+  { publisher: 'ali', maxLayer: 2 },          // active speaker: the big tile
+  { publisher: 'sara', maxLayer: 1 },         // thumbnails never need 720p
+  { publisher: 'bilal', maxLayer: 1 },
+];
+console.log(allocate(2500, views));   // { ali: 1500, sara: 500, bilal: 500 }
+console.log(allocate(900, views));    // { ali: 500, sara: 150, bilal: 150 }
+console.log(allocate(250, views));    // { ali: 150, sara: 'paused', bilal: 'paused' }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="allocate.py"
+LAYERS = [150, 500, 1500]   # kbps of each simulcast layer: 180p, 360p, 720p (our example)
+
+# For one subscriber: which layer of each publisher to forward, within their downlink budget.
+# views are in priority order (active speaker first); max_layer caps a tile at what it can display.
+def allocate(budget_kbps, views):
+    layer = {v["publisher"]: -1 for v in views}     # -1 = video paused (audio continues)
+    used = 0
+    for v in views:                                 # pass 1: the lowest layer for everyone that fits
+        if used + LAYERS[0] <= budget_kbps:
+            layer[v["publisher"]] = 0
+            used += LAYERS[0]
+    upgraded = True
+    while upgraded:                                 # pass 2: one step up at a time, highest priority first
+        upgraded = False
+        for v in views:
+            l = layer[v["publisher"]]
+            if l < 0 or l >= v["max_layer"]:
+                continue
+            extra = LAYERS[l + 1] - LAYERS[l]
+            if used + extra <= budget_kbps:
+                layer[v["publisher"]] = l + 1
+                used += extra
+                upgraded = True
+                break                               # restart, so the speaker is upgraded before thumbnails
+    return {p: "paused" if l < 0 else LAYERS[l] for p, l in layer.items()}
+
+
+views = [
+    {"publisher": "ali", "max_layer": 2},           # active speaker: the big tile
+    {"publisher": "sara", "max_layer": 1},          # thumbnails never need 720p
+    {"publisher": "bilal", "max_layer": 1},
+]
+print(allocate(2500, views))   # {'ali': 1500, 'sara': 500, 'bilal': 500}
+print(allocate(900, views))    # {'ali': 500, 'sara': 150, 'bilal': 150}
+print(allocate(250, views))    # {'ali': 150, 'sara': 'paused', 'bilal': 'paused'}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="allocate.go"
+package sfu
+
+var layers = []int{150, 500, 1500} // kbps of each simulcast layer: 180p, 360p, 720p (our example)
+
+// View is one tile in a subscriber's layout. Views are passed in priority order (speaker first).
+type View struct {
+	Publisher string
+	MaxLayer  int // caps a tile at what it can display
+}
+
+// Allocate returns the layer index to forward per publisher; -1 means video paused (audio continues).
+func Allocate(budgetKbps int, views []View) map[string]int {
+	layer := make(map[string]int, len(views))
+	used := 0
+	for _, v := range views { // pass 1: the lowest layer for everyone that fits
+		layer[v.Publisher] = -1
+		if used+layers[0] <= budgetKbps {
+			layer[v.Publisher] = 0
+			used += layers[0]
+		}
+	}
+	for upgraded := true; upgraded; { // pass 2: one step up at a time, highest priority first
+		upgraded = false
+		for _, v := range views {
+			l := layer[v.Publisher]
+			if l < 0 || l >= v.MaxLayer {
+				continue
+			}
+			if extra := layers[l+1] - layers[l]; used+extra <= budgetKbps {
+				layer[v.Publisher] = l + 1
+				used += extra
+				upgraded = true
+				break // restart, so the speaker is upgraded before thumbnails
+			}
+		}
+	}
+	return layer
+}
+
+// Allocate(900, []View{{"ali", 2}, {"sara", 1}, {"bilal", 1}})
+// → map[ali:1 bilal:0 sara:0], that is 500, 150 and 150 kbps
+```
+
+</Tab>
+</Tabs>
+
+In a real SFU this runs every time a bandwidth estimate, a layout or the active speaker changes, and switching layers is only possible at a **keyframe** of the new layer, so the SFU asks the publisher for one (an RTCP picture-loss indication) and switches when it arrives. The same structure works with **SVC** (scalable video coding), where one stream contains layers that the SFU can strip, instead of three separate encodings.
+
+## 7. Deep dives
+
+### Mesh, SFU or MCU
+
+<Compare left="Mesh (peer to peer)" right="SFU (selective forwarding)">
+<div>
+
+Everyone sends their stream to everyone else.
+
+- No media servers at all; lowest latency for two people, and end-to-end encrypted by construction.
+- Upload and encoding grow with the number of participants; impractical beyond about four.
+- Every peer must reach every other peer, so NAT traversal failures multiply.
+
+</div>
+<div>
+
+Everyone sends once to a server, which forwards the right layers to each receiver.
+
+- Upload stays constant; download is tailored per receiver.
+- The server does not decode, so it is cheap per participant; it adds one network hop.
+- Needs a server fleet, room placement and cascading for big or global meetings.
+
+</div>
+</Compare>
+
+The MCU is the third option: it decodes every stream, composes a single picture and audio mix, and encodes it for each receiver. Clients have the least work, but the server cost is high and the extra decode and encode adds latency. Many services use SFUs for normal meetings and an MCU-like gateway only for phone dial-in and legacy room systems.
+
+### The latency budget
+
+```timeline title="Mouth to ear through an SFU (illustrative)" unit="ms"
+Sender | 0-20 cpu "capture", 20-30 cpu "encode"
+Network | 30-55 net "to SFU", 55-60 cpu "SFU", 60-90 net "to listener"
+Receiver | 90-130 wait "jitter buffer", 130-140 cpu "decode, play"
+mark 150 "G.114: 150 ms" {warn}
+```
+
+ITU-T Recommendation G.114 suggests keeping one-way delay below about 150 ms for most interactive applications. The network legs are fixed by geography, so the design levers are: put the SFU near participants, keep the server hop to a few milliseconds by never decoding, and size the **jitter buffer** dynamically. The jitter buffer holds packets briefly so that ones arriving unevenly can be played smoothly; too small and late packets are dropped, too large and everyone waits.
+
+### Losing packets gracefully
+
+TCP would stall the whole stream to retransmit one lost packet. Real-time media instead uses a mix of tools:
+
+- **Audio**: loss concealment (the decoder synthesises a plausible 20 ms), and forward error correction, where redundant data lets the receiver rebuild a lost packet without asking.
+- **Video**: a NACK asks for a retransmission only when there is time for it to arrive before the frame is due; otherwise the receiver asks for a new keyframe.
+- **Congestion control**: the sender continuously estimates available bandwidth from packet delay and loss feedback and lowers its bitrate before queues build up. The SFU does the same per subscriber, which feeds the layer selection above.
+
+### Placement and large meetings
+
+A meeting is placed on an SFU near its first participant, recorded in the room directory with a TTL, and later participants join the same SFU. When participants are spread across continents, or a meeting is larger than one server can handle, SFUs **cascade**: each region has its own SFU, participants connect locally, and SFUs forward each publisher's stream to each other once per region instead of once per remote participant. For very large meetings, only active speakers' video is forwarded, and audio from only the few loudest speakers.
+
+### Security
+
+Media is always encrypted hop by hop (DTLS-SRTP), but an SFU necessarily decrypts packets to route them. For **end-to-end encryption**, clients additionally encrypt each frame's payload with keys the server never sees; the SFU still reads the RTP headers it needs for routing. The IETF standardised this approach as SFrame (RFC 9605). The trade-off: server-side features such as cloud recording and transcription need the plaintext and are disabled or moved to the client.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| An SFU crashes | Everyone in its meetings loses media | Clients reconnect via signalling; the room is re-placed on another SFU; state rebuilds from re-published streams |
+| A participant's network changes | Media stops for that person | ICE restart; the SFU holds their place for a grace period |
+| UDP blocked by a corporate firewall | No media path | TURN over TLS on port 443 |
+| Downlink congestion for one subscriber | Frozen or blocky video | Congestion control lowers the estimate; the SFU switches them to a lower layer or pauses video |
+| Huge meeting overloads one SFU | Packet loss for everyone | Cascade SFUs; forward only active speakers; cap thumbnails |
+| Signalling region down | New joins fail; existing calls continue | Media does not depend on signalling once connected; fail over signalling to another region |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the topology decision and its arithmetic: "Mesh costs each person n−1 uploads, an MCU costs the server a decode and encode per stream, so I use SFUs: one upload per person, tailored downloads, no decoding on the server." Then explain simulcast and per-subscriber layer selection, the join flow (signalling, SDP, ICE with STUN and TURN, DTLS-SRTP), and a latency budget around 150 ms. Interviewers listen for UDP over TCP and why, jitter buffers and loss concealment, room placement and cascading for global meetings, and what end-to-end encryption costs.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="In a 10-person meeting with 1.5 Mbps video, roughly how much must each participant upload in a full mesh?" options={["1.5 Mbps", "2.15 Mbps", "13.5 Mbps", "15 Mbps"]} answer={2}>
+
+In a mesh each participant sends a separate copy to each of the 9 others: 9 × 1.5 = 13.5 Mbps. With an SFU and three simulcast layers it is 0.15 + 0.5 + 1.5 = 2.15 Mbps regardless of meeting size.
+
+</MCQ>
+
+<MCQ q="A subscriber's bandwidth estimate drops sharply. What does the SFU do?" options={["Transcodes the speaker's video to a lower bitrate", "Switches that subscriber to lower simulcast layers, starting with the least important tiles, and pauses video if needed", "Asks every publisher to lower their bitrate for everyone", "Buffers packets until bandwidth recovers"]} answer={1}>
+
+An SFU does not decode or transcode; it chooses which existing layer to forward. Layer selection is per subscriber, so one person's poor connection does not lower quality for everyone else. Thumbnails drop first, and video pauses before audio is affected.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does real-time media use UDP rather than TCP?">
+
+TCP delivers bytes in order and retransmits losses, so one lost packet stalls everything behind it until the retransmission arrives, which is often too late to be useful. Over UDP the receiver plays what arrives, conceals or repairs what is missing, and requests retransmission only when there is time.
+
+</Question>
+
+<Question q="What are STUN and TURN for?">
+
+Both help with NAT traversal during ICE. STUN tells a client its public address and port as seen from outside its NAT, so that address can be offered as a candidate. TURN is a relay that forwards media when no direct path works, for example when UDP is blocked, at the cost of server bandwidth.
+
+</Question>
+
+<Question q="Why does a layer switch wait for a keyframe?">
+
+Video frames other than keyframes only describe changes from earlier frames of the same encoding. A receiver that switches to a new layer has none of that layer's earlier frames, so it can only start decoding at a keyframe. The SFU requests one from the publisher and switches when it arrives.
+
+</Question>
+
+<Question q="How do cascaded SFUs help a meeting with people on three continents?">
+
+Each participant connects to a nearby SFU, keeping their first and last network hops short. The SFUs exchange each publisher's stream once per region, instead of every remote participant pulling it across an ocean, which saves long-haul bandwidth and keeps latency low.
+
+</Question>
+
+<Question q="What does end-to-end encryption with SFrame cost?">
+
+The SFU can still route packets using RTP headers, but it can no longer see media. Server-side features that need the content, such as cloud recording, transcription or an MCU-style mix, stop working or must move to the clients.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- SFUs win at scale: one upload per participant, tailored downloads, no decoding on the server.
+- Simulcast plus per-subscriber layer selection adapts each viewer to their bandwidth and layout.
+- Joining: signalling for SDP, ICE with STUN and TURN for a path, DTLS for keys, SRTP for media.
+- Budget about 150 ms mouth to ear; servers near users, a small server hop, an adaptive jitter buffer.
+- Over UDP, conceal and repair losses; congestion control lowers bitrate before queues build.
+- Place rooms near participants, cascade SFUs for global or huge meetings, keep live state in memory.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [WebRTC for the Curious](https://webrtcforthecurious.com/): signalling, ICE, DTLS, SRTP and media, explained from first principles.
+- [RFC 8445: Interactive Connectivity Establishment (ICE)](https://www.rfc-editor.org/rfc/rfc8445): how two endpoints find a working path through NATs.
+- [RFC 7667: RTP Topologies](https://www.rfc-editor.org/rfc/rfc7667): mesh, mixers (MCU) and selective forwarding middleboxes (SFU), formally.
+- [RFC 8853: Using Simulcast in SDP and RTP Sessions](https://www.rfc-editor.org/rfc/rfc8853): how the `a=simulcast` line above works with RID-identified encodings.
+- [ITU-T G.114: One-way transmission time](https://www.itu.int/rec/T-REC-G.114): the source of the 150 ms guideline.
+
+</Reading>

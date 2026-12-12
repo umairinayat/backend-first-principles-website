@@ -1,0 +1,638 @@
+---
+title: "Distributed Web Crawler"
+kind: case
+number: 11
+level: medium
+module: cases-medium
+summary: "Fetch a billion pages a month without overloading any website: estimates, robots.txt, URL normalisation, a polite frontier of per-host queues and a next-fetch heap, URL and content deduplication, recrawl scheduling and crawler traps."
+---
+
+A crawler's loop fits in one line: take a URL, download the page, extract its links, add the new ones, repeat. Running that loop at hundreds of pages a second turns it into a design problem with an unusual main constraint: **other people's servers**. A crawler that is fast but impolite gets blocked, and one that is polite but naive spends its life waiting on a handful of large sites. The core of the design is the **URL frontier**, the data structure that decides what to fetch next while never hitting any host too often.
+
+<Outcomes>
+
+- Derive fetch rate, bandwidth, storage and seen-set size from a pages-per-month target.
+- Follow robots.txt as standardised in RFC 9309, including its error cases.
+- Normalise URLs so one page has one spelling, and deduplicate URLs and content.
+- Build a polite frontier: per-host queues plus a heap of hosts ordered by next allowed fetch.
+- Partition the crawl by host, schedule recrawls by change rate, and avoid crawler traps.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Start from seed URLs; download pages; extract links; repeat.
+- Store page content and metadata for an indexer.
+- Recrawl pages according to how often they change.
+- Prioritise: important pages first, and fresh pages for news sites.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Polite**: obey robots.txt, at most one request at a time per host, with a delay between requests.
+- Scale to a billion pages a month and tens of billions of known URLs.
+- No duplicate fetches of the same URL; few fetches of duplicate content.
+- Robust to slow servers, malformed HTML and endless generated URLs.
+
+</div>
+</Columns>
+
+Out of scope: indexing and ranking (see the [search engine case](/system-design/cases/search-engine/)), running JavaScript to render pages (a separate, far more expensive tier), and logging in to sites.
+
+## 2. Estimates
+
+Assumptions, rounded:
+
+```text title="Back of the envelope"
+Assume    1 B pages a month; 100 KB per page (HTML); 50 links per page
+          10 B URLs known; 1 request per second per host by default
+
+Fetches   1 B ÷ (30 × 86,400 s)               ≈ 400 pages /s
+Bandwidth 400 × 100 KB                        ≈ 40 MB/s ≈ 320 Mbit/s
+Storage   1 B × 100 KB                        ≈ 100 TB a month, raw (HTML compresses well)
+Links     400 × 50                            ≈ 20,000 extracted URLs /s, mostly seen before
+Hosts     400 pages/s at 1 per host per second → at least 400 hosts busy at all times
+Big site  1 M pages at 1 page/s               ≈ 11.6 days for one host
+Seen set  10 B URLs × 100 bytes               ≈ 1 TB as strings
+          10 B × 8-byte fingerprints          ≈ 80 GB
+          Bloom filter at 1% error            ≈ 12 GB
+```
+
+```chart bar scale=log unit="GB" title="Remembering 10 billion URLs"
+Full URL strings: 1000
+8-byte fingerprints: 80
+Bloom filter, 1% false positives: 12 {accent}
+```
+
+What the numbers say:
+
+1. **Fetching is easy; waiting is the problem.** 320 Mbit/s and 400 pages a second is a handful of machines with asynchronous I/O. The limit is politeness: to keep 400 fetches a second going, the crawler must always have hundreds of different hosts ready, and big sites take days however fast the crawler is.
+2. **Link extraction dominates the bookkeeping.** 20,000 new URLs a second must be normalised and checked against the seen set; most are duplicates and must be dropped cheaply.
+3. **The seen set must be compact and partitioned.** A trillion bytes of URL strings is too much to keep in memory; fingerprints or a Bloom filter, split across nodes by host, fit.
+
+## 3. API
+
+A crawler's interface is mostly the HTTP it speaks to other people's servers. Before anything else on a host, it fetches robots.txt:
+
+```wire http label="GET https://example.com/robots.txt" dir="server → crawler" title="robots.txt: the site's rules for crawlers"
+HTTP/1.1 200 OK  # 4xx: no rules, crawl allowed. 5xx or no answer: assume everything is disallowed
+Content-Type: text/plain  # Parsed line by line
+Cache-Control: max-age=86400  # RFC 9309: do not use a cached copy for more than 24 hours
+Content-Length: 63  # ^
+  # Empty line: headers end
+User-agent: *  # These rules apply to every crawler
+Disallow: /search  # Path prefixes the crawler must not fetch
+Disallow: /cart/  # ^
+Crawl-delay: 2  # Non-standard: not part of RFC 9309. Treat as a hint
+```
+
+Recrawls are conditional, so unchanged pages cost a header exchange instead of a full download:
+
+```wire http label="GET https://example.com/blog/post-17" dir="crawler → server" title="A polite, conditional recrawl"
+GET /blog/post-17 HTTP/1.1  # A page fetched before
+Host: example.com  # ^
+User-Agent: ExampleBot/1.0 (+https://crawler.example.net/about)  # Who we are and where to complain
+Accept-Encoding: gzip, br  # Compressed transfer: less bandwidth for both sides
+If-None-Match: "5e1f-9a3c"  # The ETag from the last fetch
+If-Modified-Since: Tue, 01 Dec 2026 08:00:00 GMT  # Unchanged? The answer is 304 Not Modified, no body
+```
+
+Internally, components talk through a few operations:
+
+| Operation | Called by | Purpose | Notes |
+| --- | --- | --- | --- |
+| `frontier.add(urls, priority)` | Link extractor, seeds | New URLs | Normalised, deduplicated, routed to the host's owner shard |
+| `frontier.next()` | Fetcher | A URL whose host may be fetched now | Or a wait time |
+| `fetch(url)` | Fetcher | robots check, DNS, HTTP | Timeouts; size limit; redirects become new URLs |
+| `store(page)` | Fetcher | Raw page to object storage | Keyed by URL fingerprint and fetch time |
+| `report(url, status, changed)` | Fetcher | Update URL metadata | Drives recrawl time and host back-off |
+
+## 4. Data model
+
+```sql title="crawl.sql (a wide-column or key-value store, partitioned by host)"
+CREATE TABLE urls (
+  host          text,
+  url_hash      bigint,                    -- 64-bit fingerprint of the normalised URL
+  url           text NOT NULL,
+  status        smallint,                  -- last HTTP status
+  etag          text,
+  last_modified timestamptz,
+  content_hash  bigint,                    -- SimHash of the text, for near-duplicates
+  fetched_at    timestamptz,
+  next_fetch    timestamptz NOT NULL,      -- when the recrawl scheduler should queue it again
+  interval_h    real NOT NULL,             -- adapts to how often the page changes
+  PRIMARY KEY (host, url_hash)
+);
+
+CREATE TABLE hosts (
+  host          text PRIMARY KEY,
+  robots        text,                      -- parsed rules, cached at most 24 hours
+  robots_at     timestamptz,
+  delay_ms      int NOT NULL DEFAULT 1000, -- between requests; raised on 429, 503 or slow answers
+  errors        int NOT NULL DEFAULT 0
+);
+```
+
+Pages themselves go to object storage, batched into large files (the WARC archive format is a common choice) rather than one object per page, with an index from `(url_hash, fetched_at)` to file and offset.
+
+Why partition by host: politeness is a per-host rule, robots.txt is per host, and most links point to the same host. If one node owns each host, it can enforce the delay with local state, keep that host's robots rules in memory, and check most new links against its own slice of the seen set. Links to other hosts are batched and forwarded to their owners.
+
+## 5. Architecture
+
+```arch title="Crawler: frontier shards own hosts; fetchers do the I/O"
+direction down
+seeds: Seeds + recrawl [worker] (scheduler)
+fr: Frontier × N [queue] (per-host queues, by host hash)
+fe: Fetchers × N [server] (async HTTP)
+dns: DNS cache [cache]
+ob: Page store [storage] (object storage)
+px: Parser [worker] (links, text, SimHash)
+meta: URL + host metadata [db]
+seeds -> fr {main}
+fr -> fe: next URL {main}
+fe -> dns
+fe -> ob: page {main}
+fe -> px: page {main}
+px -> fr: new links (normalised)
+px -> meta: hashes
+fe -> meta: status, ETag
+```
+
+The **frontier** is sharded by a hash of the host. Each shard holds the seen set and the per-host queues for its hosts and hands URLs to **fetchers** only when a host's delay has passed. Fetchers resolve names through a local **DNS cache** (DNS lookups are a classic crawler bottleneck), download with strict timeouts and size limits, and store raw pages. **Parsers** extract links, which go back to the frontier shard that owns each link's host, and compute content fingerprints for duplicate detection.
+
+<Viz kind="flow" spec={{"nodes":[["seed","Seed URLs",70,190,"client"],["fr","URL frontier",250,190,"queue"],["dns","DNS cache",250,60,"cache"],["f","Fetchers",440,190],["store","Page store (S3)",640,70,"db"],["ex","Link extractor",640,300],["seen","Seen URLs (Bloom)",440,330,"cache"]],"scenarios":[{"name":"Crawl loop","steps":[["seed","fr","add seeds","The frontier orders URLs by priority (PageRank, freshness)."],["fr","f","next URL (respecting host delay)","One queue per host ensures we never hammer a single site."],["f","dns","resolve","DNS is cached: lookups are a hidden bottleneck."],["f","store","save HTML","Check robots.txt first; store the raw page."],["f","ex","parse",""],["ex","seen","seen before?","Normalise URLs, then check the Bloom filter."],["seen","ex","new: 37 links","","ok"],["ex","fr","enqueue new links","The loop continues across thousands of fetchers.","ok"]]}]}} />
+
+### One fetch, step by step
+
+```sequence title="Fetch a page, then feed its links back"
+F: Frontier shard [queue]
+W: Fetcher [server]
+S: example.com [external]
+P: Parser [worker]
+W -> F: next()
+F --> W: /blog/post-17
+note over F: host free again in 1 s
+W -> S: GET /robots.txt (if stale)
+S --> W: 200, rules
+W -> S: GET /blog/post-17
+S --> W: 200, 84 KB {ok}
+W -> P: page
+P -> F: 51 links, normalised
+note over F: 49 seen, 2 new
+```
+
+## 6. The polite frontier
+
+This is the heart of the crawler. The frontier must answer "which URL next?" thousands of times a second, under two rules that pull in different directions: fetch important pages first, and never fetch from a host before its delay has passed.
+
+The design, which follows the Mercator crawler, separates the two concerns. **Priority queues** in front decide which URLs enter the system first. **Per-host queues** behind them enforce politeness: every URL waits in its host's first-in, first-out queue, and a **min-heap of hosts** keyed by "earliest time this host may be fetched again" tells fetchers which host is ready. Taking the next URL pops the heap's root, takes the first URL from that host's queue, and pushes the host back with time `now + delay` if it still has URLs. Both operations are `O(log hosts)`, and a host with an empty queue costs nothing.
+
+<Compare left="One global priority queue" right="Per-host queues + next-fetch heap (what we built)">
+<div>
+
+Pop the highest-priority URL; if its host was fetched too recently, put it back and try another.
+
+- Simple, and priority is exact.
+- Popular hosts own most of the top of the queue, so fetchers spin on URLs they cannot fetch yet.
+- Politeness is checked after the fact; under load it is easy to violate.
+
+</div>
+<div>
+
+URLs wait per host; a heap orders hosts by when each may next be fetched.
+
+- Politeness is structural: a host leaves the heap until its delay passes.
+- Fetchers never spin: the heap's root is ready, or the frontier says how long to wait.
+- Per-host delay is one number to raise on `429`, `503` or slow answers.
+- Priority applies when URLs are admitted, not perfectly across hosts: acceptable for a crawler.
+
+</div>
+</Compare>
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="frontier.js"
+// A tiny binary min-heap of [time, host], ordered by time, then host.
+class MinHeap {
+  a = [];
+  #lt = (x, y) => x[0] < y[0] || (x[0] === y[0] && x[1] < y[1]);
+  push(v) {
+    const a = this.a; a.push(v);
+    for (let i = a.length - 1, p; i > 0 && this.#lt(a[i], a[(p = (i - 1) >> 1)]); i = p) [a[i], a[p]] = [a[p], a[i]];
+  }
+  pop() {
+    const a = this.a, top = a[0], last = a.pop();
+    if (a.length) {
+      a[0] = last;
+      for (let i = 0; ;) {
+        const l = 2 * i + 1, r = l + 1; let m = i;
+        if (l < a.length && this.#lt(a[l], a[m])) m = l;
+        if (r < a.length && this.#lt(a[r], a[m])) m = r;
+        if (m === i) break;
+        [a[i], a[m]] = [a[m], a[i]]; i = m;
+      }
+    }
+    return top;
+  }
+  peek() { return this.a[0]; }
+}
+
+// One spelling per page: lower-case scheme and host (the URL parser does both),
+// drop the default port and the #fragment, resolve ./ and ../ (also the parser).
+export function normalize(href, base) {
+  let u;
+  try { u = new URL(href, base); } catch { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;   // mailto:, javascript:, …
+  u.hash = '';
+  return u.href;   // the WHATWG parser already removed :80 / :443 and made the path at least "/"
+}
+
+// The polite frontier: one FIFO queue per host, and a heap of hosts keyed by
+// the earliest time each may be fetched again. A host is in the heap only while it has work.
+export class Frontier {
+  seen = new Set();          // production: a sharded set or Bloom filter of URL fingerprints
+  queues = new Map();        // host -> URLs waiting
+  delay = new Map();         // host -> ms between requests (robots.txt, back-off)
+  nextAt = new Map();        // host -> earliest next fetch
+  ready = new MinHeap();     // [time, host]
+  constructor(defaultDelayMs = 1000) { this.defaultDelay = defaultDelayMs; }
+
+  add(href, base, now) {
+    const url = normalize(href, base);
+    if (!url || this.seen.has(url)) return null;          // invalid or already known
+    this.seen.add(url);
+    const host = new URL(url).host;
+    const q = this.queues.get(host) ?? [];
+    q.push(url);
+    this.queues.set(host, q);
+    if (q.length === 1) this.ready.push([Math.max(now, this.nextAt.get(host) ?? 0), host]);
+    return url;
+  }
+
+  // The next URL whose host may be fetched now, or how long to wait.
+  next(now) {
+    const top = this.ready.peek();
+    if (!top) return { done: true };
+    if (top[0] > now) return { waitMs: top[0] - now };
+    const [, host] = this.ready.pop();
+    const q = this.queues.get(host);
+    const url = q.shift();
+    const at = now + (this.delay.get(host) ?? this.defaultDelay);
+    this.nextAt.set(host, at);
+    if (q.length) this.ready.push([at, host]);           // more work: come back when allowed
+    else this.queues.delete(host);
+    return { url };
+  }
+}
+
+const f = new Frontier(1000);
+[
+  'https://Example.com/',                   // -> 'https://example.com/'
+  'https://example.com/about#team',         // -> 'https://example.com/about'
+  'HTTPS://EXAMPLE.com:443/about',          // -> null: the same page as the line above
+  'https://news.example.org/a/./b/../c',    // -> 'https://news.example.org/a/c'
+  '/contact',                               // -> 'https://example.com/contact'
+  'mailto:hello@example.com',               // -> null: not http(s)
+  'https://blog.example.net/',
+  'https://news.example.org/sport',
+].forEach((h) => f.add(h, 'https://example.com/', 0));
+f.delay.set('news.example.org', 5000);      // say robots.txt asked for 5 s
+for (let now = 0, r; !(r = f.next(now)).done; ) {
+  if (r.waitMs) now += r.waitMs;            // a real fetcher would sleep, or fetch for another shard
+  else console.log(now, r.url);
+}
+// 0 https://blog.example.net/
+// 0 https://example.com/
+// 0 https://news.example.org/a/c
+// 1000 https://example.com/about
+// 2000 https://example.com/contact
+// 5000 https://news.example.org/sport
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="frontier.py"
+import heapq
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 section 5.2.4: resolve "." and ".." segments."""
+    out: list[str] = []
+    segs = path.split("/")
+    for i, seg in enumerate(segs):
+        if seg == ".":
+            pass
+        elif seg == "..":
+            if len(out) > 1:
+                out.pop()
+        else:
+            out.append(seg)
+        if seg in (".", "..") and i == len(segs) - 1:
+            out.append("")                     # "/a/b/.." -> "/a/"
+    return "/".join(out) or "/"
+
+def normalize(href: str, base: str) -> str | None:
+    """One spelling per page: lower-case scheme and host, drop the default port
+    and the #fragment, resolve ./ and ../, and make an empty path "/"."""
+    try:
+        parts = urlsplit(urljoin(base, href.strip()))
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in DEFAULT_PORTS or not parts.hostname:
+        return None                            # mailto:, javascript:, ...
+    host = parts.hostname.lower()
+    if port is not None and port != DEFAULT_PORTS[scheme]:
+        host = f"{host}:{port}"
+    return urlunsplit((scheme, host, _remove_dot_segments(parts.path or "/"), parts.query, ""))
+
+class Frontier:
+    """The polite frontier: one FIFO queue per host, and a heap of hosts keyed by the
+    earliest time each may be fetched again. A host is in the heap only while it has work."""
+
+    def __init__(self, default_delay_ms: int = 1000):
+        self.default_delay = default_delay_ms
+        self.seen: set[str] = set()            # production: sharded set or Bloom filter
+        self.queues: dict[str, list[str]] = {} # host -> URLs waiting (a deque in production)
+        self.delay: dict[str, int] = {}        # host -> ms between requests
+        self.next_at: dict[str, int] = {}      # host -> earliest next fetch
+        self.ready: list[tuple[int, str]] = [] # heap of (time, host)
+
+    def add(self, href: str, base: str, now: int) -> str | None:
+        url = normalize(href, base)
+        if url is None or url in self.seen:
+            return None                        # invalid or already known
+        self.seen.add(url)
+        host = urlsplit(url).netloc
+        q = self.queues.setdefault(host, [])
+        q.append(url)
+        if len(q) == 1:
+            heapq.heappush(self.ready, (max(now, self.next_at.get(host, 0)), host))
+        return url
+
+    def next(self, now: int) -> dict:
+        """The next URL whose host may be fetched now, or how long to wait."""
+        if not self.ready:
+            return {"done": True}
+        at, host = self.ready[0]
+        if at > now:
+            return {"wait_ms": at - now}
+        heapq.heappop(self.ready)
+        q = self.queues[host]
+        url = q.pop(0)
+        at = now + self.delay.get(host, self.default_delay)
+        self.next_at[host] = at
+        if q:
+            heapq.heappush(self.ready, (at, host))   # more work: come back when allowed
+        else:
+            del self.queues[host]
+        return {"url": url}
+
+# Same inputs as the Node.js tab; same fetch order:
+# 0 https://blog.example.net/, 0 https://example.com/, 0 https://news.example.org/a/c,
+# 1000 https://example.com/about, 2000 https://example.com/contact, 5000 https://news.example.org/sport
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="frontier.go"
+package crawler
+
+import (
+	"container/heap"
+	"net/url"
+	"strings"
+	"time"
+)
+
+var defaultPorts = map[string]string{"http": "80", "https": "443"}
+
+// Normalize gives one spelling per page: lower-case scheme and host, no default
+// port, no #fragment, ./ and ../ resolved, and "/" for an empty path. nil if not http(s).
+func Normalize(href string, base *url.URL) *url.URL {
+	ref, err := url.Parse(strings.TrimSpace(href))
+	if err != nil {
+		return nil
+	}
+	u := base.ResolveReference(ref) // resolves ./ and ../; url.Parse lower-cases the scheme
+	def, ok := defaultPorts[u.Scheme]
+	if !ok || u.Hostname() == "" {
+		return nil // mailto:, javascript:, ...
+	}
+	u.Host = strings.TrimSuffix(strings.ToLower(u.Host), ":"+def)
+	u.Fragment, u.RawFragment, u.User = "", "", nil
+	if u.Path == "" {
+		u.Path, u.RawPath = "/", ""
+	}
+	return u
+}
+
+type hostAt struct {
+	at   time.Time
+	host string
+}
+
+// readyHeap orders hosts by the earliest time each may be fetched, then by name.
+type readyHeap []hostAt
+
+func (h readyHeap) Len() int { return len(h) }
+func (h readyHeap) Less(i, j int) bool {
+	if !h[i].at.Equal(h[j].at) {
+		return h[i].at.Before(h[j].at)
+	}
+	return h[i].host < h[j].host
+}
+func (h readyHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *readyHeap) Push(x any)   { *h = append(*h, x.(hostAt)) }
+func (h *readyHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+type Frontier struct {
+	DefaultDelay time.Duration
+	Delay        map[string]time.Duration // per host: robots.txt, back-off
+	seen         map[string]bool          // production: sharded set or Bloom filter
+	queues       map[string][]string
+	nextAt       map[string]time.Time
+	ready        readyHeap
+}
+
+func NewFrontier(defaultDelay time.Duration) *Frontier {
+	return &Frontier{DefaultDelay: defaultDelay, Delay: map[string]time.Duration{},
+		seen: map[string]bool{}, queues: map[string][]string{}, nextAt: map[string]time.Time{}}
+}
+
+// Add normalises href and queues it under its host unless it was seen before.
+func (f *Frontier) Add(href string, base *url.URL, now time.Time) (string, bool) {
+	u := Normalize(href, base)
+	if u == nil || f.seen[u.String()] {
+		return "", false
+	}
+	s := u.String()
+	f.seen[s] = true
+	f.queues[u.Host] = append(f.queues[u.Host], s)
+	if len(f.queues[u.Host]) == 1 {
+		at := now
+		if t, ok := f.nextAt[u.Host]; ok && t.After(now) {
+			at = t
+		}
+		heap.Push(&f.ready, hostAt{at, u.Host})
+	}
+	return s, true
+}
+
+// Next returns a URL whose host may be fetched now. Otherwise ok is false and
+// wait says how long until one is ready (0 when the frontier is empty).
+func (f *Frontier) Next(now time.Time) (u string, wait time.Duration, ok bool) {
+	if f.ready.Len() == 0 {
+		return "", 0, false
+	}
+	if top := f.ready[0]; top.at.After(now) {
+		return "", top.at.Sub(now), false
+	}
+	host := heap.Pop(&f.ready).(hostAt).host
+	q := f.queues[host]
+	u, q = q[0], q[1:]
+	delay, found := f.Delay[host]
+	if !found {
+		delay = f.DefaultDelay
+	}
+	at := now.Add(delay)
+	f.nextAt[host] = at
+	if len(q) > 0 {
+		f.queues[host] = q
+		heap.Push(&f.ready, hostAt{at, host}) // more work: come back when allowed
+	} else {
+		delete(f.queues, host)
+	}
+	return u, 0, true
+}
+```
+
+</Tab>
+</Tabs>
+
+Normalisation matters as much as the heap. `https://Example.com/about#team` and `HTTPS://EXAMPLE.com:443/about` are the same page; without normalisation the crawler would fetch it twice and store two copies. The code applies the safe rules from RFC 3986 (case of scheme and host, default ports, dot segments) and drops the fragment, which never reaches the server. Other rewrites, such as sorting query parameters or removing `utm_` tracking parameters, are heuristics that are usually right and occasionally merge different pages; apply them per site, deliberately.
+
+## 7. Deep dives
+
+### Duplicates: URLs and content
+
+The seen set catches the same URL twice. A Bloom filter is the compact choice: 12 GB for 10 billion URLs at 1% errors, and an error only means a never-seen URL is skipped, never that one is fetched twice. Different URLs often serve the same content too (mirrors, `?ref=` variants, printer-friendly pages). An exact hash of the body catches identical copies; **SimHash** catches near-duplicates: similar texts produce fingerprints that differ in only a few bits, so comparing fingerprints by Hamming distance finds pages that differ only in a date or an advert. Google described this approach for web crawling in a 2007 paper (linked below).
+
+### Recrawl scheduling
+
+Pages change at very different rates: a news front page every few minutes, an old documentation page almost never. Keep an interval per URL and adapt it: if a recrawl finds the page unchanged (a `304`, or the same content hash), lengthen the interval, for example by half again; if it changed, shorten it. A scheduler scans `next_fetch` per host shard and re-admits due URLs to the frontier with a priority based on importance and staleness. Conditional requests make the unchanged case cheap for both sides.
+
+### Crawler traps
+
+Some sites generate URLs without end: calendars with a "next month" link forever, session IDs in every link, faceted search with every combination of filters, or relative links that nest paths deeper on every hop. Defences: cap URL length and path depth, cap pages per host per crawl cycle, detect repeating path segments (`/a/b/a/b/a/b/`), strip known session parameters, and lower the priority of hosts whose new URLs keep producing duplicate content.
+
+### Being a good citizen
+
+Identify the crawler in `User-Agent` with a page that explains it and how to contact the operator. Follow robots.txt as RFC 9309 specifies: a `4xx` for robots.txt means no restrictions, but a `5xx` or no answer means **assume everything is disallowed**, and cached rules should not be used for more than 24 hours. Back off on `429` and `503` (honour `Retry-After`), and slow down for hosts whose responses get slower. Spread load across many hosts rather than going faster on few.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A host's server struggles | Slow responses, `5xx`, `429` | Raise that host's delay; honour `Retry-After`; pause the host after repeated errors |
+| robots.txt unreachable (`5xx`) | Unknown rules | Treat the whole host as disallowed; retry later |
+| DNS resolver overloaded | Fetchers stall | Local caching resolvers; respect TTLs; batch lookups per host |
+| A frontier shard dies | Its hosts stop | Rebuild from the URL table and the log of added links; reassign by consistent hashing |
+| Crawler trap | Millions of junk URLs from one site | Length, depth and per-host caps; repeating-pattern detection |
+| Huge or binary response | Wasted bandwidth, parser crashes | Check `Content-Type` and `Content-Length`; cap bytes read; time limits |
+| One big site dominates | The crawl takes weeks | Politeness is per host by design: prioritise its important pages first |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Size it first: 400 pages a second, 320 Mbit/s, 100 TB a month, 10 billion known URLs. Then say why the hard part is politeness: "The frontier keeps a FIFO queue per host and a min-heap of hosts keyed by when each may next be fetched; a host re-enters the heap only after its delay. The frontier is sharded by host, so politeness, robots rules and most deduplication are local." Add URL normalisation, a Bloom filter for seen URLs, SimHash for near-duplicate content, adaptive recrawl intervals and trap defences. Interviewers listen for per-host politeness as a data structure, not as a sleep in the fetcher.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why is the URL frontier partitioned by host rather than by URL hash?" options={["URL hashes are not evenly distributed", "Politeness, robots.txt rules and most links are per host, so one owner per host keeps them local and consistent", "Hosts sort alphabetically", "It makes Bloom filters smaller"]} answer={1}>
+
+Partitioning by URL hash would spread one host's URLs over every shard, and they would have to coordinate to avoid fetching the host too often. With one owner per host, the delay, the robots rules and the host's slice of the seen set are all local state.
+
+</MCQ>
+
+<MCQ q="A crawler requests robots.txt and gets 503 Service Unavailable. What does RFC 9309 say to do?" options={["Crawl everything: there are no rules", "Assume the whole site is disallowed for now", "Use Crawl-delay: 10", "Ignore robots.txt from then on"]} answer={1}>
+
+A server error means the rules are unknown, so the crawler must assume complete disallow (a long outage, such as 30 days, may be treated differently). A 4xx response, by contrast, means there is no robots.txt to follow.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the fetch rate and monthly storage for a billion pages a month.">
+
+1 B ÷ (30 × 86,400 s) ≈ 400 pages a second. At 100 KB each, 40 MB/s (about 320 Mbit/s) and about 100 TB a month of raw HTML, before compression.
+
+</Question>
+
+<Question q="Why can a crawler not finish a large site quickly, however many machines it has?">
+
+Politeness limits each host to about one request at a time with a delay. A million-page site at one page a second takes about 11.6 days. More machines help only by crawling more hosts in parallel, so the crawl prioritises each site's important pages.
+
+</Question>
+
+<Question q="What does a Bloom filter's false positive mean for the seen-URL set?">
+
+A URL never fetched is reported as seen and skipped. That costs a little coverage but never a duplicate fetch, because a Bloom filter has no false negatives. At 1%, 10 billion URLs need about 12 GB.
+
+</Question>
+
+<Question q="Give three normalisations that make two spellings of a URL one.">
+
+Lower-case the scheme and host; remove the default port (`:80` for http, `:443` for https); resolve `./` and `../` segments; drop the `#fragment`; make an empty path `/`. These are safe per RFC 3986. Sorting query parameters is a heuristic, not a rule.
+
+</Question>
+
+<Question q="How does the crawler decide when to recrawl a page?">
+
+Each URL has an interval that adapts: unchanged on recrawl (a 304 or the same content hash) lengthens it, changed shortens it. A scheduler re-admits due URLs to the frontier, and conditional requests make unchanged pages cheap.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- The frontier is the crawler: per-host FIFO queues plus a min-heap of hosts by next allowed fetch time.
+- Shard by host so politeness, robots rules and most deduplication are local.
+- Follow RFC 9309: 4xx means no rules, 5xx means disallow all, cache rules at most 24 hours.
+- Normalise URLs before deduplicating; use a Bloom filter or fingerprints for the seen set.
+- Exact hashes catch identical pages, SimHash catches near-duplicates.
+- Adapt recrawl intervals to change rates, use conditional requests, and cap everything that could be a trap.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [RFC 9309: Robots Exclusion Protocol](https://www.rfc-editor.org/rfc/rfc9309): the standard, including error handling and caching.
+- [RFC 3986, section 6: Normalization and comparison](https://www.rfc-editor.org/rfc/rfc3986#section-6): which URL rewrites are safe.
+- [Manku, Jain and Das Sarma: Detecting near-duplicates for web crawling](https://research.google/pubs/detecting-near-duplicates-for-web-crawling/): SimHash at web scale.
+- [Google: How Google interprets the robots.txt specification](https://developers.google.com/search/docs/crawling-indexing/robots/robots_txt): one large crawler's reading of the rules (it ignores `crawl-delay`, for example).
+- [Bloom filters](/system-design/data/#bloom-filters) and [consistent hashing](/system-design/data/#consistent-hashing), in this course.
+
+</Reading>

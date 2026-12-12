@@ -1,0 +1,453 @@
+---
+title: "Scaling from Zero to Millions of Users"
+kind: case
+number: 2
+level: easy
+module: cases-easy
+summary: "How one server grows into a fleet, one measured bottleneck at a time: separate database, stateless app servers, cache and CDN, read replicas and replication lag, queues, then sharding. The numbers, the order and the traps, after the classic in the System Design Primer."
+---
+
+Almost every system in this course started as one process on one machine. This case is the story of how that machine becomes a fleet, and it is the most useful case to know by heart because interviewers use it to check judgement rather than knowledge: do you add a component because a measurement demands it, or because big companies have one? Each stage below starts from a symptom, makes one change, and names what that change costs. The arithmetic matters too. Ten million users sounds enormous and is, in requests per second, surprisingly modest; the hard parts are elsewhere.
+
+<Outcomes>
+
+- Turn "10 million users" into requests and queries per second, and see where the pressure really is.
+- Order the classic changes (separate database, load balancer, cache, CDN, replicas, queues, shards) by the symptom each one fixes.
+- Explain why stateless app servers are the step that unlocks everything after it.
+- Read through a cache and replicas without serving users their own stale data.
+- Recognise which changes are cheap and reversible, and which (sharding, multi-region) are not.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- A typical web app: sign up, log in, post text and images, read a feed.
+- The public API stays the same throughout: clients never notice the internals changing.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Grow from 1 to 10 million registered users without a rewrite.
+- Availability rises with the business: one box is fine for a prototype, not for a company.
+- p95 page time stays under a few hundred milliseconds.
+- Add a component only when a measured bottleneck demands it.
+
+</div>
+</Columns>
+
+Out of scope: the product itself. The same path applies to a shop, a forum or a SaaS dashboard.
+
+## 2. Estimates
+
+Assumptions: **10% of registered users are active on a given day, each making about 100 requests** (page loads plus the API calls behind them); the busiest hour runs at **3× the average**; each request runs about **5 database queries**.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Users      Daily active   Requests a day   Average /s   Peak /s   DB queries /s at peak
+1,000          100            10,000          0.1         0.3          2
+10,000       1,000           100,000          1.2         3.5         17
+100,000     10,000         1,000,000         12          35          170
+1,000,000  100,000        10,000,000        120         350        1,700
+10,000,000   1 M         100,000,000      1,160       3,500       17,000
+
+Data at 10 M users: rows (1 KB profile + 100 posts × 1 KB)  ≈ 1 TB
+                    images (10 per user × 200 KB)            ≈ 20 TB
+```
+
+What this table says, and it surprises people:
+
+1. **Request rates stay modest.** 3,500 requests per second at peak is a handful of app servers. Throughput alone never forces exotic architecture at this scale.
+2. **The database feels it first.** 17,000 queries per second on one primary is where pain starts: that is the number the cache and the replicas exist to shrink.
+3. **Bytes outgrow rows.** 20 TB of images do not belong on database disks or app servers. They go to object storage behind a CDN early, because that move is cheap and makes the app servers disposable.
+4. **The real drivers are availability and change.** A single machine is a single point of failure, and a team of thirty cannot deploy safely to one box. Much of the "scaling" below is about redundancy, not speed.
+
+## 3. API
+
+The API is the stable contract while everything behind it changes. One request shows the detail that matters most in this story: the client sends only a session **ID**; where the session lives is the server's business, and moving it is what makes the servers interchangeable.
+
+```wire http label="GET https://app.example.com/v1/feed?limit=20" dir="browser → load balancer → any app server" title="A feed request: any server can answer it"
+GET /v1/feed?limit=20 HTTP/1.1  # Same request at every stage
+Host: app.example.com  # DNS points at the load balancer, not a server
+Cookie: sid=9f2c4e1ab07d3355  # Only an ID: the session lives in Redis from stage 3
+Accept: application/json  # Ask for JSON
+```
+
+```wire http label="Response" dir="app server → browser" title="200 OK: personal, so never cached by shared caches"
+HTTP/1.1 200 OK  # Built from cache hits and replica reads
+Cache-Control: private, no-store  # A feed is per-user: no CDN, no proxy
+Content-Type: application/json  # How to read the body
+Content-Length: 78  # ^
+  # Empty line: headers end
+{"items":[{"id":"p_981","author":"u_42","text":"Shipped it."}],"next":"c_9f2"}  # Exactly 78 bytes; a cursor, not a page number
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/users` | Sign up | `201` | `409` email taken |
+| `POST /v1/sessions` | Log in, sets the `sid` cookie | `201` | `401`, `429` |
+| `GET /v1/feed?cursor=` | Read the feed | `200` | `401` |
+| `POST /v1/posts` | Create a post | `201` | `400`, `413` |
+| `POST /v1/uploads` | Get a presigned URL to upload an image straight to object storage | `201` | `413` |
+| `GET /healthz` | Load balancer health check: "can this server serve traffic?" | `200` | `503` while draining |
+
+Two endpoints exist only because of scaling: `/healthz`, so the load balancer can stop sending traffic to a sick server, and `/v1/uploads`, so image bytes never pass through app servers at all.
+
+## 4. Data model
+
+The tables barely change across the stages; **where** each kind of data lives is what changes.
+
+```sql title="schema.sql (Postgres)"
+CREATE TABLE users (
+  id          bigint      PRIMARY KEY,           -- later: the shard key
+  email       citext      NOT NULL UNIQUE,
+  name        text        NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE posts (
+  id          bigint      PRIMARY KEY,
+  author_id   bigint      NOT NULL REFERENCES users,
+  body        text        NOT NULL,
+  image_key   text,                              -- object storage key, never the bytes
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+-- "Posts by this author, newest first": the feed's main query.
+CREATE INDEX posts_author_time ON posts (author_id, created_at DESC);
+```
+
+| Data | Stage 1 | From stage 3–4 | Why it moves |
+| --- | --- | --- | --- |
+| Sessions | App server memory | Redis, `sess:{id}` with a TTL | Any server must recognise any user |
+| Uploaded images | App server disk | Object storage + CDN | Servers become disposable; bytes are cheap there |
+| Hot rows (users, posts) | Postgres only | Redis cache in front | Cuts database reads by an order of magnitude |
+| Reads in general | Primary | Read replicas | Spreads read load; the primary keeps the writes |
+| Slow work (email, thumbnails) | Inside the request | Queue + workers | Requests stop waiting for it |
+
+When sharding finally comes, `users.id` is the natural key: almost every query is "this user's data", so one user's rows living together on one shard keeps those queries on one machine.
+
+## 5. Architecture
+
+Here is where the story ends at around 10 million users, and the simulation below walks through how it got there.
+
+```arch title="Around 10 million users: stateless servers, shared state in purpose-built stores"
+direction down
+user: Users [browser]
+cdn: CDN [cdn] (images, JS, CSS)
+lb: Load balancer [lb] (TLS, health checks)
+app: App servers × N [server] (stateless, autoscaled)
+redis: Redis [cache] (sessions, hot rows)
+db: Postgres primary [db] (writes)
+rep: Read replicas [db] (reads)
+q: Queue [queue]
+work: Workers × N [worker] (email, thumbnails)
+s3: Object storage [storage] (uploads)
+user -> cdn: static files
+user -> lb {main}
+lb -> app {main}
+app -> redis: 1. cache
+app -> rep: 2. on a miss
+app -> db: writes
+db ~> rep: replication
+app ~> q: jobs
+q -> work
+work -> s3
+cdn -> s3: origin
+```
+
+<Viz kind="flow" spec={{"nodes":[["u","Users",70,190,"client"],["cdn","CDN",220,70,"cdn"],["lb","Load balancer",220,190,"lb"],["a1","App 1",400,120],["a2","App 2",400,260],["cache","Redis",580,60,"cache"],["db","Primary DB",580,190,"db"],["rep","Read replica",580,320,"db"],["q","Queue + workers",760,190,"queue"]],"scenarios":[{"name":"1. One server","steps":[["u","a1","everything","App and database on one machine. Simple, cheap, and a single point of failure."],["a1","db","queries","First step: move the database to its own machine so each can be sized separately."],["!","a1","hot","Traffic grows: CPU is maxed."]]},{"name":"2. Scale out","steps":[["u","lb","requests","Add a load balancer."],["lb","a1","","Stateless app servers: sessions moved to Redis."],["lb","a2","",""],["a2","cache","session / hot data","Cache hot reads.","async"],["a1","db","writes","","ok"]]},{"name":"3. Read scaling","steps":[["u","cdn","images, JS, CSS","Static files to object storage behind a CDN."],["a1","cache","cache-aside","Most reads served from cache."],["a2","rep","reads","Remaining reads go to replicas."],["a1","db","writes only","The primary now handles writes.","ok"]]},{"name":"4. Async + beyond","steps":[["a1","q","send email, resize image","Slow work moves to queues and workers.","async"],["!","db","hot","Writes outgrow one primary."],["!","db","ok","Shard by user ID, or federate by feature; add a second region with DNS routing."],["u","lb","requests","Add observability and autoscaling at every stage.","ok"]]}]}} />
+
+### A read, step by step
+
+```sequence title="One profile read at stage 4: Redis first, a replica on a miss"
+B: Browser [browser]
+A: App server [server]
+R: Redis [cache]
+D: Replica [db] (Postgres)
+B -> A: GET /v1/users/42
+    Cookie: sid=9f2c…
+A -> R: GET session, user
+alt cache hit
+R --> A: session + user {ok}
+else cache miss
+R --> A: session, (nil)
+A -> D: SELECT user 42
+D --> A: one row
+A ~> R: SET … EX 300
+end
+A --> B: 200 OK {ok}
+```
+
+## 6. The stages, one bottleneck at a time
+
+| Stage | Symptom that triggers it | Change | What it costs |
+| --- | --- | --- | --- |
+| 1 | (none: you are launching) | One server runs the app and the database | A single point of failure |
+| 2 | App and database fight for CPU and memory | Database on its own machine; scale each up | One network hop per query |
+| 3 | One app server is saturated or a deploy means downtime | Load balancer + several **stateless** app servers | Sessions and uploads must move out first |
+| 4 | Database reads dominate; pages slow under load | Cache (Redis) for hot rows; CDN for static files | Invalidation, a new failure mode |
+| 5 | Reads still too high for one primary | Read replicas | Replication lag: stale reads |
+| 6 | Requests wait on email, image resizing, exports | Queue + workers | Asynchronous failure handling, retries |
+| 7 | Writes or data size exceed one primary | Split by feature, then shard by user ID | Cross-shard queries, resharding, operational load |
+| 8 | Users far away are slow, or one region must not be a single point of failure | Second region, DNS-based routing | Data replication across regions, conflicts |
+
+Two rules sit above the table. **Measure first**: each change answers a metric (CPU, connection count, cache hit rate, replica lag, queue depth), so put monitoring in at stage 1. And **scale up before you scale out** while you can: a bigger database machine is one maintenance window, while sharding is months of work that never fully ends.
+
+### Stage 3 is the turning point
+
+A load balancer in front of two servers does nothing useful if a user's session lives in one server's memory: the next request lands on the other server and the user is logged out. Sticky sessions (pin a user to a server) hide the problem but make every server special again, so a crash or a deploy still logs people out. The real fix is to make app servers **stateless**: sessions go to Redis, uploads go to object storage, and the server keeps nothing a user would miss. Once any server can answer any request, you can add servers, replace them, autoscale them and deploy them one at a time with no downtime. Every later stage assumes this one.
+
+### Stages 4 and 5: caches, replicas, and stale reads
+
+A cache and read replicas both serve reads from a copy, and copies can be behind. The trap is concrete: a user edits their name, the page reloads, and the old name appears, because the reload missed the cache and read a replica that had not yet received the update. Worse, that stale row is now **written into the cache** and served to everyone for the cache's TTL.
+
+The fix below is small. Writes go to the primary, set a short "recently written" marker, then delete the cached copy. Reads check the marker on a cache miss and go to the primary while it exists, so nobody refills the cache from a lagging replica.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="users.js"
+const TTL = 300;        // seconds a cached user lives
+const LAG_GUARD = 5;    // seconds; must exceed normal replica lag (alert if lag gets close)
+
+// Cache-aside read: Redis first, then a replica, or the primary if the row changed moments ago.
+export async function getUser(id, { redis, primary, replica }) {
+  const cached = await redis.get(`user:${id}`);
+  if (cached) return JSON.parse(cached);
+  const justWritten = await redis.exists(`user:${id}:recent`);
+  const db = justWritten ? primary : replica;              // a replica may not have the write yet
+  const user = await db.findUser(id);
+  if (user) await redis.set(`user:${id}`, JSON.stringify(user), 'EX', TTL);
+  return user;
+}
+
+export async function updateUser(id, changes, { redis, primary }) {
+  await primary.updateUser(id, changes);
+  await redis.set(`user:${id}:recent`, '1', 'EX', LAG_GUARD);  // first: readers now go to the primary
+  await redis.del(`user:${id}`);   // delete, not overwrite: racing writers cannot leave an old value
+}
+
+// getUser → replica read; again → cache hit; updateUser(42, { name: 'Ada L.' });
+// getUser → primary read, 'Ada L.' (the replica still says 'Ada'); 6 s later a miss → replica again
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="users.py"
+import json
+
+TTL = 300        # seconds a cached user lives
+LAG_GUARD = 5    # seconds; must exceed normal replica lag (alert if lag gets close)
+
+def get_user(user_id: int, r, primary, replica):
+    """Cache-aside read: Redis, then a replica, or the primary if the row changed moments ago."""
+    cached = r.get(f"user:{user_id}")
+    if cached:
+        return json.loads(cached)
+    just_written = r.exists(f"user:{user_id}:recent")
+    db = primary if just_written else replica          # a replica may not have the write yet
+    user = db.find_user(user_id)
+    if user:
+        r.set(f"user:{user_id}", json.dumps(user), ex=TTL)
+    return user
+
+def update_user(user_id: int, changes: dict, r, primary):
+    primary.update_user(user_id, changes)
+    r.set(f"user:{user_id}:recent", "1", ex=LAG_GUARD)   # first: readers now go to the primary
+    r.delete(f"user:{user_id}")       # delete, not overwrite: racing writers cannot leave an old value
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="users.go"
+package users
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+const (
+	ttl      = 300 * time.Second
+	lagGuard = 5 * time.Second // must exceed normal replica lag
+)
+
+type User struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+type DB interface {
+	FindUser(ctx context.Context, id int64) (*User, error) // nil, nil if absent
+}
+
+type Primary interface {
+	DB
+	UpdateUser(ctx context.Context, id int64, changes map[string]any) error
+}
+
+// GetUser: cache-aside read; the primary serves misses for keys written moments ago.
+func GetUser(ctx context.Context, rdb *redis.Client, primary, replica DB, id int64) (*User, error) {
+	key := fmt.Sprintf("user:%d", id)
+	if s, err := rdb.Get(ctx, key).Result(); err == nil {
+		var u User
+		if json.Unmarshal([]byte(s), &u) == nil {
+			return &u, nil
+		}
+	} // a miss, or Redis unavailable: fall through to the database
+	db := replica
+	if n, _ := rdb.Exists(ctx, key+":recent").Result(); n > 0 {
+		db = primary // a replica may not have the write yet
+	}
+	u, err := db.FindUser(ctx, id)
+	if err != nil || u == nil {
+		return u, err
+	}
+	if b, err := json.Marshal(u); err == nil {
+		rdb.Set(ctx, key, b, ttl) // best effort: a failed cache write is not a failed read
+	}
+	return u, nil
+}
+
+func UpdateUser(ctx context.Context, rdb *redis.Client, primary Primary, id int64, changes map[string]any) error {
+	if err := primary.UpdateUser(ctx, id, changes); err != nil {
+		return err
+	}
+	key := fmt.Sprintf("user:%d", id)
+	if err := rdb.Set(ctx, key+":recent", "1", lagGuard).Err(); err != nil {
+		return err
+	}
+	return rdb.Del(ctx, key).Err() // delete, not overwrite
+}
+```
+
+</Tab>
+</Tabs>
+
+A narrow race remains: a read that fetched the old row just **before** the write can still store it in the cache just **after** the delete. The TTL bounds how long that lasts, which is why cached entries always get one. Replica lag itself must be monitored, with an alert well below the guard window.
+
+### Stage 6: get slow work out of the request
+
+Sending a welcome email or resizing a photo inside the request makes the user wait for someone else's server. Put a job on a queue, answer immediately, and let workers do it. Workers scale independently, a slow email provider no longer slows sign-ups, and failed jobs retry. The new obligations: jobs must be idempotent (they will sometimes run twice), and a growing queue is now a metric to alert on.
+
+### Stage 7: the expensive one
+
+When one primary can no longer take the writes or hold the data, there are two ways to split it:
+
+<Compare left="Split by feature (federation)" right="Shard by user ID">
+<div>
+
+- Users, posts and messages move to separate databases.
+- Simple, often enough for a long time, and each team owns its database.
+- Joins across features become application code; one feature can still outgrow its database.
+
+</div>
+<div>
+
+- Every table is split by `user_id`; a directory or a hash maps users to shards.
+- Scales writes and storage almost linearly.
+- Queries across users (search, "everyone's top posts") need fan-out or a separate index; resharding and hot users are ongoing work.
+
+</div>
+</Compare>
+
+Do everything else first: bigger hardware, query and index tuning, caching, replicas, archiving old data, splitting by feature. Many products never need to shard at all.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| The one server dies (stage 1–2) | Total outage | Backups at least; stage 3 removes the single app server |
+| An app server crashes (stage 3+) | Nothing visible | Health checks take it out; stateless, so no sessions lost |
+| Sticky sessions used instead of stateless servers | Deploys and crashes log users out | Sessions in Redis |
+| Redis cache lost | Every read hits the database at once | Size the database to survive a cold cache briefly; warm hot keys; replicas for Redis |
+| Replica lag spikes | Users see their own edits disappear | Lag guard to the primary; alert on lag |
+| Queue backs up | Emails and thumbnails late | Autoscale workers on queue depth; idempotent jobs |
+| One shard holds a celebrity user | That shard runs hot | Split hot users out; cache their reads aggressively |
+| Region outage | Everything down for its users | Second region with DNS failover, practised before it is needed |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with numbers: "10 million users is about 3,500 requests a second at peak, maybe 17,000 queries a second, so the database is the pressure point, not the app tier." Then walk the stages as symptom, change, cost, and make the stateless step explicit: sessions to Redis, files to object storage, health checks on the load balancer. Mention replication lag and how you would keep users from seeing stale versions of their own writes. Say "I would scale up and add replicas long before sharding", and say why.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="You add a load balancer and a second app server, and users start getting logged out at random. What is the most likely cause?" options={["The load balancer is dropping cookies", "Sessions are stored in each app server's memory, so the other server does not recognise them", "The database cannot handle two connections", "TLS terminates at the load balancer"]} answer={1}>
+
+Each request can land on either server, and an in-memory session exists only on the server that created it. Sticky sessions would hide this, but the real fix is to make servers stateless by moving sessions to a shared store such as Redis.
+
+</MCQ>
+
+<MCQ q="After adding read replicas, users report that edits to their profile &quot;don't save&quot; until they refresh a few seconds later. What is happening?" options={["The primary is losing writes", "Reads go to a replica that has not received the write yet (replication lag)", "The CDN is caching the profile page", "The cache TTL is too long"]} answer={1}>
+
+The write succeeded on the primary, but the next read went to a replica that was a moment behind. Route reads to the primary for a few seconds after a user's own write (read-your-writes), and make sure the cache is not refilled from the lagging replica in that window.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Turn &quot;10 million registered users&quot; into peak requests and queries per second, stating your assumptions.">
+
+Assume 10% are active daily (1 M), 100 requests each (100 M a day ≈ 1,160 per second), a 3× peak (≈ 3,500 per second), and 5 queries per request (≈ 17,000 queries per second). App servers handle that easily; one database primary does not, which is what caches and replicas are for.
+
+</Question>
+
+<Question q="Why is making app servers stateless the step that unlocks the later stages?">
+
+Once no server holds anything a user would miss (sessions, uploaded files), any server can answer any request. That allows load balancing, autoscaling, replacing failed servers and rolling deploys without downtime. Every later stage adds servers freely and depends on it.
+
+</Question>
+
+<Question q="Why delete a cache entry after a write instead of setting it to the new value?">
+
+With two concurrent writers, each setting the cache after its own commit, the older value can land last and stay cached. Deleting forces the next read to load the current row. (A short TTL bounds the remaining race where a read that started before the write refills the old value.)
+
+</Question>
+
+<Question q="What should you try before sharding the database?">
+
+Scaling the machine up, tuning queries and indexes, caching hot reads, adding read replicas, moving slow work to queues, archiving old rows, and splitting by feature. Sharding brings cross-shard queries and resharding forever, so it should answer a measured write or size limit.
+
+</Question>
+
+<Question q="Image uploads go through the app servers to local disk. What two problems does this cause at stage 3, and what is the fix?">
+
+The image exists on only one server, so other servers cannot serve it, and that server is no longer disposable. Uploads also hold app server connections for the whole transfer. Upload straight to object storage with a presigned URL and serve images through the CDN.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Even 10 million users is a few thousand requests per second; the database and availability are the real pressures.
+- Each stage answers a measured symptom: separate DB, stateless servers behind a load balancer, cache and CDN, replicas, queues, then shards.
+- Stateless app servers (sessions in Redis, files in object storage) unlock everything after them.
+- Replicas and caches serve copies: protect users from their own stale writes.
+- Scale up and split by feature before sharding; sharding is the expensive, hard-to-reverse step.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [The System Design Primer](https://github.com/donnemartin/system-design-primer): the classic walkthrough this case follows, including scaling a web service on AWS step by step.
+- [The Twelve-Factor App: processes](https://12factor.net/processes): why processes should be stateless and share nothing.
+- [PostgreSQL: hot standby](https://www.postgresql.org/docs/current/hot-standby.html): read queries on replicas and what lag means for them.
+- [Amazon Builders' Library: Caching challenges and strategies](https://aws.amazon.com/builders-library/caching-challenges-and-strategies/): cold caches, TTLs and the failure modes caches introduce.
+
+</Reading>

@@ -1,0 +1,600 @@
+---
+title: "Top-K Trending (YouTube / Twitter Trends)"
+kind: case
+number: 26
+level: medium
+module: cases-medium
+summary: "Keep the 100 most viewed videos per region for the last hour, day and week, updated every minute, from 115,000 views a second: estimates, API, partitioning by item, Count-Min Sketch plus a heap, windows from mergeable buckets, and an exact batch path."
+---
+
+"What is trending" sounds like `ORDER BY views DESC LIMIT 100`. At 10 billion views a day over 100 million videos, that query would scan everything, every minute, for every region and window. Trending systems instead keep **small summaries in a stream**: approximate counts in fixed memory, a heap of the current leaders, and time windows built by adding up per-minute pieces. An exact batch job runs alongside for the numbers that must be right to the last view.
+
+<Outcomes>
+
+- Size event rates, distinct items and memory for exact versus approximate counting.
+- Partition the stream by item so per-partition top-K lists merge exactly.
+- Count heavy hitters with a Count-Min Sketch and a size-K min-heap, and state the error bound.
+- Build hour, day and week windows from mergeable buckets, and know what that approximation costs.
+- Pair the fast approximate path with an exact batch path, and handle viral hot keys.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Top K items (videos, hashtags) for the last 1 hour, 1 day and 1 week.
+- Per region and global.
+- Refreshed every minute.
+- Exact daily counts for reports and creator dashboards.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Billions of events a day; peaks several times the average.
+- Approximate counts are fine for the trending lists; they must never *miss* something that is clearly trending.
+- Reads are cheap: a cached list per (region, window).
+- Fixed memory per aggregator, however many distinct items appear.
+
+</div>
+</Columns>
+
+Out of scope: what counts as a valid view (bot filtering happens upstream), personalised trends, and editorial rules such as hiding items that break policy (a filter applied before the list is published).
+
+## 2. Estimates
+
+Assumptions, rounded:
+
+```text title="Back of the envelope"
+Assume    10 B views a day; 100 M distinct videos; 50 regions; K = 100
+          a view event is about 100 bytes
+
+Events    10 B ÷ 86,400 s                         ≈ 115,000 /s (peaks ×3 ≈ 350,000 /s)
+Ingest    10 B × 100 bytes                        ≈ 1 TB a day into the log
+Hour      115,000 × 3,600                         ≈ 420 M views per 1-hour window
+
+Exact     100 M items × 50 bytes (key, count, map overhead) ≈ 5 GB per window
+Sketch    ε = 0.001%, δ = 0.1%:  width ⌈e/ε⌉ = 271,829, depth ⌈ln 1/δ⌉ = 7
+          1.9 M counters × 4 bytes                ≈ 7.6 MB, whatever the number of items
+Error     ε × 420 M                               ≈ 4,200 views of overcount, at most (99.9% sure)
+Reads     a few thousand list reads /s            → a cache; a list is a few KB
+```
+
+```chart bar scale=log unit="MB" title="Memory to count one window"
+Exact hash map, 100 M items: 5000 {err}
+Count-Min Sketch, ε 0.001%: 7.6 {accent}
+Heap of the top 100: 0.01
+```
+
+What the numbers say:
+
+1. **Exact counting per window is possible but expensive.** 5 GB per window, times regions, times windows, times the minute buckets a sliding window needs, is far beyond memory. A sketch is 650 times smaller and does not grow with the number of items.
+2. **The error is small where it matters.** An overcount of at most a few thousand views in an hour is noise for anything that trends, which has far more views than that. It could matter at the bottom of a long list, which is why the exact batch path exists.
+3. **The answer is tiny.** 100 IDs per (region, window) is a few kilobytes: compute it once a minute, cache it, and serve it from the cache.
+
+## 3. API
+
+```wire http label="GET https://api.example.com/v1/trending?window=1h&region=PK&k=3" dir="server → client" title="Trending, from the cache"
+HTTP/1.1 200 OK  # Read from the cache, never computed on request
+Content-Type: application/json  # How to read the body
+Cache-Control: public, max-age=60  # A new list is published every minute
+Content-Length: 177  # ^
+  # Empty line: headers end
+{"window":"1h","region":"PK","asOf":"2026-12-12T19:05:00Z","approximate":true,  # The minute this list was built
+ "items":[{"id":"v20001","views":3071},{"id":"v20002","views":2045},{"id":"v20003","views":1295}]}  # Estimates: never below the true count
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/trending?window=&region=&k=` | Cached top-K list | `200` | `400` unknown window or region, `k` over 100 |
+| `GET /v1/items/{id}/views?day=` | Exact daily count (batch) | `200` | `404` unknown item, or the day is not finished |
+| `POST /v1/events/views` (internal) | Batched view events from servers | `202` | `400`, `429` |
+
+## 4. Data model
+
+```json title="A view event on the log (topic views, keyed by itemId)"
+{ "itemId": "v20001", "region": "PK", "at": "2026-12-12T19:04:31.208Z", "count": 1 }
+```
+
+```text title="Aggregator state, per partition (in memory, checkpointed)"
+minute bucket (one per minute, kept for 60 minutes; hour buckets for the day; day buckets for the week)
+  sketch[region]      Count-Min Sketch, 7 × 271,829 counters
+  candidates[region]  the top K′ items of that bucket (K′ = 10 × K), with estimates
+
+published every minute, per region and window
+  top[region][window] the K items with the largest estimates in this partition
+```
+
+```sql title="Exact path, in the warehouse"
+CREATE TABLE daily_views (
+  day      date,
+  region   char(2),
+  item_id  text,
+  views    bigint NOT NULL,                  -- exact: computed from the raw log by a batch job
+  PRIMARY KEY (day, region, item_id)
+);
+-- Served lists: Redis keys like trending:PK:1h, a few KB each, replaced every minute.
+```
+
+Why these shapes:
+
+- **The log is keyed by item**, so every view of a given video lands in one partition and is counted by one aggregator. Each item's count is complete in exactly one place, which is what makes merging per-partition top-K lists exact.
+- **Buckets are sketches, and sketches add.** Two Count-Min Sketches with the same width, depth and hash functions merge by adding cell by cell, so an hour is the sum of 60 minute sketches and the window slides by dropping the oldest minute.
+- **The warehouse keeps the truth.** Raw events land in cheap storage, and a daily job computes exact counts. Trending lists never feed money or reports; daily counts do.
+
+## 5. Architecture
+
+```arch title="Trending: a fast approximate stream and a slow exact batch"
+direction down
+api: API × N [server] (views in, lists out)
+k: View log [stream] (partitioned by itemId)
+agg: Aggregators × N [worker] (sketch + heap)
+m: Merger [service] (every minute)
+c: Trending cache [cache] (per region, window)
+wh: Warehouse [db] (raw + exact daily)
+api -> k: (item, count) {main}
+k -> agg {main}
+agg -> m: local top K {main}
+m -> c: publish {main}
+k ~> wh: batch
+api -> c: GET /trending
+```
+
+Views reach API servers, which **pre-aggregate**: each counts views per item for a couple of seconds and sends `(item, count)` pairs, which cuts the event rate for popular items by orders of magnitude. The log partitions events by item. Each aggregator owns some partitions and keeps, per region, a sketch and a heap for every bucket. Every minute it sends its local top K per (region, window) to the merger, which combines them and writes the final lists to the cache. A separate batch path loads raw events into the warehouse for exact counts.
+
+<Viz kind="flow" spec={{"nodes":[["v","Viewers",70,190,"client"],["k","Kafka (views)",260,190,"queue"],["a1","Aggregator 1",470,90,"svc"],["a2","Aggregator 2",470,290,"svc"],["m","Merger",660,190,"svc"],["r","Top-K cache",660,50,"cache"],["wh","Data warehouse",660,330,"db"]],"scenarios":[{"name":"Fast path","steps":[["v","k","view events","Partitioned by video ID, so each video is counted on one aggregator."],["k","a1","partition 1","Count in a Count-Min Sketch, keep a heap of the top K for this minute."],["k","a2","partition 2",""],["a1","m","local top-K","Every minute, each aggregator sends only its K candidates."],["a2","m","local top-K",""],["m","r","global top-K for 1h, 1d","Windows are built by summing minute buckets.","ok"]]},{"name":"Slow path","steps":[["k","wh","raw events","A daily batch job computes exact counts and corrects the approximate ones.","async"],["wh","r","exact daily top-K","","ok"]]}]}} />
+
+### One minute in the life of an aggregator
+
+```sequence title="Counting a minute, then publishing"
+L: View log [stream]
+A: Aggregator 3 [worker]
+M: Merger [service]
+C: Cache [cache]
+L -> A: (v20001, PK, 14) …
+note over A: sketch.add, heap.offer
+... 19:05:00, the minute ends ...
+note over A: hour = last 60 minutes
+A -> M: top 100 per region, window
+M -> M: merge N disjoint lists
+M -> C: SET trending:PK:1h {ok}
+A -> L: commit offsets {ok}
+```
+
+Offsets are committed only after the minute's results are published, and aggregator state is checkpointed with them, so a crashed aggregator restarts from the last checkpoint and replays the log from there instead of losing or double-counting views.
+
+## 6. Counting heavy hitters: Count-Min Sketch plus a heap
+
+This is the heart of the design. A **Count-Min Sketch** is a grid of counters, `depth` rows by `width` columns, with a different hash function per row. Adding an item increments one counter in each row; its estimate is the **smallest** of those counters. Other items that collide with it can only add to a counter, never subtract, so the estimate is never below the true count; taking the minimum over rows means all rows must be unlucky for a large overcount. With `width = ⌈e/ε⌉` and `depth = ⌈ln(1/δ)⌉`, the overcount is at most `ε × total events` with probability `1 − δ`.
+
+A sketch answers "how many for this item?" but cannot list items. So alongside it we keep a **min-heap of the K items with the largest estimates**. On each event: add to the sketch, read the new estimate, and offer it to the heap. If the item is already in the heap, update it; if the heap has room, insert it; if its estimate beats the heap's smallest, evict the smallest. Every event costs `depth` hashes plus `O(log K)`.
+
+<Compare left="Exact counts" right="Count-Min Sketch + heap (what we built)">
+<div>
+
+A hash map from item to count per window (or keyed state in a stream processor).
+
+- Exact, and simple to explain.
+- Memory grows with distinct items: 5 GB per window at 100 M items, multiplied by regions, windows and buckets.
+- Fine for small key spaces (a few thousand hashtags in one region), and in the batch path.
+
+</div>
+<div>
+
+A fixed-size sketch for counts and a size-K heap for the leaders.
+
+- Fixed memory: 7.6 MB per sketch, however many items appear.
+- Overcounts by a bounded amount; never undercounts.
+- Sketches of the same shape merge by addition, so windows are sums of buckets.
+- Items near the cut-off can swap places; the exact batch path settles anything that matters.
+
+</div>
+</Compare>
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="topk.js"
+// FNV-1a, 32-bit, so every language computes the same cells.
+function fnv1a(str) {
+  let h = 0x811c9dc5;
+  for (const byte of Buffer.from(str)) h = Math.imul(h ^ byte, 0x01000193) >>> 0;
+  return h;
+}
+
+// Count-Min Sketch: depth rows of width counters. Never undercounts;
+// overcounts by at most about (e / width) × total events, with high probability.
+export class CountMinSketch {
+  constructor(width, depth) {
+    this.width = width;
+    this.rows = Array.from({ length: depth }, () => new Uint32Array(width));
+  }
+  add(item, n = 1) {                     // returns the new estimate
+    let est = Infinity;
+    this.rows.forEach((row, r) => {
+      const c = fnv1a(`${r}:${item}`) % this.width;
+      row[c] += n;
+      est = Math.min(est, row[c]);
+    });
+    return est;
+  }
+  estimate(item) {
+    return Math.min(...this.rows.map((row, r) => row[fnv1a(`${r}:${item}`) % this.width]));
+  }
+  merge(other) {                         // same width, depth and hashes: add cell by cell
+    this.rows.forEach((row, r) => row.forEach((_, c) => { row[c] += other.rows[r][c]; }));
+  }
+}
+
+// The K items with the largest estimates: a min-heap whose root is the one to evict.
+// pos maps item -> index so an item already in the heap can be updated in place.
+export class TopK {
+  constructor(k) { this.k = k; this.heap = []; this.pos = new Map(); }
+  #less(i, j) {
+    const a = this.heap[i], b = this.heap[j];
+    return a.est < b.est || (a.est === b.est && a.item < b.item);
+  }
+  #swap(i, j) {
+    [this.heap[i], this.heap[j]] = [this.heap[j], this.heap[i]];
+    this.pos.set(this.heap[i].item, i).set(this.heap[j].item, j);
+  }
+  #up(i) { while (i > 0 && this.#less(i, (i - 1) >> 1)) { this.#swap(i, (i - 1) >> 1); i = (i - 1) >> 1; } }
+  #down(i) {
+    for (;;) {
+      const l = 2 * i + 1, r = l + 1;
+      let m = i;
+      if (l < this.heap.length && this.#less(l, m)) m = l;
+      if (r < this.heap.length && this.#less(r, m)) m = r;
+      if (m === i) return;
+      this.#swap(i, m); i = m;
+    }
+  }
+  offer(item, est) {
+    const i = this.pos.get(item);
+    if (i !== undefined) { this.heap[i].est = est; this.#down(i); return; }    // estimates only grow
+    if (this.heap.length < this.k) {
+      this.heap.push({ item, est }); this.pos.set(item, this.heap.length - 1); this.#up(this.heap.length - 1);
+    } else if (est > this.heap[0].est) {                                       // beats the smallest
+      this.pos.delete(this.heap[0].item);
+      this.heap[0] = { item, est }; this.pos.set(item, 0); this.#down(0);
+    }
+  }
+  sorted() {
+    return [...this.heap].sort((a, b) => b.est - a.est || (a.item < b.item ? -1 : 1));
+  }
+}
+
+// Demo: 100,000 background views (20,000 videos, 5 each) plus six videos that are taking off.
+const cms = new CountMinSketch(2048, 4);          // 8,192 counters: 32 KB
+const top = new TopK(5);
+const trending = [['v20001', 33], ['v20002', 50], ['v20003', 80], ['v20004', 125], ['v20005', 200], ['v20006', 220]];
+for (let i = 0; i < 100_000; i++) {
+  const id = `v${(i * 7919) % 20_000}`;
+  top.offer(id, cms.add(id));
+  for (const [hot, every] of trending) if (i % every === 0) top.offer(hot, cms.add(hot));
+}
+top.sorted();
+// v20001 3071 (exact 3031), v20002 2045 (2000), v20003 1295 (1250), v20004 840 (800), v20005 540 (500)
+// v20006 (exact 455) is correctly left out. Largest overcount of any of the 20,006 videos: 70.
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="topk.py"
+import heapq
+
+def fnv1a(s: str) -> int:
+    """FNV-1a, 32-bit, so every language computes the same cells."""
+    h = 0x811C9DC5
+    for byte in s.encode():
+        h = ((h ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+class CountMinSketch:
+    """depth rows of width counters. Never undercounts; overcounts by at most
+    about (e / width) x total events, with high probability."""
+
+    def __init__(self, width: int, depth: int):
+        self.width = width
+        self.rows = [[0] * width for _ in range(depth)]
+
+    def _cells(self, item: str):
+        return ((r, fnv1a(f"{r}:{item}") % self.width) for r in range(len(self.rows)))
+
+    def add(self, item: str, n: int = 1) -> int:      # returns the new estimate
+        est = None
+        for r, c in self._cells(item):
+            self.rows[r][c] += n
+            est = self.rows[r][c] if est is None else min(est, self.rows[r][c])
+        return est
+
+    def estimate(self, item: str) -> int:
+        return min(self.rows[r][c] for r, c in self._cells(item))
+
+    def merge(self, other: "CountMinSketch") -> None:  # same width, depth and hashes
+        for row, orow in zip(self.rows, other.rows):
+            for c, v in enumerate(orow):
+                row[c] += v
+
+class TopK:
+    """The K items with the largest estimates. A min-heap of (est, item) whose root is
+    the one to evict; when an estimate grows we push a fresh entry and skip stale ones."""
+
+    def __init__(self, k: int):
+        self.k, self.best, self.heap = k, {}, []        # best: item -> current estimate
+
+    def _min(self):
+        while self.heap[0][0] != self.best.get(self.heap[0][1]):   # stale entry
+            heapq.heappop(self.heap)
+        return self.heap[0]
+
+    def offer(self, item: str, est: int) -> None:
+        if item in self.best or len(self.best) < self.k:
+            self.best[item] = est                        # estimates only grow
+        elif est > self._min()[0]:                       # beats the smallest
+            del self.best[heapq.heappop(self.heap)[1]]
+            self.best[item] = est
+        else:
+            return
+        heapq.heappush(self.heap, (est, item))
+        if len(self.heap) > 4 * self.k:                  # drop stale entries now and then
+            self.heap = [(e, i) for i, e in self.best.items()]
+            heapq.heapify(self.heap)
+
+    def sorted(self):
+        return sorted(self.best.items(), key=lambda kv: (-kv[1], kv[0]))
+
+# Same demo as the Node.js tab:
+# [('v20001', 3071), ('v20002', 2045), ('v20003', 1295), ('v20004', 840), ('v20005', 540)]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="topk.go"
+package trending
+
+import (
+	"cmp"
+	"container/heap"
+	"math"
+	"slices"
+	"strconv"
+)
+
+// fnv1a is 32-bit FNV-1a, so every language computes the same cells.
+func fnv1a(s string) uint32 {
+	h := uint32(0x811c9dc5)
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 0x01000193
+	}
+	return h
+}
+
+// CountMinSketch never undercounts; it overcounts by about (e/width) × total, with high probability.
+type CountMinSketch struct {
+	width uint32
+	rows  [][]uint32
+}
+
+func NewCountMinSketch(width, depth int) *CountMinSketch {
+	rows := make([][]uint32, depth)
+	for r := range rows {
+		rows[r] = make([]uint32, width)
+	}
+	return &CountMinSketch{width: uint32(width), rows: rows}
+}
+
+func (s *CountMinSketch) cell(r int, item string) uint32 {
+	return fnv1a(strconv.Itoa(r)+":"+item) % s.width
+}
+
+// Add counts n more views of item and returns its new estimate.
+func (s *CountMinSketch) Add(item string, n uint32) uint32 {
+	est := uint32(math.MaxUint32)
+	for r, row := range s.rows {
+		c := s.cell(r, item)
+		row[c] += n
+		est = min(est, row[c])
+	}
+	return est
+}
+
+func (s *CountMinSketch) Estimate(item string) uint32 {
+	est := uint32(math.MaxUint32)
+	for r, row := range s.rows {
+		est = min(est, row[s.cell(r, item)])
+	}
+	return est
+}
+
+// Merge adds another sketch of the same shape, cell by cell.
+func (s *CountMinSketch) Merge(o *CountMinSketch) {
+	for r, row := range s.rows {
+		for c := range row {
+			row[c] += o.rows[r][c]
+		}
+	}
+}
+
+type Entry struct {
+	Item  string
+	Est   uint32
+	index int
+}
+
+// minHeap implements container/heap; the root is the entry to evict.
+type minHeap []*Entry
+
+func (h minHeap) Len() int { return len(h) }
+func (h minHeap) Less(i, j int) bool {
+	return h[i].Est < h[j].Est || (h[i].Est == h[j].Est && h[i].Item < h[j].Item)
+}
+func (h minHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *minHeap) Push(x any) { e := x.(*Entry); e.index = len(*h); *h = append(*h, e) }
+func (h *minHeap) Pop() any {
+	old := *h
+	e := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return e
+}
+
+type TopK struct {
+	k      int
+	h      minHeap
+	byItem map[string]*Entry
+}
+
+func NewTopK(k int) *TopK { return &TopK{k: k, byItem: map[string]*Entry{}} }
+
+func (t *TopK) Offer(item string, est uint32) {
+	if e, ok := t.byItem[item]; ok { // estimates only grow
+		e.Est = est
+		heap.Fix(&t.h, e.index)
+		return
+	}
+	if t.h.Len() < t.k {
+		e := &Entry{Item: item, Est: est}
+		heap.Push(&t.h, e)
+		t.byItem[item] = e
+		return
+	}
+	if root := t.h[0]; est > root.Est { // beats the smallest: reuse its slot
+		delete(t.byItem, root.Item)
+		root.Item, root.Est = item, est
+		t.byItem[item] = root
+		heap.Fix(&t.h, 0)
+	}
+}
+
+func (t *TopK) Sorted() []Entry {
+	out := make([]Entry, 0, len(t.h))
+	for _, e := range t.h {
+		out = append(out, *e)
+	}
+	slices.SortFunc(out, func(a, b Entry) int {
+		return cmp.Or(cmp.Compare(b.Est, a.Est), cmp.Compare(a.Item, b.Item))
+	})
+	return out
+}
+```
+
+</Tab>
+</Tabs>
+
+The demonstration is deliberately small: a 32 KB sketch for 20,006 videos and 108,036 views. Every estimate is high (by 40 to 45 views for the leaders), as the sketch promises, and the five leaders come out in the right order. The sixth video, with 455 real views, is correctly left out. The formula's bound for this sketch is `e/2048 × 108,036 ≈ 143`; the worst actual overcount was 70.
+
+## 7. Deep dives
+
+### Why partitioning by item makes merging exact
+
+If every view of a video goes to one partition, that partition's count of it is complete. The global top K must then be in the union of the partitions' local top-K lists: any item in the global top K beats all but at most K − 1 items overall, so it also does within its own partition. The merger takes N lists of K, sorts N × K entries and keeps K. Partition by *anything else* (by user, or round-robin) and each partition holds a fragment of every count; a video that is 150th everywhere can be first overall, and local lists can no longer be merged.
+
+### Sliding windows from buckets
+
+Keep a sketch and a candidate list per minute. The hour is the sum of the last 60 minute sketches; to slide, subtract the oldest minute (sketches subtract as well as add) and add the newest. The candidates for the hour are the union of the 60 minute lists, re-estimated against the hour sketch. That is an approximation: a video that is never in any minute's candidate list but adds up over the hour would be missed. Keeping more candidates per minute (`K′ = 10 × K`) makes that unlikely in practice; the batch path catches the rest. Coarser windows use coarser buckets: 24 hour-buckets for the day, 7 day-buckets for the week.
+
+### Hot keys
+
+One viral video sends all its views to one partition. Pre-aggregating at the API servers turns thousands of events a second into one `(item, count)` pair per server every two seconds, and `add(item, n)` takes the count directly. If one partition is still too hot, split that item's key with a suffix (`v20001#3`) and sum the parts in the merger; see [hot partitions and key salting](/system-design/databases-at-scale/#hot-partitions-and-key-salting).
+
+### Fast and exact paths
+
+The stream path gives approximate answers within a minute; the batch path gives exact answers a few hours later. This pairing is often called the lambda architecture. Here the two outputs are used for different things, trending lists and daily reports, so nothing has to reconcile them.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Aggregator crashes | Its partitions stop counting | Restore checkpointed sketches; replay the log from committed offsets |
+| A viral video overloads a partition | Lag on that partition; stale lists | Pre-aggregate at producers; salt the hot key |
+| Consumer lag after an outage | Trends lag reality | Show `asOf`; catch up from the log; skip publishing stale minutes |
+| Bots inflate views | Junk trends | Filter upstream; per-user caps before counting |
+| Sketch too small for traffic growth | Larger overcounts near the cut-off | Size width from expected events per window; monitor estimate vs batch truth |
+| Merger down | No new lists | Cache keeps the last list; any aggregator can merge, so run two |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the numbers: 115,000 events a second and 100 million items make exact per-window counts gigabytes each, so counting is approximate in the stream and exact in batch. Then: "Partition the log by item, so each count is complete in one place and local top-K lists merge exactly. Each aggregator keeps a Count-Min Sketch and a size-K min-heap per minute bucket; windows are sums of buckets." State the bound (`ε × N` overcount with probability `1 − δ`), handle hot keys with pre-aggregation, and finish with the exact daily batch. Interviewers listen for why partitioning by item matters and why merging minute top-K lists alone is not exact.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A Count-Min Sketch estimates 3,071 views for a video. What can you say about the true count?" options={["It is exactly 3,071", "It is at most 3,071, and with high probability at least 3,071 minus ε × total views", "It is at least 3,071", "It could be anything"]} answer={1}>
+
+Collisions only add to counters, so the estimate never falls below the true count: the true count is at most 3,071. The bound says the overcount exceeds ε × total events only with probability δ. In the demonstration the true count was 3,031.
+
+</MCQ>
+
+<MCQ q="Why must the view log be partitioned by item ID for the merger to be exact?" options={["It balances load perfectly", "Each item's full count is then in one partition, so the global top K is contained in the union of local top-K lists", "Sketches cannot be merged otherwise", "It keeps events in time order"]} answer={1}>
+
+With each item counted in exactly one place, an item in the global top K is also in its partition's top K. If counts were split across partitions, an item could rank low everywhere yet first overall, and local lists would miss it.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Size a Count-Min Sketch for ε = 0.001% and δ = 0.1%.">
+
+Width = ⌈e / ε⌉ = ⌈2.718 / 0.00001⌉ = 271,829; depth = ⌈ln(1/0.001)⌉ = 7. That is about 1.9 M counters, 7.6 MB with 4-byte counters, independent of the number of distinct items.
+
+</Question>
+
+<Question q="Why is summing per-minute top-K lists not enough to get the hourly top K?">
+
+A video could be just outside the top K in every minute and still have the largest total over the hour. The minute lists would never include it. Merging minute sketches gives correct hourly counts for any item you ask about; the candidate list per minute must be larger than K (and the batch path catches anything still missed).
+
+</Question>
+
+<Question q="How does pre-aggregation at the API servers help with a viral video?">
+
+Each server counts views per item locally for a couple of seconds and sends one `(item, count)` pair instead of thousands of events. That cuts the load on the video's partition by orders of magnitude, and the sketch's `add(item, n)` takes the count directly.
+
+</Question>
+
+<Question q="Why can a Count-Min Sketch never undercount?">
+
+Each add only increments counters, and every counter for an item includes all of that item's adds plus possibly other items that hash to the same cell. The minimum over rows is therefore at least the true count.
+
+</Question>
+
+<Question q="What does the exact batch path give that the stream path cannot?">
+
+Exact counts computed from the raw log, used for daily reports, creator dashboards and anything tied to money. It is hours behind, which is fine for those uses, while trending lists need the minute-fresh approximate path.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Exact per-window counts for 100 M items are gigabytes; a Count-Min Sketch is megabytes and never undercounts.
+- Overcount is at most ε × total events with probability 1 − δ: width ⌈e/ε⌉, depth ⌈ln 1/δ⌉.
+- A size-K min-heap beside the sketch tracks the leaders in `O(log K)` per event.
+- Partition by item so local top-K lists merge exactly.
+- Windows are sums of bucket sketches; keep more than K candidates per bucket.
+- Pre-aggregate hot items at the producers, and keep an exact batch path for reports.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Cormode and Muthukrishnan: An improved data stream summary: the count-min sketch and its applications](https://doi.org/10.1016/j.jalgor.2003.12.001): the original paper, with the bounds.
+- [Redis: Count-min sketch](https://redis.io/docs/latest/develop/data-types/probabilistic/count-min-sketch/) and [Redis: Top-K](https://redis.io/docs/latest/develop/data-types/probabilistic/top-k/): both structures as ready-made data types.
+- [Count-Min Sketch and heavy hitters](/system-design/advanced-storage/#count-min-sketch-heavy-hitters), in this course.
+- [Stream processing: windows and watermarks](/system-design/advanced-distributed/#stream-processing-windows-and-watermarks), in this course.
+
+</Reading>

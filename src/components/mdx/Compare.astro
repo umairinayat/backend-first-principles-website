@@ -1,0 +1,10 @@
+---
+/** Side-by-side comparison: <Compare left="Stateful" right="Stateless"> two <div>s </Compare> */
+interface Props { left?: string; right?: string; leftTone?: string; rightTone?: string }
+const { left, right, leftTone = 'neutral', rightTone = 'accent' } = Astro.props;
+---
+<div class="compare">
+  {left && <div class:list={['cmp-h', 'tone-' + leftTone]}>{left}</div>}
+  {right && <div class:list={['cmp-h', 'tone-' + rightTone]}>{right}</div>}
+  <slot />
+</div>

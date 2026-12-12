@@ -1,0 +1,234 @@
+---
+/**
+ * Author's guide: how to add a course, and every diagram type with its source.
+ * Not linked from the course sidebars; linked from the footer.
+ */
+import Base from '../../layouts/Base.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import { Code } from 'astro-expressive-code/components';
+import { SITE } from '../../site.config';
+
+const examples: { type: string; meta: string; about: string; code: string }[] = [
+  {
+    type: 'sequence',
+    meta: 'title="A preflighted cross-origin request (CORS)"',
+    about: 'Participants are `id: Label [icon] (subtitle)`. Arrows: `->` request, `-->` response, `~>` async, `-x` lost, `=>` encrypted. Indented lines under a message are its payload (headers, JSON). Also: `note over A,B:`, `== divider ==`, `... delay ...`, `loop/alt/opt/par … else … end`, `bracket 1 RTT … endbracket`, `autonumber`.',
+    code: `autonumber
+B: Browser [browser] (app.example.com)
+A: API server [server] (api.example.com)
+B -> A: OPTIONS /items/9
+    Origin: https://app.example.com
+    Access-Control-Request-Method: PUT
+    Access-Control-Request-Headers: authorization, content-type
+A --> B: 204 No Content {ok}
+    Access-Control-Allow-Origin: https://app.example.com
+    Access-Control-Allow-Methods: GET, PUT, DELETE
+    Access-Control-Allow-Headers: authorization, content-type
+    Access-Control-Max-Age: 86400
+note over B: Allowed. Answer cached for Max-Age (Chrome caps it at 2 h)
+B -> A: PUT /items/9
+    Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…
+    Content-Type: application/json
+A --> B: 200 OK {ok}
+    Access-Control-Allow-Origin: https://app.example.com`,
+  },
+  {
+    type: 'sequence',
+    meta: 'title="TCP + TLS 1.3 before the first byte of HTTP"',
+    about: 'Brackets on the right count round trips. Dividers name phases.',
+    code: `C: Client [browser]
+S: Server [server] (443/tcp)
+== TCP three-way handshake ==
+bracket 1 RTT
+C -> S: SYN  seq=x
+S --> C: SYN-ACK  seq=y, ack=x+1
+endbracket
+C -> S: ACK  ack=y+1
+== TLS 1.3 handshake ==
+bracket 1 RTT
+C => S: ClientHello + key_share
+S --> C: ServerHello, Certificate, Finished
+endbracket
+C => S: Finished + GET /orders HTTP/1.1
+S --> C: HTTP/1.1 200 OK {ok}`,
+  },
+  {
+    type: 'arch',
+    meta: 'title="A typical production request path" animate',
+    about: 'Nodes are `id: Label [icon] (subtitle) {tone}`. Edges: `->`, `-->` dashed, `~>` async, `<->`, `-x` blocked, `=>` encrypted, `---` plain line; `a -> b, c: label` fans out, with the label drawn once on the middle edge. Groups: `group id "Label" [icon] { … }`. Layout is automatic (ELK). Add `direction down` or `animate`. With no direction given, an `arch` or `state` diagram wider than the column is laid out top-down instead when that is narrower.',
+    code: `user: Browser [browser]
+cdn: CDN [cdn] (static assets)
+lb: Load balancer [lb] (TLS termination)
+group vpc "VPC · eu-west-1" [cloud] {
+  group app "Auto-scaling group" {
+    api1: API server [server] (Node.js)
+    api2: API server [server] (Node.js)
+  }
+  cache: Redis [cache] (sessions, hot keys)
+  db: Postgres [db] (primary)
+  replica: Postgres [db] (read replica)
+  queue: Job queue [queue]
+  worker: Worker [worker] (emails, thumbnails)
+}
+user -> cdn: GET /app.js
+user => lb: HTTPS
+lb -> api1, api2: HTTP :8080
+api1 -> cache: GET
+api1 -> db: SQL
+db ~> replica: WAL stream
+api2 ~> queue: enqueue
+queue -> worker`,
+  },
+  {
+    type: 'state',
+    meta: 'title="Circuit breaker states"',
+    about: '`state` uses pill-shaped nodes; `[start]` and `[end]` draw UML start and end points. `flow` lays out top to bottom and supports `[decision]` diamonds. End an edge with `{main}` to keep the main path straight, so side branches hang off a clean spine.',
+    code: `s: start [start]
+closed: Closed {ok}
+open: Open {err}
+half: Half-open {warn}
+s -> closed
+closed -> open: failures ≥ threshold
+open -> half: after cool-down
+half -> closed: trial call succeeds
+half -> open: trial call fails`,
+  },
+  {
+    type: 'flow',
+    meta: 'title="Where should this validation live?"',
+    about: '',
+    code: `in: Request arrives [gateway]
+shape: Is the shape valid? [decision]
+rule: Business rule holds? [decision]
+r400: 400 Bad Request {err}
+r422: 422 Unprocessable {warn}
+ok: Call the service {ok}
+in -> shape
+shape -> r400: no
+shape -> rule: yes
+rule -> r422: no
+rule -> ok: yes`,
+  },
+  {
+    type: 'wire',
+    meta: 'http label="POST https://api.shop.com/v1/orders" dir="client → server" title="An HTTP/1.1 request, byte by byte"',
+    about: 'Annotate a line with two spaces and `# note`. A note of `^` joins the line above into one bracket; an indented line holding only `# note` is an empty line with a note. Write `\\#` to show a literal `#` (YAML comments, Prometheus `# HELP`). Add `http` to highlight methods, headers and status codes, `crlf` to show line endings.',
+    code: `POST /v1/orders HTTP/1.1  # Request line: method, target, protocol version
+Host: api.shop.com  # The only header HTTP/1.1 requires
+Content-Type: application/json  # How to read the body
+Content-Length: 48  # ^
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiI0MiJ9.k3…  # Who is asking
+Idempotency-Key: 6f1c2a90-8a3b-4c11-9d2e-0b7f5a1e3c44  # Makes a retry safe
+  # An empty line (CRLF) ends the headers
+{"sku": "A-1001", "quantity": 2, "coupon": null}  # The body: exactly 48 bytes`,
+  },
+  {
+    type: 'timeline',
+    meta: 'title="Fetching one API response on a cold connection" unit="ms"',
+    about: 'Rows are `Label (subtitle) | start-end kind "label", …`. Kinds: dns, tcp, tls, send, wait, recv, cpu, io, idle, gc, lock, ok, err. Add `mark 200 "deadline" {err}`: its label sits right of the line, left when the right is blocked, and a line higher when both are. With `unit="year"` the axis starts at the first year and prints years plainly; `from=` sets any start.',
+    code: `DNS lookup | 0-24 dns "24 ms"
+TCP connect | 24-62 tcp "1 RTT"
+TLS 1.3 | 62-100 tls "1 RTT"
+Request sent | 100-101 send
+Waiting (server time) | 101-178 wait "TTFB 77 ms"
+Download | 178-191 recv "13 ms"
+mark 150 "p50 budget" {warn}`,
+  },
+  {
+    type: 'timeline',
+    meta: 'title="Three requests that each wait 80 ms on Postgres" unit="ms"',
+    about: 'Labels that do not fit inside a bar go after it when there is room, and into the hover tooltip when there is not.',
+    code: `Thread A (blocking) | 0-5 cpu "1", 5-85 idle "blocked on Postgres", 85-90 cpu "1"
+Thread B (blocking) | 5-10 cpu "2", 10-90 idle "blocked", 90-95 cpu "2"
+Thread C (blocking) | 10-15 cpu "3", 15-95 idle "blocked", 95-100 cpu "3"
+Event loop (one thread) | 0-5 cpu "1", 5-10 cpu "2", 10-15 cpu "3", 15-85 idle "3 queries in flight", 85-90 cpu "1", 90-95 cpu "2", 95-100 cpu "3"`,
+  },
+  {
+    type: 'stack',
+    meta: 'title="Where HTTP lives" flow="Sending|Receiving"',
+    about: 'Rows are `tag | label | note {tone}`. Add `variant=nested` for onion layers (middleware).',
+    code: `L7 | Application | HTTP, DNS, gRPC: you write code here {accent}
+L6–5 | Presentation, session | TLS encryption, encoding
+L4 | Transport | TCP (reliable), UDP, QUIC
+L3 | Network | IP addresses and routing
+L2–1 | Link, physical | Ethernet, Wi-Fi, fibre`,
+  },
+  {
+    type: 'stack',
+    meta: 'variant=nested title="Middleware wraps the handler"',
+    about: '',
+    code: `Request ID + logging | runs first, sees everything
+Authentication | who is calling?
+Rate limiting | 429 if too many
+Validation | 400 if malformed
+Handler | your business logic {accent}`,
+  },
+  {
+    type: 'chart',
+    meta: 'bar unit="ns" scale=log title="Latency numbers, on a log scale"',
+    about: '`chart line` takes `x:` labels and one `name: values` line per series; `chart bar` takes `label: value` lines. Options: `unit=`, `scale=log`, `area`.',
+    code: `L1 cache reference: 1
+Main memory reference: 100 {warn}
+Compress 1 KB with Zstd: 2000
+Read 1 MB sequentially from SSD: 50000
+Round trip in the same datacenter: 500000 {err}
+Round trip Europe ↔ US: 150000000 {err}`,
+  },
+  {
+    type: 'chart',
+    meta: 'line unit="ms" x="minute" title="Averages hide the pain: p50 vs p99"',
+    about: '',
+    code: `x: 1 2 3 4 5 6 7 8 9 10
+p50: 21 22 20 23 22 24 21 22 23 22
+p99: 95 110 102 380 120 98 105 410 115 101 {err}`,
+  },
+  {
+    type: 'packet',
+    meta: 'title="The TCP header (20 bytes without options)"',
+    about: 'Fields are `startBit-endBit: Label {tone}`. `bits=32` by default.',
+    code: `0-15: Source port
+16-31: Destination port
+32-63: Sequence number {accent}
+64-95: Acknowledgment number {accent}
+96-99: Offset
+100-103: Reserved
+104-111: Flags (SYN, ACK, FIN…) {warn}
+112-127: Window size
+128-143: Checksum
+144-159: Urgent pointer`,
+  },
+];
+---
+<Base title="Author's guide" description="How to write a course on First Principles, and every diagram type with its source." bodyClass="academy authoring">
+  <main class="academy-main" id="content">
+    <header class="module-head">
+      <div class="eyebrow">For authors</div>
+      <h1>Writing a course</h1>
+      <p class="tagline">Everything is plain text in the repository. Add a YAML file, write MDX lessons, and the site builds itself.</p>
+    </header>
+    <article class="prose sd-prose">
+      <h2 id="add-a-course">Add a course in three steps</h2>
+      <ol>
+        <li>Create <code>src/content/courses/&lt;id&gt;.yaml</code> with a title, tagline, description and a list of modules, each listing its lessons in order.</li>
+        <li>Write each lesson as <code>src/content/lessons/&lt;id&gt;/&lt;lesson&gt;.mdx</code> with a small front-matter block (<code>title</code>, <code>kind</code>, <code>number</code>, <code>summary</code>).</li>
+        <li>Run <code>npm run dev</code>. The course appears on the home page, in the course switcher, in search and in the glossary. A lesson listed in the YAML but missing on disk stops the build with a clear message.</li>
+      </ol>
+      <p>Set <code>status: coming-soon</code> to announce a course before it is ready, and <code>draft: true</code> on a lesson to hide it from production builds.</p>
+      <h2 id="components">Components you can use in any lesson</h2>
+      <p>No imports needed: <code>&lt;Callout kind="tip|warning|danger|interview|story|production|try|deeper"&gt;</code>, <code>&lt;Tabs&gt;&lt;Tab label="Node.js"&gt;…&lt;/Tab&gt;&lt;/Tabs&gt;</code> (the reader's language choice is remembered), <code>&lt;Quiz&gt;&lt;Question q="…"&gt;answer&lt;/Question&gt;&lt;/Quiz&gt;</code>, <code>&lt;MCQ q="…" options=&#123;[…]&#125; answer=&#123;1&#125;&gt;why&lt;/MCQ&gt;</code>, <code>&lt;Compare left="…" right="…"&gt;</code>, <code>&lt;KeyPoints&gt;</code>, <code>&lt;Steps&gt;</code>, <code>&lt;Viz kind="flow" spec=&#123;…&#125; /&gt;</code> for animated flows, and <code>&lt;ProjectSteps id="…"&gt;&lt;Step&gt;…&lt;/Step&gt;&lt;/ProjectSteps&gt;</code> for checklists that remember progress.</p>
+      <p>Code blocks support titles and terminal frames: <code>```ts title="server.ts"</code>, <code>```bash frame="terminal"</code>, and line markers such as <code>{'{3-5}'}</code>, <code>ins={'{4}'}</code> and <code>del={'{2}'}</code>.</p>
+      <h2 id="diagrams">Diagrams</h2>
+      <p>Write a fenced block whose language is the diagram type. It becomes a crisp SVG at build time, with no JavaScript, and follows light and dark mode. Put <code>title="…"</code> after the type to caption it.</p>
+      {examples.map((ex) => (
+        <section class="ex">
+          <h3>{ex.type} <small>{ex.meta.match(/title="([^"]*)"/)?.[1]}</small></h3>
+          {ex.about && <p set:html={ex.about.replace(/`([^`]+)`/g, '<code>$1</code>')} />}
+          <Diagram type={ex.type as any} code={ex.code} meta={ex.meta} />
+          <details class="ex-src"><summary>Source</summary><Code code={'```' + ex.type + ' ' + ex.meta + '\n' + ex.code + '\n```'} lang="md" /></details>
+        </section>
+      ))}
+      <p>Need something else? Diagram code lives in <code>src/lib/diagrams/</code>; each type is one file.</p>
+      <p class="hint">{SITE.name} · author's guide</p>
+    </article>
+  </main>
+</Base>

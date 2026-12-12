@@ -1,0 +1,538 @@
+---
+title: "Instagram (Photo Sharing)"
+kind: case
+number: 15
+level: medium
+module: cases-medium
+summary: "Upload photos straight to object storage, serve every image from the CDN, and build a home feed in milliseconds with hybrid fan-out: push to ordinary followers, pull from celebrities, merge at read time."
+---
+
+A photo-sharing app has two heavy flows that pull in opposite directions. **Media** is large and write-once: a photo is uploaded, resized into a few renditions and then read from CDN edges for years without changing. The **feed** is small and constantly recomputed: every time someone opens the app, the system must find the newest posts from a few hundred accounts they follow, rank them, and return twenty in a couple of hundred milliseconds. The interview is mostly about the second flow, and about one question in particular: do you do the work when a post is written, or when a feed is read?
+
+<Outcomes>
+
+- Size uploads, storage, feed reads, fan-out writes and image egress from daily active users.
+- Upload media directly to object storage with pre-signed URLs, and serve it from a CDN with immutable keys.
+- Generate 64-bit post IDs that sort by time and say which shard they live on.
+- Build feeds with hybrid fan-out: push for most authors, pull for accounts with huge followings.
+- Count likes on viral posts without a hot row.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Upload photos and videos with a caption.
+- Follow and unfollow accounts.
+- A home feed of posts from followed accounts, and a profile grid per user.
+- Like and comment on posts.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Feed in about 200 ms; images appear instantly from a nearby edge.
+- An upload, once acknowledged, is never lost.
+- Very read-heavy: many feed views per upload.
+- Feeds may be a few seconds behind; nobody notices.
+
+</div>
+</Columns>
+
+Out of scope: direct messages (see the [chat](/system-design/cases/chat/) case), search, ads, Reels recommendations and live video (see [live comments](/system-design/cases/live-comments/)). Stories reuse the same pieces with a 24-hour TTL.
+
+## 2. Estimates
+
+Assumptions: **500 million daily active users**, **100 million uploads a day** at about **2 MB** each, **10 feed loads per user per day**, **200 followers** for a typical author, and about **10 images of 100 KB** on screen per feed load.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Uploads     100 M / day ÷ 86,400 s                        ≈ 1,200 /s
+Media       100 M × 2 MB                                  = 200 TB/day of originals, plus renditions
+Feed reads  500 M users × 10 loads                        = 5 B/day ≈ 58,000 /s
+Fan-out     100 M posts × 200 followers                   = 20 B timeline inserts/day ≈ 230,000 /s
+Timelines   500 M users × 800 post IDs × 8 bytes          = 3.2 TB of RAM
+Egress      5 B loads × 10 images × 100 KB                = 5 PB/day ≈ 460 Gbit/s on average
+Celebrity   one post to 100 M followers at 1 M inserts/s  = 100 s of fan-out for ONE post
+```
+
+What these numbers decide:
+
+1. **Media never touches the API servers.** 200 TB a day of uploads and 5 PB a day of downloads go directly between phones, object storage and the CDN.
+2. **Precomputed timelines are affordable.** Post IDs only, capped at 800 per user, fit in a few terabytes of Redis. A feed read becomes one list read plus a batch of cached post lookups.
+3. **Pure fan-out on write breaks on celebrities.** The average is fine; the tail is not. One account with 100 million followers would occupy the fan-out fleet for minutes per post, delaying everybody else's posts behind it.
+
+## 3. API
+
+Uploading is two steps. The app asks for a **pre-signed URL** (a short-lived, signed permission to `PUT` one object), uploads the bytes straight to object storage, then creates the post by reference:
+
+```wire http label="POST https://api.photos.example/v1/posts" dir="app → server" title="Create a post from media that is already uploaded"
+POST /v1/posts HTTP/1.1  # Create a post
+Host: api.photos.example  # The API, not the media host
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…  # The author
+Idempotency-Key: 0b6e1c52-9f1d-4a77-8c1e-5d2b7f3a9e10  # A retried tap does not post twice
+Content-Type: application/json  # How to read the body
+Content-Length: 65  # ^
+  # Empty line: headers end
+{"mediaIds":["m_9QfX2LkA"],"caption":"Sunset over the Bosphorus"}  # Media by ID; bytes went to storage
+```
+
+```wire http label="Response" dir="server → app" title="The new post, with an ID that sorts by time"
+HTTP/1.1 201 Created  # The post exists
+Location: https://api.photos.example/v1/posts/1839048518268154887  # Its address
+Content-Type: application/json  # How to read the body
+Content-Length: 93  # ^
+  # Empty line: headers end
+{"id":"1839048518268154887","mediaIds":["m_9QfX2LkA"],"createdAt":"2026-12-12T09:41:07.312Z"}  # ID as a string
+```
+
+The 64-bit ID travels as a **string**: JavaScript numbers are exact only up to 2⁵³, and this ID is larger, so a JSON number would be silently rounded by the app.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/media/uploads` | Get a pre-signed upload URL | `201` | `413` too large, `415` unsupported type |
+| `PUT {uploadUrl}` | Upload bytes to object storage | `200` | `403` URL expired |
+| `POST /v1/posts` | Create a post from uploaded media | `201` | `409` media still processing, `422` |
+| `GET /v1/feed?cursor=` | Home feed, 20 posts per page | `200` | `400` bad cursor |
+| `GET /v1/users/{id}/posts?cursor=` | Profile grid, newest first | `200` | `404` |
+| `PUT /v1/posts/{id}/like` | Like (repeating it changes nothing) | `204` | `404` |
+| `DELETE /v1/posts/{id}/like` | Unlike | `204` | `404` |
+| `PUT /v1/users/{id}/followers/me` | Follow | `204` | `404`, `429` |
+
+Like and follow use `PUT` and `DELETE` on a resource rather than a `POST` action, so a retried request is naturally idempotent.
+
+## 4. Data model
+
+Posts and the follow graph live in a relational database sharded by user. A post ID carries its own creation time and its shard, a scheme Instagram described on its engineering blog in 2012:
+
+```packet title="A 64-bit post ID: time, then shard, then sequence"
+0-40: Milliseconds since a custom epoch {accent}
+41-53: Logical shard
+54-63: Sequence
+```
+
+Forty-one bits of milliseconds last about 69 years; 13 bits address 8,192 logical shards (mapped onto far fewer physical databases); 10 bits allow 1,024 IDs per shard per millisecond. Computed as `(ms << 23) | (shard << 10) | seq` inside the shard's own database, IDs need no central service, sort by time when compared as numbers, and tell any server which shard to ask.
+
+```sql title="schema.sql (each logical shard)"
+CREATE TABLE posts (
+  id          bigint PRIMARY KEY,          -- time | shard | sequence: sorts by creation time
+  user_id     bigint NOT NULL,             -- shard key: a user's posts live together
+  caption     text,
+  media       jsonb  NOT NULL,             -- object keys of each rendition
+  created_at  timestamptz NOT NULL
+);
+CREATE INDEX posts_by_user ON posts (user_id, id DESC);   -- profile grid, newest first
+
+-- Stored twice: on the follower's shard ("whom do I follow")
+-- and on the followee's shard ("who follows me", used by fan-out).
+CREATE TABLE follows (
+  follower_id  bigint NOT NULL,
+  followee_id  bigint NOT NULL,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (follower_id, followee_id)
+);
+
+CREATE TABLE likes (
+  post_id  bigint NOT NULL,
+  user_id  bigint NOT NULL,
+  PRIMARY KEY (post_id, user_id)           -- one like per user per post; answers "did I like it?"
+);
+```
+
+Timelines are not in the database. Each user has a capped list of post IDs in Redis, `timeline:{userId}`, maintained with `LPUSH` and `LTRIM 0 799`. They are a cache: if one is lost, it can be rebuilt from the follow graph and recent posts.
+
+## 5. Architecture
+
+```arch title="Media goes around the API; feeds are precomputed lists of IDs"
+direction down
+app: Mobile app [mobile]
+cdn: CDN [cdn] (images, video)
+api: API × N [server] (stateless)
+obj: Object storage [storage] (originals, renditions)
+media: Media workers [worker] (resize, moderate)
+db: Posts + graph [db] (sharded Postgres)
+bus: Post events [stream] (Kafka)
+fan: Fan-out workers [worker]
+tl: Timelines [cache] (Redis: post IDs)
+app -> cdn: images {main}
+app -> api: API calls
+app -> obj: upload (pre-signed)
+obj ~> media: object created
+api -> db
+api ~> bus: PostCreated
+bus ~> fan
+fan -> tl: push IDs
+api -> tl: read feed
+```
+
+Media workers resize each photo into a few widths, strip location metadata, run moderation and write the renditions back under new, immutable keys. Because a key never changes content, the CDN can cache it with `Cache-Control: public, max-age=31536000, immutable` and almost never ask the origin again. Press Play for an upload and a feed scroll:
+
+<Viz kind="flow" spec={{"nodes":[["u","App",70,190,"client"],["api","Post service",260,190,"svc"],["s3","Object storage",260,40,"db"],["proc","Media processor",470,40,"queue"],["cdn","CDN",70,40,"cdn"],["db","Posts DB",470,190,"db"],["fan","Feed fan-out",470,330,"queue"],["feed","Feed cache",680,260,"cache"]],"scenarios":[{"name":"Upload","steps":[["u","api","get upload URL","The app uploads directly to storage, keeping big files off app servers."],["u","s3","PUT photo",""],["s3","proc","object created","Resize to thumbnails/1080p, strip EXIF, run moderation.","async"],["u","api","POST /posts",""],["api","db","insert post",""],["api","fan","fan-out job","Push the post ID into followers’ feeds (pull for celebrities).","async"],["fan","feed","prepend to timelines","","ok"]]},{"name":"Scroll feed","steps":[["u","api","GET /feed",""],["api","feed","timeline IDs","Precomputed list of post IDs; a ranking model reorders candidates."],["api","db","hydrate posts","Batch fetch posts (cached)."],["api","u","posts + image URLs","","ok"],["u","cdn","GET images","Images come from the nearest edge, sized for the device.","ok"]]}]}} />
+
+### Reading the feed, step by step
+
+```sequence title="Merge pushed IDs with pulled celebrity posts"
+A: App [mobile]
+F: Feed [service]
+T: Timelines [cache]
+P: Posts cache [cache]
+A -> F: GET /v1/feed
+F -> T: LRANGE timeline:42
+T --> F: 200 pushed IDs
+F -> P: 3 big accounts: recent
+P --> F: 30 pulled IDs
+note over F: Merge, rank, keep 20
+F -> P: MGET 20 posts
+P --> F: posts + media keys
+F --> A: 20 posts + cursor {ok}
+```
+
+The feed service never reads a follower list at read time for ordinary authors: their posts were pushed in advance. It only pulls the few accounts the user follows that are too big to push, and those accounts' recent posts are among the most cached objects in the system because millions of readers ask for them.
+
+## 6. Fan-out: work on write or on read?
+
+<Compare left="Push (fan-out on write)" right="Pull (fan-out on read)">
+<div>
+
+When a post is created, append its ID to every follower's timeline.
+
+- Reading a feed is one list read: fast and predictable.
+- Writing costs one insert per follower: 200 for a typical author, 100 million for a celebrity.
+- Work is wasted on followers who never open the app.
+
+</div>
+<div>
+
+When a feed is read, fetch recent posts from every followed account and merge.
+
+- Writing a post is one insert.
+- Reading costs one query per followed account, hundreds per feed load, at 58,000 loads per second.
+- Slow and spiky exactly where users notice: opening the app.
+
+</div>
+</Compare>
+
+The standard answer is a **hybrid**: push for the vast majority of authors, and treat accounts above a follower threshold as "pull" accounts whose recent posts are merged in at read time. Each reader follows only a handful of such accounts, so the read stays cheap. Two refinements make it better: skip pushing to users who have not opened the app in weeks (rebuild their timeline when they return), and keep a short pull window for very active authors too.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="fanout.mjs"
+// Hybrid fan-out: push post IDs into followers' timelines, except for accounts
+// with huge followings, whose posts are pulled and merged when a feed is read.
+const getOr = (map, key, make) => map.get(key) ?? map.set(key, make()).get(key);
+
+class Feeds {
+  constructor({ celebrity = 10_000, keep = 800 } = {}) {
+    this.celebrity = celebrity;   // at or above this many followers, readers pull
+    this.keep = keep;             // cap on each precomputed timeline
+    this.seq = 0;
+    this.writes = 0;              // timeline inserts done by fan-out
+    this.followers = new Map();   // author → Set of followers
+    this.following = new Map();   // user → Set of authors
+    this.posts = new Map();       // author → own post IDs, oldest first
+    this.timelines = new Map();   // user → pushed post IDs, oldest first
+  }
+  isCelebrity(author) {
+    return (this.followers.get(author)?.size ?? 0) >= this.celebrity;
+  }
+  follow(user, author) {
+    getOr(this.followers, author, () => new Set()).add(user);
+    getOr(this.following, user, () => new Set()).add(author);
+  }
+  publish(author) {
+    const id = ++this.seq;                        // IDs grow with time (section 4)
+    getOr(this.posts, author, () => []).push(id);
+    if (this.isCelebrity(author)) return id;      // readers will pull it
+    for (const f of this.followers.get(author) ?? []) {
+      const tl = getOr(this.timelines, f, () => []);
+      tl.push(id);
+      if (tl.length > this.keep) tl.shift();      // timelines are capped
+      this.writes++;
+    }
+    return id;
+  }
+  feed(user, n = 20) {
+    const pushed = (this.timelines.get(user) ?? []).slice(-n);
+    const pulled = [...(this.following.get(user) ?? [])]
+      .filter((a) => this.isCelebrity(a))
+      .flatMap((a) => (this.posts.get(a) ?? []).slice(-n));
+    return [...pushed, ...pulled].sort((a, b) => b - a).slice(0, n);   // newest first
+  }
+}
+
+const feeds = new Feeds({ celebrity: 1_000 });
+for (let i = 0; i < 5_000; i++) feeds.follow(`u${i}`, 'star');   // 5,000 followers
+for (const u of ['u1', 'u2', 'u3']) feeds.follow(u, 'ana');       // 3 followers
+feeds.publish('ana');                     // id 1: pushed to 3 timelines
+feeds.publish('star');                    // id 2: celebrity, nothing pushed
+feeds.publish('ana');                     // id 3: pushed to 3 timelines
+console.log(feeds.writes);                // 6, not 5,006
+console.log(feeds.feed('u1'));            // [ 3, 2, 1 ]
+console.log(feeds.feed('u9'));            // [ 2 ]
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="fanout.py"
+from collections import defaultdict
+
+
+class Feeds:
+    """Hybrid fan-out: push post IDs into followers' timelines, except for accounts
+    with huge followings, whose posts are pulled and merged at read time."""
+
+    def __init__(self, celebrity=10_000, keep=800):
+        self.celebrity = celebrity           # at or above this many followers, readers pull
+        self.keep = keep                     # cap on each precomputed timeline
+        self.seq = 0
+        self.writes = 0                      # timeline inserts done by fan-out
+        self.followers = defaultdict(set)    # author -> followers
+        self.following = defaultdict(set)    # user -> authors
+        self.posts = defaultdict(list)       # author -> own post IDs, oldest first
+        self.timelines = defaultdict(list)   # user -> pushed post IDs, oldest first
+
+    def is_celebrity(self, author):
+        return len(self.followers[author]) >= self.celebrity
+
+    def follow(self, user, author):
+        self.followers[author].add(user)
+        self.following[user].add(author)
+
+    def publish(self, author):
+        self.seq += 1                        # IDs grow with time (section 4)
+        post_id = self.seq
+        self.posts[author].append(post_id)
+        if self.is_celebrity(author):
+            return post_id                   # readers will pull it
+        for f in self.followers[author]:
+            tl = self.timelines[f]
+            tl.append(post_id)
+            if len(tl) > self.keep:
+                tl.pop(0)                    # timelines are capped
+            self.writes += 1
+        return post_id
+
+    def feed(self, user, n=20):
+        pushed = self.timelines[user][-n:]
+        pulled = [p for a in self.following[user] if self.is_celebrity(a)
+                  for p in self.posts[a][-n:]]
+        return sorted(pushed + pulled, reverse=True)[:n]   # newest first
+
+
+feeds = Feeds(celebrity=1_000)
+for i in range(5_000):
+    feeds.follow(f"u{i}", "star")            # 5,000 followers
+for u in ("u1", "u2", "u3"):
+    feeds.follow(u, "ana")                   # 3 followers
+feeds.publish("ana")                         # id 1: pushed to 3 timelines
+feeds.publish("star")                        # id 2: celebrity, nothing pushed
+feeds.publish("ana")                         # id 3: pushed to 3 timelines
+print(feeds.writes)                          # 6, not 5,006
+print(feeds.feed("u1"))                      # [3, 2, 1]
+print(feeds.feed("u9"))                      # [2]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="fanout.go"
+package feed
+
+import "slices"
+
+// Feeds does hybrid fan-out: push post IDs into followers' timelines, except for
+// accounts with huge followings, whose posts are pulled and merged at read time.
+type Feeds struct {
+	Celebrity int // at or above this many followers, readers pull
+	Keep      int // cap on each precomputed timeline
+	Writes    int // timeline inserts done by fan-out
+	seq       int64
+	followers map[string]map[string]bool // author → followers
+	following map[string]map[string]bool // user → authors
+	posts     map[string][]int64         // author → own post IDs, oldest first
+	timelines map[string][]int64         // user → pushed post IDs, oldest first
+}
+
+func New(celebrity, keep int) *Feeds {
+	return &Feeds{
+		Celebrity: celebrity, Keep: keep,
+		followers: map[string]map[string]bool{}, following: map[string]map[string]bool{},
+		posts: map[string][]int64{}, timelines: map[string][]int64{},
+	}
+}
+
+func (f *Feeds) isCelebrity(author string) bool { return len(f.followers[author]) >= f.Celebrity }
+
+func (f *Feeds) Follow(user, author string) {
+	if f.followers[author] == nil {
+		f.followers[author] = map[string]bool{}
+	}
+	if f.following[user] == nil {
+		f.following[user] = map[string]bool{}
+	}
+	f.followers[author][user] = true
+	f.following[user][author] = true
+}
+
+func (f *Feeds) Publish(author string) int64 {
+	f.seq++ // IDs grow with time (section 4)
+	id := f.seq
+	f.posts[author] = append(f.posts[author], id)
+	if f.isCelebrity(author) {
+		return id // readers will pull it
+	}
+	for follower := range f.followers[author] {
+		tl := append(f.timelines[follower], id)
+		if len(tl) > f.Keep {
+			tl = tl[1:] // timelines are capped
+		}
+		f.timelines[follower] = tl
+		f.Writes++
+	}
+	return id
+}
+
+func lastN(s []int64, n int) []int64 { return s[max(0, len(s)-n):] }
+
+// Feed returns the newest n post IDs for user: pushed ones plus pulled celebrity posts.
+func (f *Feeds) Feed(user string, n int) []int64 {
+	out := slices.Clone(lastN(f.timelines[user], n))
+	for author := range f.following[user] {
+		if f.isCelebrity(author) {
+			out = append(out, lastN(f.posts[author], n)...)
+		}
+	}
+	slices.Sort(out)
+	slices.Reverse(out) // newest first
+	return out[:min(n, len(out))]
+}
+```
+
+</Tab>
+</Tabs>
+
+In the run above the post from `star` cost no timeline writes at all, yet it still appears in every follower's feed, merged by ID. In production the threshold is tuned by measurement, and timelines are Redis lists written by a pool of fan-out workers consuming `PostCreated` events, so a slow fan-out delays feeds by seconds but never blocks the author's upload.
+
+### Ranking and pagination
+
+A chronological merge is the candidate set, not the final feed. A ranking model scores the few hundred candidates (affinity with the author, post type, freshness, predicted engagement) and orders them. Ranking breaks naive pagination: if the order changes between page 1 and page 2, posts repeat or vanish. The usual fix is to rank once per session, store the ordered list of IDs briefly, and make the cursor point into that snapshot.
+
+## 7. Deep dives
+
+### The media pipeline
+
+- **Pre-signed uploads.** The API checks the user and the declared size and type, then returns a URL valid for a few minutes that allows exactly one `PUT`. Large videos use multipart or resumable uploads so a dropped connection resumes instead of restarting.
+- **Asynchronous processing.** An "object created" event triggers resizing (a thumbnail and a few display widths), video transcoding into an adaptive bitrate ladder, metadata stripping and moderation. `POST /v1/posts` answers `409` until the media is ready, or the post is created as pending and published when processing ends.
+- **Delivery.** The app asks for the rendition closest to its screen width. Keys are immutable, so CDN caches never need invalidating; deleting a post deletes the database row and removes the objects later.
+
+### Likes on a viral post
+
+A single `like_count` row on a post with 50,000 likes a minute becomes a hot row. The `likes` table itself is fine (each like is a different row), so the problem is only the counter:
+
+- **Sharded counters:** keep N counter rows per post and increment a random one; read by summing.
+- **Buffered increments:** count in Redis with `INCR`, flush to the database every few seconds.
+- **Approximate display:** "1.2M likes" does not need to be exact to the unit, so the display can lag.
+
+### Unfollow, delete and privacy
+
+Pushed IDs stay in timelines after an unfollow or a deletion. Filtering at read time handles both: hydration drops deleted posts, and the feed service checks the current follow set (cached) before returning a pulled or pushed post. Private accounts are checked the same way. Reads pay a small cost so that writes do not have to chase every copy.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Celebrity posts | Hundreds of millions of timeline writes | Pull model above a follower threshold |
+| Fan-out workers fall behind | New posts appear late in feeds | Kafka buffers events; scale workers on lag; authors see their own post immediately |
+| Redis timeline shard lost | Some users' feeds are empty | Rebuild on read from follows and recent posts; replicas |
+| Upload interrupted | Partial object | Resumable uploads; the post references media only after it is complete |
+| Media processing backlog | Posts stuck as pending | Autoscale workers on queue depth; prioritise thumbnails |
+| Viral post | Hot counter row, hot cache key | Sharded or buffered counters; replicate hot keys |
+| Origin storage slow | Cold images load slowly | CDN with long TTLs on immutable keys; origin shield tier |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Split media from metadata in the first minute: "bytes go phone to object storage via pre-signed URLs and come back through the CDN; the API only handles small JSON." Then size fan-out (20 billion timeline inserts a day) and explain why pure push fails on accounts with huge followings, leading to the hybrid. Mention time-sortable IDs, that timelines hold IDs rather than posts, and what happens on unfollow and deletion. Interviewers listen for the celebrity problem and for keeping the upload path independent of fan-out.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why do feed systems stop pushing posts from accounts with very large followings?" options={["Their posts matter less to ranking", "One post would cost hundreds of millions of timeline writes and delay everyone else's fan-out, while pulling costs each reader one cached lookup", "Pushing celebrity posts would break privacy rules", "Redis lists cannot hold their post IDs"]} answer={1}>
+
+Push costs one write per follower. For an account with 100 million followers that is 100 million writes per post, which at a million writes a second ties up fan-out for over a minute and pushes into timelines of many people who will never look. Each reader follows only a few such accounts, so merging their recent posts at read time is cheap, especially since those posts are heavily cached.
+
+</MCQ>
+
+<MCQ q="Why does the app upload photos directly to object storage with a pre-signed URL?" options={["The URL encrypts the photo", "Large bodies stay off the API servers, which only check the request and sign a short-lived permission", "CDNs require it", "It removes the need for authentication"]} answer={1}>
+
+A 2 MB photo held open on an API server for the length of a mobile upload wastes memory and connections, at 1,200 uploads a second. With a pre-signed URL the API does a quick check and signs a narrowly scoped permission; object storage, which is built for exactly this, receives the bytes.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive fan-out writes per second from 100 million posts a day and 200 followers per author.">
+
+100 M × 200 = 20 B timeline inserts a day; divided by 86,400 seconds that is about 230,000 inserts per second on average, more at peak. That is why timelines are capped lists of 8-byte IDs in an in-memory store.
+
+</Question>
+
+<Question q="What does embedding the time in the post ID buy you?">
+
+IDs sort by creation time, so &quot;newest first&quot; is an index on the ID, and merging timelines is a numeric sort. Cursors can be plain IDs. Embedding the shard as well means any server can find the post's database from its ID, with no lookup service.
+
+</Question>
+
+<Question q="How much memory do precomputed timelines need for 500 M users at 800 IDs each?">
+
+500 M × 800 × 8 bytes = 3.2 TB, before overhead and replicas. That is a Redis cluster of a few dozen large nodes: expensive but entirely reasonable for the feature the product depends on.
+
+</Question>
+
+<Question q="Why can image URLs be cached at the CDN for a year?">
+
+Each rendition is written once under a new key and never modified. If the image changes, it gets a new key. Nothing ever needs invalidating, so `max-age=31536000, immutable` is safe.
+
+</Question>
+
+<Question q="A user returns after six months away. Their timeline was evicted. What happens?">
+
+The feed service rebuilds it on demand: read the follow list, fetch recent post IDs from each followed account (pull), merge, rank and write the result back as the new timeline. The first load is slower; after that, fan-out keeps it current.
+
+</Question>
+
+<Question q="You unfollow someone. Their posts are already in your timeline. How do they disappear?">
+
+The feed service filters at read time against your current follow set, so the pushed IDs are skipped. A background job may also trim them. Filtering on read is simpler than finding every pushed copy on write.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Media bypasses the API: pre-signed uploads in, CDN with immutable keys out.
+- Timelines are capped lists of post IDs, not posts; hydrate from a cache at read time.
+- Push for most authors, pull for huge accounts, merge by time-sortable ID.
+- 64-bit IDs of time, shard and sequence need no central generator and sort by time.
+- Filter deletions, unfollows and privacy at read time.
+- Viral posts are a counter problem: shard or buffer the count.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Instagram Engineering: Sharding and IDs at Instagram](https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c): the 41-bit time, 13-bit shard, 10-bit sequence ID scheme in PostgreSQL.
+- [Silberstein et al., Feeding Frenzy: Selectively Materializing Users' Event Feeds (SIGMOD 2010)](https://doi.org/10.1145/1807167.1807257): when to push and when to pull, per producer and consumer.
+- [Amazon S3: sharing objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html): how pre-signed uploads work.
+- [RFC 8246: HTTP immutable responses](https://www.rfc-editor.org/rfc/rfc8246): the `immutable` cache directive.
+
+</Reading>

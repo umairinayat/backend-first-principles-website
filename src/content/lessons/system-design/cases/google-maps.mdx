@@ -1,0 +1,703 @@
+---
+title: "Google Maps (Navigation)"
+kind: case
+number: 45
+level: hard
+module: cases-hard
+summary: "Serve map tiles from a CDN, answer continental routes in milliseconds with A* and contraction hierarchies, and turn millions of GPS pings into live traffic and better ETAs."
+---
+
+A maps product is three systems that share a road network. **Tiles** are static content: render once, cache everywhere. **Routing** is a graph algorithm problem: find the fastest path through hundreds of millions of road segments in a few milliseconds. **Traffic** is a stream processing problem: turn a firehose of noisy GPS fixes into a speed for every road, fresh within a minute or two. The interview tests whether you keep these apart, and whether you know why plain Dijkstra is not the answer.
+
+<Outcomes>
+
+- Size tiles, routing and location ingest from two assumptions, and see that each needs a different kind of system.
+- Convert a longitude and latitude into a `z/x/y` tile and explain why vector tiles stop at about zoom 14.
+- Implement A* and explain what contraction hierarchies and customisable route planning add on top of it.
+- Turn raw GPS into per-segment speeds with map matching, and blend live and historical speeds into an ETA.
+- Keep ten million active navigations on the fastest route without recomputing every route every minute.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Show the map at any zoom level, panning and rotating smoothly.
+- Route from A to B by car (walking and transit work the same way on other graphs) with an ETA.
+- Live traffic on the map, and turn-by-turn navigation that reroutes when a faster route appears.
+- Phones that opt in contribute anonymised location data for traffic.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Tiles appear instantly; a route comes back in about a second, most of it network time.
+- ETAs accurate to within a few minutes on a typical drive.
+- A jam shows up in routing within one or two minutes.
+- Navigation keeps working through a tunnel or a dead zone.
+
+</div>
+</Columns>
+
+Out of scope, and worth saying so: place search and geocoding (a search engine problem), Street View imagery, building the map data itself (surveys, imagery, edits), and transit timetables.
+
+## 2. Estimates
+
+Two assumptions carry the whole estimate: **100 million daily users**, and **10 million of them navigating at the same moment** at peak. Everything below is an assumption to be checked, not a published figure.
+
+```text title="Back of the envelope (assumptions)"
+Tiles      100 M users × 200 tiles a day                  = 20 B tile requests a day
+           20 B ÷ 86,400 s                                ≈ 230,000 /s, mostly from phone or CDN cache
+Routes     100 M × 2 route requests a day ÷ 86,400 s      ≈ 2,300 /s     (peak ×3 ≈ 7,000 /s)
+Re-checks  10 M navigations × 1 check a minute            ≈ 170,000 /s   if done naively
+Pings      10 M phones × 1 GPS fix a second               = 10 M fixes/s, uploaded in 5 s batches = 2 M uploads/s
+           10 M × ~40 bytes                               ≈ 400 MB/s into the ingest stream
+Graph      500 M directed road segments × ~20 bytes       ≈ 10 GB, ~20 GB with shortcuts: fits in RAM
+Tiles      358 M tiles for zooms 0–14 × ~20 KB average    ≈ 7 TB, versioned and immutable
+```
+
+Four conclusions shape the design:
+
+1. **Tiles are a CDN problem.** Pre-build them, version them, give them long cache lifetimes. The origin barely sees tile traffic.
+2. **The road graph fits in one server's memory.** Every routing server holds a complete copy (or one continent) and answers queries alone. Routing scales by adding replicas; no database sits on the query path.
+3. **Keeping routes fresh costs more than computing them.** Naive re-checks are 25 times the initial route traffic; re-check only navigations whose remaining route changed.
+4. **Location pings are a firehose for a stream processor**, never rows in a database.
+
+The tile pyramid explains why the map stops pre-building tiles at some zoom. Each level has four times as many tiles as the one above it:
+
+```chart bar scale=log unit="tiles" title="Tiles needed to cover the world at each zoom level (4^z)"
+Zoom 0: 1
+Zoom 5: 1024
+Zoom 10: 1048576
+Zoom 14: 268435456 {accent}
+Zoom 18: 68719476736
+Zoom 21: 4398046511104 {warn}
+```
+
+Zoom 21 would need 4.4 trillion tiles. A common approach with vector tiles is to build up to zoom 14 and let the phone **overzoom**: it draws zoom 15 to 21 from the zoom-14 data, because vector geometry scales without getting blurry.
+
+## 3. API
+
+Tiles are plain static files: `GET /tiles/v42/{z}/{x}/{y}.mvt`, where `v42` is the tileset version. Because a versioned URL never changes content, the response carries `Cache-Control: public, max-age=31536000, immutable` and the CDN answers almost every request.
+
+Routing is a `POST`, because the request can carry several waypoints and options:
+
+```wire http label="POST https://maps.example.com/v1/routes" dir="phone → server" title="Asking for a route"
+POST /v1/routes HTTP/1.1  # One route request, possibly with alternatives
+Host: maps.example.com  # The API host; tiles come from the CDN host
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Per-app key or user token: rate limits
+Content-Type: application/json  # How to read the body
+Content-Length: 100  # ^
+  # Empty line: headers end
+{"origin":{"lat":31.51,"lng":74.344},  # Two points in Lahore
+ "destination":{"lat":31.4504,"lng":74.2935},  # ^
+ "mode":"drive"}  # Exactly 100 bytes, newlines included
+```
+
+```wire http label="Response" dir="server → phone" title="The route, its ETA and its shape"
+HTTP/1.1 200 OK  # A route was found
+Content-Type: application/json  # How to read the body
+Content-Length: 137  # ^
+  # Empty line: headers end
+{"routes":[{"id":"r_7Hc2","distanceM":9840,  # Fastest first; alternatives would follow
+ "durationS":1260,"typicalDurationS":1020,  # 21 min now, 17 without traffic
+ "polyline":"ohi_E_iwdMbhAr]ziBfw@baBbzBj}ArhB"}]}  # Encoded polyline: 5 points to draw
+```
+
+The encoded polyline format stores each point as a delta from the previous one in printable characters, so long routes stay small.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /tiles/v42/{z}/{x}/{y}.mvt` | One vector tile | `200`, `304` on revalidation | `404` outside the tileset |
+| `POST /v1/routes` | Routes and ETAs between points | `200` | `400` bad coordinates, `422` no route exists, `429` |
+| `POST /v1/navigations` | Start guidance on a chosen route | `201` | `404` route expired |
+| `POST /v1/navigations/{id}/locations` | Upload a batch of GPS fixes; the reply may carry a better route | `200` | `410` navigation ended, `413` batch too large |
+| `DELETE /v1/navigations/{id}` | Arrived or cancelled | `204` | `404` |
+
+Piggybacking "faster route available" on the location upload means navigation needs no separate push channel.
+
+## 4. Data model
+
+The map's source of truth is a spatial database that the offline build reads. The routing servers never query it: a build job compiles it into compact arrays and ships them as files.
+
+```sql title="schema.sql (PostgreSQL + PostGIS)"
+CREATE TABLE road_segments (
+  segment_id     bigint PRIMARY KEY,
+  from_node      bigint   NOT NULL,                  -- intersections are graph nodes
+  to_node        bigint   NOT NULL,                  -- one row per direction of travel
+  geom           geometry(LineString, 4326) NOT NULL,
+  length_m       real     NOT NULL,
+  road_class     smallint NOT NULL,                  -- 0 motorway … 6 service road
+  free_flow_kmh  smallint NOT NULL,                  -- speed with no traffic
+  restrictions   jsonb                               -- turn bans, vehicle limits, tolls
+);
+
+-- Map matching asks "which segments lie within 30 m of this GPS fix?"
+CREATE INDEX road_segments_geom ON road_segments USING gist (geom);
+
+-- Typical speed for each 15-minute slot of the week (672 slots), learned from history.
+CREATE TABLE speed_profiles (
+  segment_id bigint   NOT NULL,
+  slot       smallint NOT NULL CHECK (slot BETWEEN 0 AND 671),
+  kmh        real     NOT NULL,
+  PRIMARY KEY (segment_id, slot)                     -- ETA lookups read one segment's week
+);
+```
+
+Each access pattern gets its own layout:
+
+- **Routing** reads "all edges leaving node `u`" millions of times a second, so the build writes compressed sparse rows: an offsets array per node plus target and weight arrays, about 20 bytes per edge, read from RAM with no pointers to chase.
+- **Map matching** asks "which roads are near this point", answered by the GiST index (or an in-memory grid per tile).
+- **Live speeds** are a small, hot map `segment_id → {kmh, samples, updatedAt}`, rewritten every minute by the stream job. Segments without recent data fall back to `speed_profiles`.
+
+## 5. Architecture
+
+```arch title="Maps: tiles, routing and traffic are three separate paths"
+direction down
+phone: Phone [mobile] (draws vector tiles)
+cdn: Tile CDN [cdn] (immutable, versioned)
+gw: API gateway [gateway] (auth, rate limits)
+tiles: Tile store [storage] (pre-built .mvt)
+route: Routing × N [server] (whole graph in RAM)
+ingest: Location ingest [stream] (Kafka)
+match: Map matching [worker] (per-minute speeds)
+speeds: Live speeds [cache] (segment → km/h)
+build: Offline build [worker] (map data → graph, tiles)
+phone -> cdn: GET tile {main}
+cdn -> tiles: miss
+phone -> gw: routes, pings
+gw -> route
+gw ~> ingest
+ingest ~> match
+match -> speeds
+speeds ~> route: new weights
+build -> tiles
+build -> route: graph files
+```
+
+The three paths share almost nothing at request time: tiles come from the CDN, routes from stateless servers holding the graph and current weights in memory, and pings flow into a stream that a map-matching job turns into speeds. The offline build produces both the tiles and the routing graph from one map version, so what the user sees and what the router uses always agree.
+
+Press Play to watch navigation and the traffic loop:
+
+<Viz kind="flow" spec={{"nodes":[["u","Phone",70,190,"client"],["cdn","Tile CDN",250,50,"cdn"],["rt","Routing service",300,260,"svc"],["g","Road graph + shortcuts",530,330,"db"],["loc","Location ingest",300,140,"queue"],["tr","Traffic processor",530,140,"svc"],["sp","Live segment speeds",740,230,"cache"]],"scenarios":[{"name":"Navigate","steps":[["u","cdn","GET tiles z15","Vector tiles render on the device; only visible tiles are fetched."],["u","rt","route Liberty → Gulberg",""],["rt","g","shortest path (contraction hierarchies)","Precomputed shortcuts make continental routes take milliseconds instead of minutes with plain Dijkstra."],["rt","sp","weight by live speeds","ETA = Σ segment length / current speed, adjusted by an ML model."],["rt","u","route + ETA","","ok"]]},{"name":"Live traffic","steps":[["u","loc","GPS pings (anonymised)","","async"],["loc","tr","stream","Map-match pings to road segments."],["tr","sp","update speeds","A jam on a segment shows up within a minute or two."],["rt","u","faster route found","Active navigations are re-checked periodically.","ok"]]}]}} />
+
+### Navigation, step by step
+
+```sequence title="A navigation session: route once, then stay current"
+P: Phone [mobile]
+R: Routing [server]
+I: Location ingest [stream]
+S: Live speeds [cache]
+P -> R: POST /v1/routes
+note over R: Query graph + current weights
+R --> P: route, ETA 21 min {ok}
+loop every 5 s while driving
+P ~> I: batch of 5 GPS fixes
+end
+note over I,S: map matching → speed per segment
+S ~> R: new weights (once a minute)
+P -> R: POST …/locations
+R --> P: faster route, saves 4 min {ok}
+```
+
+The phone holds the route geometry and turn list, so guidance continues with no connection. The server's job during the drive is to notice when the remaining route is no longer the best, and say so in its reply to the next location upload.
+
+## 6. Tiles
+
+The world is projected onto a square with **Web Mercator** and cut into a pyramid: zoom 0 is one tile, and each zoom level splits every tile into four. A tile is addressed by `z/x/y`. This XYZ scheme is the de facto standard across web maps, and Google's Maps JavaScript API documents the same projection and tile coordinates. At zoom 15 one tile spans about 1.2 km at the equator (40,075 km ÷ 2¹⁵).
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="tile.js"
+// Which XYZ tile contains this point? (Web Mercator, as on most web maps)
+export function lonLatToTile(lon, lat, z) {
+  const n = 2 ** z;                                   // tiles per side at this zoom
+  const phi = (lat * Math.PI) / 180;
+  const x = Math.floor(((lon + 180) / 360) * n);
+  const y = Math.floor(((1 - Math.log(Math.tan(phi) + 1 / Math.cos(phi)) / Math.PI) / 2) * n);
+  return { z, x, y };
+}
+
+lonLatToTile(74.344, 31.51, 15); // { z: 15, x: 23150, y: 13359 }
+// Its parent at zoom 14 is one bit shift away: { z: 14, x: 11575, y: 6679 }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="tile.py"
+import math
+
+def lonlat_to_tile(lon: float, lat: float, z: int) -> tuple[int, int, int]:
+    n = 2 ** z                                    # tiles per side at this zoom
+    phi = math.radians(lat)
+    x = math.floor((lon + 180) / 360 * n)
+    y = math.floor((1 - math.log(math.tan(phi) + 1 / math.cos(phi)) / math.pi) / 2 * n)
+    return z, x, y
+
+lonlat_to_tile(74.344, 31.51, 15)  # (15, 23150, 13359)
+# Its parent at zoom 14 is one bit shift away: (14, 23150 >> 1, 13359 >> 1) == (14, 11575, 6679)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="tile.go"
+package tiles
+
+import "math"
+
+// LonLatToTile returns the XYZ tile (Web Mercator) that contains a point.
+// LonLatToTile(74.344, 31.51, 15) == (23150, 13359); its zoom-14 parent is (11575, 6679).
+func LonLatToTile(lon, lat float64, z int) (x, y int) {
+	n := math.Exp2(float64(z)) // tiles per side at this zoom
+	phi := lat * math.Pi / 180
+	x = int(math.Floor((lon + 180) / 360 * n))
+	y = int(math.Floor((1 - math.Log(math.Tan(phi)+1/math.Cos(phi))/math.Pi) / 2 * n))
+	return x, y
+}
+```
+
+</Tab>
+</Tabs>
+
+**Raster tiles** are pictures: one set per style, language and screen density, and labels blur when the map rotates. **Vector tiles** (the Mapbox Vector Tile format, protocol buffers) carry geometry and attributes, and the phone styles and draws them: dark mode or another language needs no new tiles, rotation stays sharp, downloads are smaller, and overzoom works. A map data change rebuilds only the tiles whose area changed, under a new version in the URL, so caches never mix old and new tiles in one view.
+
+## 7. Routing: from Dijkstra to milliseconds
+
+Model the road network as a directed graph: intersections are nodes, road segments are edges, and an edge's weight is the **time** to drive it. The fastest route is a shortest path.
+
+**Dijkstra** settles nodes in order of distance from the start, exploring a disc around the origin until it reaches the destination. On a continental graph a long route settles tens of millions of nodes: correct, and far too slow.
+
+**A\*** adds a heuristic `h(u)`, a lower bound on the time still needed from `u` to the target, and settles nodes in order of `distance so far + h(u)`. The search leans towards the destination. The answer stays optimal as long as `h` never overestimates, which is why the heuristic below divides the straight-line distance by the **highest** speed on the network, not the typical one.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="route.js"
+// Binary min-heap of [priority, node]; ties go to the smaller node id.
+const less = (p, q) => p[0] < q[0] || (p[0] === q[0] && p[1] < q[1]);
+class MinHeap {
+  a = [];
+  get size() { return this.a.length; }
+  push(x) {
+    const a = this.a; a.push(x);
+    for (let i = a.length - 1, p; i > 0 && less(a[i], a[(p = (i - 1) >> 1)]); i = p) [a[i], a[p]] = [a[p], a[i]];
+  }
+  pop() {
+    const a = this.a, top = a[0], last = a.pop();
+    if (a.length) {
+      a[0] = last;
+      for (let i = 0, m; ; i = m) {
+        const l = 2 * i + 1, r = l + 1; m = i;
+        if (l < a.length && less(a[l], a[m])) m = l;
+        if (r < a.length && less(a[r], a[m])) m = r;
+        if (m === i) break;
+        [a[i], a[m]] = [a[m], a[i]];
+      }
+    }
+    return top;
+  }
+}
+
+// graph.edges[u] = [[v, seconds], …]; graph.xy[u] = [x km, y km]
+export function route(graph, src, dst, { topKmh = 100, useHeuristic = true } = {}) {
+  const h = (u) => {                                   // straight line at top speed: never overestimates
+    if (!useHeuristic) return 0;                       // h = 0 turns A* into Dijkstra
+    const dx = graph.xy[dst][0] - graph.xy[u][0], dy = graph.xy[dst][1] - graph.xy[u][1];
+    return (Math.sqrt(dx * dx + dy * dy) / topKmh) * 3600;
+  };
+  const dist = new Map([[src, 0]]), prev = new Map(), done = new Set();
+  const heap = new MinHeap();
+  heap.push([h(src), src]);
+  while (heap.size) {
+    const [, u] = heap.pop();
+    if (done.has(u)) continue;                         // stale entry: u was settled already
+    done.add(u);
+    if (u === dst) break;
+    for (const [v, w] of graph.edges[u]) {
+      const d = dist.get(u) + w;
+      if (d < (dist.get(v) ?? Infinity)) {
+        dist.set(v, d); prev.set(v, u);
+        heap.push([d + h(v), v]);
+      }
+    }
+  }
+  const path = [dst];
+  while (path[0] !== src) path.unshift(prev.get(path[0]));
+  return { seconds: dist.get(dst), settled: done.size, path };
+}
+
+// 30 × 30 grid of 1 km blocks. Row 15 is a 100 km/h road, every other street 30 km/h.
+const N = 30, node = (i, j) => j * N + i;
+const graph = { xy: [], edges: [] };
+for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { graph.xy[node(i, j)] = [i, j]; graph.edges[node(i, j)] = []; }
+const link = (a, b, kmh) => {
+  const s = 3600 / kmh;                                // seconds to drive 1 km
+  graph.edges[a].push([b, s]); graph.edges[b].push([a, s]);
+};
+for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+  if (i + 1 < N) link(node(i, j), node(i + 1, j), j === 15 ? 100 : 30);
+  if (j + 1 < N) link(node(i, j), node(i, j + 1), 30);
+}
+
+const [a, b] = [node(2, 12), node(27, 17)];
+const d = route(graph, a, b, { useHeuristic: false });
+console.log(`Dijkstra: ${d.seconds} s, settled ${d.settled} nodes`);  // Dijkstra: 1500 s, settled 380 nodes
+const s = route(graph, a, b);
+console.log(`A*:       ${s.seconds} s, settled ${s.settled} nodes`);  // A*:       1500 s, settled 148 nodes
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="route.py"
+import heapq, math
+
+def route(graph, src, dst, top_kmh=100, use_heuristic=True):
+    """graph["edges"][u] = [(v, seconds), ...]; graph["xy"][u] = (x_km, y_km)"""
+    def h(u):                                    # straight line at top speed: never overestimates
+        if not use_heuristic:
+            return 0                             # h = 0 turns A* into Dijkstra
+        dx = graph["xy"][dst][0] - graph["xy"][u][0]
+        dy = graph["xy"][dst][1] - graph["xy"][u][1]
+        return math.sqrt(dx * dx + dy * dy) / top_kmh * 3600
+
+    dist, prev, done = {src: 0}, {}, set()
+    heap = [(h(src), src)]                       # (priority, node): ties go to the smaller id
+    while heap:
+        _, u = heapq.heappop(heap)
+        if u in done:
+            continue                             # stale entry: u was settled already
+        done.add(u)
+        if u == dst:
+            break
+        for v, w in graph["edges"][u]:
+            d = dist[u] + w
+            if d < dist.get(v, math.inf):
+                dist[v], prev[v] = d, u
+                heapq.heappush(heap, (d + h(v), v))
+
+    path = [dst]
+    while path[-1] != src:
+        path.append(prev[path[-1]])
+    return dist[dst], len(done), path[::-1]
+
+# 30 x 30 grid of 1 km blocks. Row 15 is a 100 km/h road, every other street 30 km/h.
+N = 30
+node = lambda i, j: j * N + i
+graph = {"xy": {}, "edges": {}}
+for j in range(N):
+    for i in range(N):
+        graph["xy"][node(i, j)], graph["edges"][node(i, j)] = (i, j), []
+
+def link(a, b, kmh):
+    s = 3600 / kmh                               # seconds to drive 1 km
+    graph["edges"][a].append((b, s))
+    graph["edges"][b].append((a, s))
+
+for j in range(N):
+    for i in range(N):
+        if i + 1 < N:
+            link(node(i, j), node(i + 1, j), 100 if j == 15 else 30)
+        if j + 1 < N:
+            link(node(i, j), node(i, j + 1), 30)
+
+a, b = node(2, 12), node(27, 17)
+secs, settled, _ = route(graph, a, b, use_heuristic=False)
+print(f"Dijkstra: {secs:.0f} s, settled {settled} nodes")  # Dijkstra: 1500 s, settled 380 nodes
+secs, settled, _ = route(graph, a, b)
+print(f"A*:       {secs:.0f} s, settled {settled} nodes")  # A*:       1500 s, settled 148 nodes
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="route.go"
+package main
+
+import (
+	"container/heap"
+	"fmt"
+	"math"
+)
+
+type Edge struct {
+	To      int
+	Seconds float64
+}
+
+type Graph struct {
+	XY    [][2]float64 // km
+	Edges [][]Edge
+}
+
+type item struct {
+	prio float64
+	node int
+}
+
+// pq is a min-heap of items; ties go to the smaller node id.
+type pq []item
+
+func (q pq) Len() int { return len(q) }
+func (q pq) Less(i, j int) bool {
+	return q[i].prio < q[j].prio || (q[i].prio == q[j].prio && q[i].node < q[j].node)
+}
+func (q pq) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *pq) Push(x any)   { *q = append(*q, x.(item)) }
+func (q *pq) Pop() any {
+	old := *q
+	it := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return it
+}
+
+// Route is A* with a straight-line-at-top-speed heuristic; useHeuristic=false makes it Dijkstra.
+func Route(g *Graph, src, dst int, topKmh float64, useHeuristic bool) (float64, int, []int) {
+	h := func(u int) float64 {
+		if !useHeuristic {
+			return 0
+		}
+		dx, dy := g.XY[dst][0]-g.XY[u][0], g.XY[dst][1]-g.XY[u][1]
+		return math.Sqrt(dx*dx+dy*dy) / topKmh * 3600
+	}
+	dist := map[int]float64{src: 0}
+	prev := map[int]int{}
+	done := map[int]bool{}
+	q := &pq{{h(src), src}}
+	for q.Len() > 0 {
+		u := heap.Pop(q).(item).node
+		if done[u] {
+			continue // stale entry: u was settled already
+		}
+		done[u] = true
+		if u == dst {
+			break
+		}
+		for _, e := range g.Edges[u] {
+			d := dist[u] + e.Seconds
+			if old, seen := dist[e.To]; !seen || d < old {
+				dist[e.To], prev[e.To] = d, u
+				heap.Push(q, item{d + h(e.To), e.To})
+			}
+		}
+	}
+	path := []int{dst}
+	for path[0] != src {
+		path = append([]int{prev[path[0]]}, path...)
+	}
+	return dist[dst], len(done), path
+}
+
+func main() {
+	const n = 30 // 30 × 30 grid of 1 km blocks; row 15 is a 100 km/h road, the rest 30 km/h
+	node := func(i, j int) int { return j*n + i }
+	g := &Graph{XY: make([][2]float64, n*n), Edges: make([][]Edge, n*n)}
+	link := func(a, b int, kmh float64) {
+		s := 3600 / kmh // seconds to drive 1 km
+		g.Edges[a] = append(g.Edges[a], Edge{b, s})
+		g.Edges[b] = append(g.Edges[b], Edge{a, s})
+	}
+	for j := 0; j < n; j++ {
+		for i := 0; i < n; i++ {
+			g.XY[node(i, j)] = [2]float64{float64(i), float64(j)}
+			if i+1 < n {
+				kmh := 30.0
+				if j == 15 {
+					kmh = 100
+				}
+				link(node(i, j), node(i+1, j), kmh)
+			}
+			if j+1 < n {
+				link(node(i, j), node(i, j+1), 30)
+			}
+		}
+	}
+	src, dst := node(2, 12), node(27, 17)
+	s, k, _ := Route(g, src, dst, 100, false)
+	fmt.Printf("Dijkstra: %.0f s, settled %d nodes\n", s, k) // Dijkstra: 1500 s, settled 380 nodes
+	s, k, _ = Route(g, src, dst, 100, true)
+	fmt.Printf("A*:       %.0f s, settled %d nodes\n", s, k) // A*:       1500 s, settled 148 nodes
+}
+```
+
+</Tab>
+</Tabs>
+
+Both searches find the same 1,500-second route (3 km up to the fast road, 25 km along it, 2 km up), but A\* settles 148 nodes instead of 380. On real road networks the gain is smaller than you might hope: the heuristic must assume motorway speed everywhere, so on slow city streets it badly underestimates and the search spreads out again. A\* alone does not get a cross-country route into a few milliseconds. Preprocessing does.
+
+### Contraction hierarchies
+
+The idea behind **contraction hierarchies** (Geisberger and others, 2008) is that most of a long route runs on a few important roads, so precompute shortcuts that skip the unimportant ones.
+
+```flow title="Preprocessing: contract every node once, least important first"
+pick: Take the least important node v
+wit: Shorter path u→w that avoids v? [decision]
+skip: No shortcut needed
+add: Add shortcut u→w
+rank: Remove v, give it the next rank
+more: Nodes left? [decision]
+done: Graph + shortcuts + ranks {ok}
+pick -> wit {main}
+wit -> skip: yes
+wit -> add: no {main}
+skip -> rank
+add -> rank {main}
+rank -> more {main}
+more -> pick: yes
+more -> done: no {main}
+```
+
+For each pair of neighbours `u` and `w` of the node `v` being removed, a small "witness search" checks whether another path is at least as short as `u → v → w`. If not, a shortcut `u → w` with the combined weight preserves every shortest distance. Importance is a heuristic score (typically how many shortcuts removing the node would add), so quiet residential corners go first and motorway junctions last.
+
+The query is a **bidirectional Dijkstra in which each search only moves upward** in rank: forward from the origin, backward from the destination. Both climb quickly onto the top-ranked roads and meet there. The meeting node with the smallest total is the answer, and each shortcut is unpacked recursively into the original segments to draw the route. In the published experiments on continental road networks, each search settles only a few hundred nodes, so queries take well under a millisecond.
+
+The catch is traffic. Shortcut weights bake in the weights of the edges underneath, so when a jam changes edge weights, the affected shortcuts are wrong.
+
+<Compare left="Contraction hierarchies (CH)" right="Customisable route planning (CRP)">
+<div>
+
+- Fastest queries: two tiny upward searches.
+- Preprocessing depends on the weights and takes minutes or more for a continent; new weights mean redoing it (or using the customisable variant, CCH).
+- Great for static weights: walking, cycling, historical profiles.
+
+</div>
+<div>
+
+- Partition the graph into nested cells once, from the road topology alone.
+- "Customisation" recomputes distances between each cell's boundary nodes, only for cells whose roads changed.
+- Queries are somewhat slower than CH but still interactive.
+- Built for changing weights such as live traffic. Described by Microsoft Research in 2011.
+
+</div>
+</Compare>
+
+Open-source engines show the same trade-off: OSRM offers both a CH pipeline and a multi-level Dijkstra (MLD) pipeline from the CRP family, the one designed for cheap weight updates. A common design for traffic is a CRP-style metric customised every minute from live speeds, with a CH over historical profiles for non-traffic modes.
+
+## 8. Live traffic and ETAs
+
+### From GPS fixes to segment speeds
+
+Raw GPS is noisy: a fix can be 10 to 30 m off, enough to land on a parallel road or the wrong side of a junction. **Map matching** snaps a trace onto the road network. The standard approach (Newson and Krumm, 2009) is a hidden Markov model: candidate segments near each fix are the hidden states, the probability of a fix given a segment falls off with distance, and the probability of moving from one candidate to the next is high when the driving distance between them matches the straight-line distance between the fixes. The Viterbi algorithm picks the most likely sequence of segments for the whole trace.
+
+Each matched segment yields a sample (length ÷ time spent on it), and a stream job keeps a robust per-minute average such as the median per segment. Two guards matter:
+
+- **Privacy.** Strip identifiers at ingest, drop the first and last few hundred metres of each trip, and publish a speed only when enough distinct devices contributed.
+- **Spoofing.** In 2020 an artist created a fake jam in Berlin by pulling a handcart of 99 phones down a street. Cap each device's weight and require independent signals before trusting a sudden change.
+
+```timeline title="From a jam forming to a driver being rerouted (assumed budget)" unit="s"
+Phone batches fixes | 0-5 send "5 s"
+Ingest stream | 5-7 io
+Map matching | 7-37 cpu "30 s of trace"
+Per-minute aggregate | 37-97 wait "1-minute window"
+Customise weights | 97-107 cpu "10 s"
+Re-check affected routes | 107-137 ok "within 30 s"
+mark 120 "about 2 minutes" {warn}
+```
+
+### The ETA
+
+An ETA is not distance divided by current speed: you reach the last segment of a 45-minute drive 45 minutes from now. A time-dependent ETA walks the route and uses, for each segment, the speed expected **when you will arrive there**: the live speed for near segments, the historical profile for that 15-minute slot of the week for far ones, and a blend in between. Add turn costs and waits at signals, then correct the sum with a model trained on predicted versus actual trip times; Google and DeepMind have published work on ETA prediction with graph neural networks for this kind of correction.
+
+### Re-routing ten million drivers
+
+Naive re-checking costs about 170,000 route queries a second, and almost all of them return the route the driver is already on. Two changes remove most of that work:
+
+1. **Index active routes by segment.** When a minute's speeds arrive, only segments whose speed changed beyond a threshold trigger work, and only navigations with those segments still ahead are re-checked.
+2. **Re-check from the current position.** The remaining route, and so each query, shrinks as the driver progresses.
+
+Report a better route only when the saving is worth a surprise turn, for example more than 2 minutes and 10% of the remaining time; otherwise the route flickers between near-equal options.
+
+## 9. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A routing server dies | Its in-flight queries fail | Stateless: the gateway retries on another replica. Keep warm spares, since loading a 20 GB graph takes minutes |
+| A bad map release (a bridge missing) | Absurd detours or "no route" | Canary each graph version against a regression set of known routes; roll back by switching versions |
+| Ingest falls behind | Live speeds go stale | Fall back to historical profiles after a few minutes; show "traffic data delayed" |
+| A motorway closes during rush hour | Hundreds of thousands of re-checks at once | Segment index limits work to affected drivers; spread re-checks with jitter; offer the same alternative to everyone, then watch it fill up |
+| Coordinated fake pings | Phantom jams | Per-device caps, distinct-device thresholds, cross-checks with other sources |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Split the problem first: "Tiles are static and go to a CDN; routing is an in-memory graph search on replicated servers; traffic is a streaming pipeline that updates the weights." Then go deep on routing: why Dijkstra settles too many nodes, why A\* needs an admissible heuristic and still is not enough, how contraction hierarchies precompute shortcuts and query with two upward searches, and why live traffic pushes you towards a customisable approach like CRP. Interviewers listen for map matching, for time-dependent ETAs, and for noticing that re-routing millions of drivers costs more than the first route.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Traffic weights change every minute across a continent. Which routing approach fits best?" options={["Plain contraction hierarchies, fully rebuilt every minute", "A partition-based approach such as CRP, where only cells whose weights changed are re-customised", "Precompute all-pairs shortest paths with Floyd–Warshall", "Plain Dijkstra with no preprocessing, so weights are always current"]} answer={1}>
+
+CRP separates the expensive, weight-independent part (partitioning the graph into cells) from a cheap customisation step that recomputes boundary distances for the current weights, and only for cells whose roads changed. Rebuilding a full CH every minute is too slow, all-pairs shortest paths is impossible at hundreds of millions of nodes, and plain Dijkstra settles far too many nodes per query.
+
+</MCQ>
+
+<MCQ q="A point falls in tile z=15, x=23150, y=13359. Which tile at zoom 14 contains it?" options={["z=14, x=46300, y=26718", "z=14, x=11575, y=6679", "z=14, x=11575, y=6680", "z=14, x=23150, y=13359"]} answer={1}>
+
+Each zoom level doubles the tiles per side, so the parent is found by halving both coordinates and rounding down: 23150 ÷ 2 = 11575 and 13359 ÷ 2 = 6679.5, which becomes 6679. In code that is a right shift by one bit.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why must the A* heuristic use the highest speed on the network rather than the average?">
+
+A* returns the optimal route only if the heuristic never overestimates the remaining time. Straight-line distance at the highest possible speed is a lower bound on any real route's time. Using an average speed would overestimate whenever a fast road exists, and A* could return a slower route.
+
+</Question>
+
+<Question q="Derive the naive re-routing load and explain why it dominates.">
+
+10 million concurrent navigations each re-checked once a minute is 10 M ÷ 60 ≈ 170,000 route queries a second, against about 7,000 new routes a second at peak. Almost all of those re-checks return the same route, so index routes by segment and only re-check navigations whose remaining segments changed speed.
+
+</Question>
+
+<Question q="What does a contraction hierarchies query look like?">
+
+A bidirectional Dijkstra: a forward search from the origin and a backward search from the destination, each relaxing only edges that lead to higher-ranked nodes (including shortcuts). They meet near the top of the hierarchy; the best meeting node gives the distance, and shortcuts are unpacked into real segments to produce the path.
+
+</Question>
+
+<Question q="Why is map matching needed before computing segment speeds?">
+
+GPS fixes are often 10 to 30 m off, enough to land on a parallel road or the wrong side of a junction. Attributing speeds to the wrong segment would invent jams and hide real ones. A hidden Markov model with Viterbi decoding picks the sequence of segments that best explains the whole trace, using both distance to each road and whether the driving distance between candidates is plausible.
+
+</Question>
+
+<Question q="Why do vector tile pipelines commonly stop at zoom 14?">
+
+Each zoom level has four times the tiles of the one above: zoom 14 already has about 268 million, zoom 21 about 4.4 trillion. Vector tiles hold geometry rather than pixels, so the phone can draw higher zooms from zoom-14 data without blurring (overzoom).
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Three systems: tiles on a CDN, routing on in-memory graph replicas, traffic in a stream processor.
+- Tiles are `z/x/y` in Web Mercator; each zoom has four times the tiles; vector tiles overzoom past zoom 14.
+- Dijkstra is correct but slow; A\* needs an admissible heuristic and is still not enough at continental scale.
+- Contraction hierarchies add shortcuts and answer with two upward searches; CRP-style partitioning handles changing traffic weights.
+- Map matching (HMM + Viterbi) turns noisy GPS into per-segment speeds; protect privacy and resist spoofing.
+- ETAs use the speed expected when you reach each segment, and re-routing must be targeted, not periodic for everyone.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [OpenStreetMap wiki: Slippy map tilenames](https://wiki.openstreetmap.org/wiki/Slippy_map_tilenames): the `z/x/y` scheme and the conversion formulas in many languages.
+- [Google Maps JavaScript API: map and tile coordinates](https://developers.google.com/maps/documentation/javascript/coordinates): world, pixel and tile coordinates in Web Mercator.
+- [Mapbox Vector Tile specification](https://github.com/mapbox/vector-tile-spec): how geometry and attributes are encoded in a vector tile.
+- [Contraction hierarchies (Wikipedia)](https://en.wikipedia.org/wiki/Contraction_hierarchies): preprocessing, witness searches and the upward bidirectional query, with references to the original papers.
+- [OSRM (Open Source Routing Machine)](https://github.com/Project-OSRM/osrm-backend): a production routing engine with both CH and multi-level Dijkstra pipelines.
+
+</Reading>

@@ -1,0 +1,188 @@
+---
+title: "Security, Scale and Concurrency"
+kind: module
+module: security-scale-concurrency
+summary: "Defending, measuring and growing a system"
+---
+
+## Overview
+
+This module is about systems under pressure: from attackers, from load, and from many things happening at once. We think like an attacker, measure performance before optimising, scale from one server to many regions, and build a precise mental model of concurrency and parallelism.
+
+## How the chapters fit together
+
+All four chapters describe the same system once it has outgrown a single server: many clients (some of them hostile) reach a fleet of identical servers, each handling many requests at once, all sharing a cache and a database.
+
+```arch title="A system under load and under attack, labelled by chapter"
+direction down
+users: Users [user] (Ch 21: measure p99, not averages)
+atk: Attacker [attacker] (Ch 20: same door, hostile input)
+cdn: CDN [cdn] (Ch 22: content at the edge)
+lb: Load balancer [lb] (Ch 22: health checks)
+a1: API server 1 [server] (Ch 22: stateless, any can answer)
+a2: API server 2 [server] (Ch 23: many requests at once)
+redis: Redis [cache] (Ch 21–22: cache, sessions)
+pg: Postgres primary [db] (Ch 21: indexes, pooling)
+rep: Read replica [db] (Ch 22: replication lag)
+users -> cdn {main}
+atk -> cdn {err}
+cdn -> lb {main}
+lb -> a1, a2
+a1, a2 -> redis
+a1, a2 -> pg
+pg ~> rep
+a1, a2 -> rep
+```
+
+[Backend Security: The Attacker’s Mindset](/backend/security/) starts from the uncomfortable fact that attackers use the same front door as your users, so every input is suspect and authorization must be checked where data is accessed. [Scaling and Performance: Thinking Clearly Under Load](/backend/scaling-part-1/) teaches you to measure that system (latency percentiles, throughput, utilization) and to fix the classic bottlenecks inside one server and one database first: missing indexes, N+1 queries, exhausted connection pools. [Scaling and Performance: From One Server to the World](/backend/scaling-part-2/) then grows it outwards: stateless servers behind a load balancer, read replicas and their lag, sharding, and CDNs. [Concurrency and Parallelism: I/O-Bound vs CPU-Bound](/backend/concurrency/) looks inside each server box, at how threads, event loops and goroutines let one process wait on hundreds of requests at once, and at the race conditions that follow.
+
+## What you will be able to do
+
+<Outcomes>
+
+- Prevent injection, broken access control, SSRF and credential leaks; hash passwords correctly.
+- Measure with percentiles, profile with flame graphs and find the real bottleneck.
+- Use connection pooling, caching and indexing before scaling hardware.
+- Scale out with stateless servers, load balancers, replicas, sharding and CDNs.
+- Distinguish I/O-bound from CPU-bound work and choose threads, event loops or goroutines.
+- Recognise race conditions, including in single-threaded async code.
+
+</Outcomes>
+
+## Key concepts
+
+<Definitions>
+  <Term name="BOLA / IDOR">Accessing another user’s object by changing an ID in the request; number one in the OWASP API Security Top 10.</Term>
+  <Term name="SSRF">Tricking a server into sending requests to a destination the attacker chooses, often an internal address such as a cloud metadata endpoint.</Term>
+  <Term name="Percentiles">p50, p95, p99: latency distribution, not averages.</Term>
+  <Term name="Little’s law">Average concurrency = arrival rate × average time in the system, for a system in a steady state.</Term>
+  <Term name="Replication lag">Delay before a write reaches read replicas.</Term>
+  <Term name="Event loop">One thread running callbacks when I/O completes.</Term>
+  <Term name="Race condition">A result that depends on the timing of concurrent operations.</Term>
+</Definitions>
+
+## Cheat sheet
+
+| Symptom | First thing to check |
+| --- | --- |
+| Slow endpoint | Trace it; look for N+1 queries and missing indexes |
+| Database connection errors | Pool size × instances vs max_connections; add PgBouncer |
+| High p99, normal p50 | Lock contention, GC pauses, slow dependencies, cold caches |
+| Latency climbs steeply as load grows | A resource near saturation: queues grow sharply past roughly 70–80% utilization |
+| CPU near 100% | Profile with a flame graph; move heavy work off the request path |
+| Stale reads after write | Replication lag; read your own writes from the primary |
+| Node.js freezes | CPU work blocking the event loop; use worker threads or a queue |
+
+## Hands-on project: Attack, load and fix
+
+Treat your project as a target and a benchmark.
+
+### Project architecture
+
+```arch title="The test bench you will build around your API"
+direction down
+k6: k6 [terminal] (constant arrival rate)
+zap: OWASP ZAP [attacker] (scans and fuzzes)
+prof: Profiler [cpu] (flame graphs)
+proxy: Nginx or Caddy [lb] (round robin, health checks)
+a1: API instance 1 [server] (stateless)
+a2: API instance 2 [server] (stateless)
+redis: Redis [cache] (sessions)
+primary: Postgres primary [db] (writes)
+replica: Read replica [db] (list endpoints)
+k6, zap -> proxy
+proxy -> a1, a2
+prof --> a1
+a1, a2 -> redis
+a1, a2 -> primary
+a1, a2 -> replica
+primary ~> replica
+```
+
+### Steps
+
+<ProjectSteps id="backend-m5">
+  <Step>Run OWASP ZAP or a manual checklist against your API: injection, broken object-level authorization, mass assignment, missing rate limits.</Step>
+  <Step>Fix each finding; add tests proving the fix.</Step>
+  <Step>Load-test with k6 at increasing rates, using an arrival-rate executor so slow responses do not quietly lower the load; record throughput and p50/p95/p99 at each step.</Step>
+  <Step>Profile the hottest endpoint and capture a flame graph before and after one optimisation.</Step>
+  <Step>Run two app instances behind Nginx or Caddy with sessions in Redis; prove that killing one instance logs no one out.</Step>
+  <Step>Add a read replica (or simulate one) and route list endpoints to it; handle read-your-own-writes.</Step>
+  <Step>Reproduce the double-withdraw race in your language and fix it with a conditional update.</Step>
+</ProjectSteps>
+
+### Definition of done
+
+- As user B, `GET /orders/{id}` for user A’s order returns 404, and an automated test fails if that ever changes.
+- `POST /users` with `"role": "admin"` in the body creates an ordinary user (mass assignment is blocked by an allowlist of fields).
+- `' OR '1'='1` in every string parameter returns a 400 or an empty result, never extra rows and never a 500.
+- The sixth failed login from one IP within a minute returns 429 with a `Retry-After` header.
+- A table records throughput and p50/p95/p99 at each k6 rate, and marks the rate where p99 starts climbing steeply.
+- Flame graphs from before and after your optimisation show the hot function’s share of samples dropping.
+- Stopping one instance with `docker stop` in the middle of a k6 run leaves logged-in users logged in, and requests keep succeeding once the proxy stops routing to the stopped instance.
+- With replay paused on the replica (`SELECT pg_wal_replay_pause();`), a user who creates an order still sees it in their next `GET /orders`.
+- 100 concurrent withdrawals of 10 from a balance of 100: exactly 10 succeed, and the balance ends at 0, never below.
+
+## Practice exercises
+
+1. Explain why returning 404 instead of 403 for another user’s resource can be safer.
+2. Compute: 200 requests per second at 50 ms each, how many are in flight on average?
+3. Write the cache key and invalidation rule for a user’s dashboard that depends on three tables.
+4. Classify ten tasks (resize image, query DB, hash password, call API, parse JSON…) as I/O-bound or CPU-bound.
+
+## Interview questions
+
+<QA q="How should passwords be stored?">
+
+With a slow, salted password-hashing function: argon2id (memory-hard, OWASP’s first choice), scrypt, or bcrypt with a work factor of at least 10 (bcrypt is slow but not memory-hard, and it truncates or rejects input longer than 72 bytes). Never store them encrypted, which can be reversed, or hashed with a fast hash such as SHA-256, which a GPU can try billions of times per second.
+
+</QA>
+
+<QA q="Vertical or horizontal scaling first?">
+
+Vertical is simpler and often enough early on; horizontal requires stateless servers but removes the ceiling and adds redundancy.
+
+</QA>
+
+<QA q="Concurrency vs parallelism?">
+
+Concurrency is structuring work so tasks interleave (one core is enough); parallelism is executing at the same instant on multiple cores.
+
+</QA>
+
+<QA q="Can JavaScript have race conditions?">
+
+Yes. Interleaving at await points lets two async functions read shared state before either writes it.
+
+</QA>
+
+<QA q="How do you prevent SQL injection?">
+
+Send data and code separately: parameterised queries (prepared statements) pass user input as values that the database never parses as SQL. Escaping by hand is fragile, and an ORM only protects you until someone builds a raw query with string interpolation. Values that cannot be parameters, such as a column name in `ORDER BY`, must come from an allowlist. As defence in depth, connect with a database user that has only the privileges the app needs.
+
+</QA>
+
+<QA q="What is the read-your-own-writes problem?">
+
+A user writes to the primary, then reads from a replica that has not yet replayed that write, and their change seems to vanish. Common fixes: send that user’s reads to the primary for a short window after they write, always read critical data from the primary, or remember the write’s log position and only read from a replica that has caught up to it.
+
+</QA>
+
+<QA q="Why does latency explode before a server reaches 100% CPU?">
+
+Requests arrive randomly, not evenly, so queues form whenever several arrive close together. In the simplest queueing model, the average time spent waiting is the service time × ρ / (1 − ρ), where ρ is utilization: at 50% a request waits one service time on average, at 80% four, at 90% nine. That is why capacity plans aim well below 100%, and why load shedding (429 or 503) beats letting the queue grow.
+
+</QA>
+
+## Further reading
+
+<Reading>
+
+- [OWASP API Security Top 10](https://owasp.org/API-Security/) — owasp.org
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/) — cheatsheetseries.owasp.org
+- [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) — cheatsheetseries.owasp.org
+- [OWASP SQL Injection Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html) — cheatsheetseries.owasp.org
+- [Brendan Gregg: Flame graphs](https://www.brendangregg.com/flamegraphs.html) — brendangregg.com
+- [Operating Systems: Three Easy Pieces](https://pages.cs.wisc.edu/~remzi/OSTEP/) — pages.cs.wisc.edu
+
+</Reading>

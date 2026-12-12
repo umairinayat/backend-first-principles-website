@@ -1,0 +1,12 @@
+---
+interface Props { title?: string }
+const { title } = Astro.props;
+---
+<div class="quiz" data-quiz>
+  <div class="quiz-head">
+    <span class="quiz-kicker">{title ?? 'Self-check'}</span>
+    <span class="quiz-hint">Answer each question in your head (or out loud) before you reveal it.</span>
+    <button type="button" class="quiz-toggle" data-quiz-all>Reveal all</button>
+  </div>
+  <ol class="quiz-list"><slot /></ol>
+</div>

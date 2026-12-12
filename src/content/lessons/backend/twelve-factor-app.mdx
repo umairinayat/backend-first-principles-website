@@ -1,0 +1,759 @@
+---
+title: "The Twelve-Factor App:"
+subtitle: "The Contract Behind Every Platform"
+kind: chapter
+number: 27
+module: architecture-and-delivery
+summary: "In which we discover where so many of this book’s rules came from: a 2011 document by the people who built Heroku. We walk through all twelve factors with modern examples (containers, environment variables, immutable releases, stateless processes, graceful shutdown on SIGTERM, logs as streams), see the problem each one fixed, what the 2024 community rewrite changes, and what has aged well or badly."
+epigraph:
+  quote: "A twelve-factor app is a contract between your application and the platform that runs it."
+  cite: "the two-sentence summary, part one"
+legacyId: 27
+---
+
+<Outcomes>
+
+- Explain the twelve factors as a contract between an app and its platform, and the erosion each one prevents.
+- Map every factor to today’s tools: Git, lock files and images, environment variables, managed services, immutable releases, containers.
+- Load and validate config from the environment at startup, and decide where secrets belong.
+- Make a process disposable: bind the port you are given, handle SIGTERM, drain in-flight work, exit.
+- Spot the classic violations: config files per environment, sticky sessions, log files, SQLite in development and Postgres in production.
+
+</Outcomes>
+
+## Where Our Rules Came From
+
+Throughout this book I have prescribed rules without fully defending them: **configuration in environment variables**, **servers bind a port**, **logs go to standard output**, **processes must be stateless**, **killing a process should lose nothing**. Near the end of our journey, let me show you **where they come from**: the **Twelve-Factor App**, twelve rules written around **2011** by the people running one of the first cloud platforms, **Heroku**.
+
+<PullQuote cite="the whole idea, in two sentences">A twelve-factor app is a contract between your application and the platform that runs it. It states what must be true of your app so that any machine, platform or new teammate can run, scale and update it without surprises.</PullQuote>
+
+Heroku assumed these rules first; then **Docker**, **Kubernetes**, **Render, Railway, Fly, Cloud Run, Vercel, Netlify**. Many have become so standard that people follow them without knowing the source. When a platform says "we inject configuration through the environment" or "write logs to stdout so we can collect them," it is quoting the twelve factors. Follow them, and every platform is easy instead of a fight.
+
+The factors apply to apps that **run as a service**: web apps and APIs reachable over a network, in any language, with any database or queue. Not desktop or mobile apps. And they describe the **interface between app and platform**, not every good practice; DRY and KISS aren’t factors.
+
+## Snowflakes and Software Erosion
+
+**Heroku** was a **platform as a service**: you give it your code, and it builds it, prepares the environment, connects databases and handles networking until the app is live. Founded in 2007, by 2011 its people had, in the document’s own words, been directly involved with hundreds of apps and **indirectly witnessed hundreds of thousands** deploy, scale, break and decay, across every language and framework. That vantage point is why co-founder **Adam Wiggins** could write such an influential document, published at **12factor.net**.
+
+Remember what deploying looked like. You rented a bare server or kept one **on premises**. You installed the **operating system by hand**, then the **runtime**, then the **database** and supporting libraries. You **copied your app** over, often by **FTP**, and **edited config files on the server** over **SSH**. Such machines were **snowflakes**: unique, hand-built, **impossible to reproduce**. When one died, you rebuilt it from memory. New developers spent **days** getting the app running locally, and their setup never matched production: **"it works on my machine."** Teams froze other work on deployment day.
+
+The document named a quieter disease too: **software erosion**, apps that **slowly stop working although nobody changed the code**. The OS gets patched. Two apps share a server, and one upgrades a library that breaks the other. The person who knew every manual tweak **leaves**. **The twelve factors are defences against erosion.**
+
+## The 2024 Rewrite
+
+The document sat **frozen for about thirteen years** (its footer said "last updated 2017," for a tiny change) while containers, Kubernetes, serverless and managed clouds took over. In **November 2024**, Heroku (bought by **Salesforce** back in 2010) **open-sourced** it under a neutral organisation with a governance model, inviting maintainers from companies including **AWS** and **Google Cloud**, and announced it at **KubeCon**. The rewrite is happening publicly on a branch called **"next."** It keeps all **twelve names and mottos**, but rewrites each factor as numbered principles, separating the **timeless** from the **2011-era** specifics. At the time of writing it remains an unmerged draft. For each factor, I’ll give the rule, the problem it fixed, where we have used it, and how it has aged.
+
+```stack title="The twelve factors at a glance"
+I | Codebase | one repo, many deploys
+II | Dependencies | declare and isolate
+III | Config | in the environment
+IV | Backing services | attached by URL
+V | Build, release, run | immutable releases
+VI | Processes | stateless, share nothing
+VII | Port binding | self-contained service
+VIII | Concurrency | scale out by process type
+IX | Disposability | fast start, graceful stop
+X | Dev/prod parity | same services everywhere
+XI | Logs | event streams on stdout
+XII | Admin processes | one-off, same release
+```
+
+<Ornament />
+
+## I. Codebase
+
+<PullQuote cite="Factor I">One codebase tracked in revision control, many deploys.</PullQuote>
+
+**Revision control** is obvious now (Git, with GitHub, GitLab or Bitbucket), but in 2011 plenty of production apps were **a folder on someone’s computer** or a zip called `final_v2_really_final.zip` emailed around. A **deploy** is one running instance: **production**, **staging**, today even a **preview deploy per pull request**. What differs between deploys is **config**, not code.
+
+Say the repository is at **commit 100**. Production runs **97** (deployed last Friday); staging runs **99** (tomorrow’s release); your laptop runs **100 plus two unpushed commits**. That is **four deploys of one codebase**. On release day, staging and production move to 100; only which commit each runs has changed. **If you can’t describe every environment as "the same codebase at commit X," something will go wrong.** The modern habit that makes this visible: tag every container image with the **commit SHA** it was built from (`tasker:3f9a1c2`), so "what is running in production?" has a one-word answer.
+
+Two boundaries. **Several codebases** make a **distributed system** of several apps, each twelve-factor in its own right. **Two apps sharing code by copy-paste** violate the rule; shared code becomes a **library** pulled in through a dependency manager. What about **monorepos**? They are often called an anti-pattern, and I disagree: the test is a **one-to-one** mapping of codebase to app, so a monorepo building five apps is effectively five codebases in one repository. The real anti-pattern is **one app living in two places**.
+
+## II. Dependencies
+
+<PullQuote cite="Factor II">Explicitly declare and isolate dependencies.</PullQuote>
+
+**Declare** means a **manifest** listing every library completely and accurately: `package.json` in Node, `go.mod` in Go, `requirements.txt` or `pyproject.toml` in Python, a `Gemfile` in Ruby. Without one, a new teammate digs through imports guessing versions for **two or three days**; with one, **one command** installs everything. Today **lock files** (`package-lock.json`, `uv.lock`, `poetry.lock`) go further, pinning **exact versions**, including **transitive** dependencies, so installs are reproducible years later; `npm ci` installs exactly what the lock file says, or fails. Go needs no separate lock file: `go.mod` already fixes exact versions through **minimal version selection**, and `go.sum` records **checksums**, so a module that changed upstream is refused.
+
+**Isolate** means nothing **leaks in from the machine**, and it is the half people forget. Your `requirements.txt` asks for `requests` version 2, but the app runs on the system Python, where another tool installed version 1, and the import finds the system copy first. Or an image service shells out to **ImageMagick**: on macOS, Homebrew installs **version 7** (binary `magick`); on Ubuntu, apt installs **version 6** (binary `convert`, different defaults). Same code, different programs. In 2011 the tools were `bundle exec` and **virtualenv**. Today a **Docker image** freezes the libraries **and** the OS, system tools and runtime; people say Docker **practically solved** this factor.
+
+```dockerfile title="Dockerfile: a Go service, built in one stage and run from a minimal one"
+# Build stage: the compiler and the declared dependencies, nothing else
+FROM golang:1.25 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /tasker ./cmd/tasker
+
+# Run stage: no shell, no package manager, no compiler, a non-root user
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /tasker /tasker
+# Exec form: the app itself is PID 1 and receives SIGTERM (factor IX)
+ENTRYPOINT ["/tasker"]
+```
+
+Notice what is **not** in the image: no config, no credentials. The same image runs in staging and production; only the environment around it changes.
+
+## III. Config
+
+<PullQuote cite="Factor III">Store config in the environment.</PullQuote>
+
+**Config is anything likely to differ between deploys**: the database URL (a local Docker container versus Amazon RDS inside a VPC), the email service (a sandbox versus the real thing), object storage (MinIO versus S3), Redis. The document’s famous test: **could you open-source your production codebase right now without compromising a single credential?** Not "would you," but **"could you."** If not, config is living in your code.
+
+Why **environment variables**? They are easy to change **between deploys** without touching files; they **can’t be committed by accident**, which is how credentials leak every day; and they are an **OS-level standard**, working identically for Go, Node, Python or a bash script. The 2011 alternatives, such as Java properties files or Rails’ `config/database.yml`, kept getting committed.
+
+In **Tasker**, the task app from [Chapter 17](/backend/configuration/), all config is **one Go struct** with blocks for server, database, auth, Redis, email, AWS, observability and cron: about **38 values**, all from variables prefixed `TASKER_` (`TASKER_SERVER_PORT`, `TASKER_DATABASE_HOST`). Its Git history shows the **values** changing constantly while the **code that reads them** barely moved, which is exactly the point: **things that change at different rates shouldn’t live together**.
+
+Locally, those values usually live in a `.env` file that is **listed in `.gitignore`** and never leaves your laptop. On a platform, you set the same names in its dashboard or manifest.
+
+```wire label=".env (local development only, never committed)" title="One deploy’s config, as plain environment variables"
+TASKER_DATABASE_URL=postgres://tasker:dev@localhost:5432/tasker  # A resource handle (factor IV): swap the URL, not the code
+TASKER_REDIS_URL=redis://localhost:6379/0  # Another attached resource
+TASKER_EMAIL_PROVIDER=log  # Print emails locally; production names a real provider
+TASKER_LOG_LEVEL=debug  # Each value stands alone: there is no "development mode" switch
+```
+
+Whatever the language, the pattern is the same: **read the environment once at startup, validate it, and refuse to start if something required is missing**. A process that crashes at boot with "TASKER_DATABASE_URL is required" is far kinder than one that starts and fails on the first request.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="config.js"
+function required(name) {
+  const value = process.env[name];
+  if (!value) throw new Error(`Missing required environment variable ${name}`);
+  return value;
+}
+
+export const config = Object.freeze({
+  port: Number(process.env.PORT ?? 8080),         // many platforms set PORT for you
+  databaseUrl: required('TASKER_DATABASE_URL'),
+  redisUrl: required('TASKER_REDIS_URL'),
+  logLevel: process.env.TASKER_LOG_LEVEL ?? 'info',
+});
+```
+
+Locally, Node 20.6 and later can load the file itself: `node --env-file=.env server.js`. In production, nothing loads a file; the platform sets real environment variables.
+
+</Tab>
+<Tab label="Python">
+
+```python title="config.py (pydantic-settings)"
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="TASKER_")
+
+    database_url: str              # required: read from TASKER_DATABASE_URL
+    redis_url: str                 # required: read from TASKER_REDIS_URL
+    log_level: str = "info"        # optional: TASKER_LOG_LEVEL
+
+
+settings = Settings()              # a missing or malformed value raises here, at startup
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="config/config.go"
+type Config struct {
+	Port        string
+	DatabaseURL string
+	RedisURL    string
+	LogLevel    string
+}
+
+func Load() (Config, error) {
+	c := Config{
+		Port:        getenv("PORT", "8080"), // many platforms set PORT for you
+		DatabaseURL: os.Getenv("TASKER_DATABASE_URL"),
+		RedisURL:    os.Getenv("TASKER_REDIS_URL"),
+		LogLevel:    getenv("TASKER_LOG_LEVEL", "info"),
+	}
+	var missing []string
+	if c.DatabaseURL == "" {
+		missing = append(missing, "TASKER_DATABASE_URL")
+	}
+	if c.RedisURL == "" {
+		missing = append(missing, "TASKER_REDIS_URL")
+	}
+	if len(missing) > 0 {
+		return Config{}, fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", "))
+	}
+	return c, nil
+}
+
+func getenv(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return fallback
+}
+```
+
+</Tab>
+</Tabs>
+
+One more 2011 warning that still holds: **don’t group config into named environments**, like `config/environments/staging.rb` and `production.rb`. It doesn’t scale: a new deploy "almost like staging, but with a different database" for a PR branch means more code. Config should be **granular, independent variables**; you **compose a deploy by setting values**, not by choosing a mode.
+
+## The Secrets Controversy
+
+Environment variables suit a database **hostname**. But a database **password**? In 2017, **Diogo Mónica**, then running security at Docker, argued against secrets in environment variables, because the environment **leaks**: **child processes inherit** all of it; **crash reporters and debug pages** often print it; on Linux it is readable at `/proc/<pid>/environ` by the same user and by root, and assorted tools log it. His alternative: a **secret manager**, read **at boot** and kept **in memory**.
+
+My verdict: **separating config from code is non-negotiable**, then and now. Environment variables are the **right default** for everything that isn’t secret. For secrets, a solo developer or small team using a platform’s secret injection is fine, and vastly better than committing credentials. As you grow, a **secret manager** (**Vault**, **AWS Secrets Manager** or **Parameter Store**) becomes the no-brainer: fetched at startup, held in memory, **rotated** and **audited**. A middle road that container platforms support well is **secrets as files**: Docker and Compose mount them under `/run/secrets/`, and Kubernetes can mount a Secret as a volume, so the value never sits in the environment at all.
+
+## IV. Backing Services
+
+<PullQuote cite="Factor IV">Treat backing services as attached resources.</PullQuote>
+
+A **backing service** is anything your app uses **over the network**: Postgres, Redis, a queue, an SMTP service, S3, a payment API. The rule: your code makes **no distinction** between services **you run** and services **someone else runs**. Each is an **attached resource**, reached through a **resource handle** (a **URL plus credentials**) stored in config. The test: swap your local Postgres URL for **Neon**, **Supabase** or **Amazon RDS**, **without changing a line of code**.
+
+```text title="A resource handle’s five parts"
+postgres://tasker:s3cret@db.internal:5432/tasker
+\______/   \___________/ \_________/ \__/ \____/
+ scheme     credentials     host     port db name
+```
+
+This factor has aged **extremely well**; it was almost a prediction. In 2011, "the database is someone else’s computer at a URL" sounded eccentric, since most people ran app and database on one machine. Today it is everywhere, and co-locating them is considered an anti-pattern: managed databases, managed Redis, S3, and email services like Resend.
+
+## V. Build, Release, Run
+
+<PullQuote cite="Factor V">Strictly separate build and run stages.</PullQuote>
+
+```arch title="Build, release, run: config joins at the release, never the build"
+direction down
+code: Commit 3f9a1c2 [code] (Git)
+build: Build [container] (image tasker:3f9a1c2)
+cfg: Config [file] (one deploy’s variables)
+rel: Release v101 [file] (build + config, immutable)
+run: Run [server] (web ×3, worker ×2)
+code -> build: CI
+build -> rel
+cfg -> rel
+rel -> run: deploy
+```
+
+- **Build.** CI pulls the code at a **specific commit** (deploys come from source control, never FTP or SSH), fetches dependencies, compiles if needed, and produces an artifact: a single binary for Go, the app plus `node_modules` for Node, an **image** for containers. **A build contains code and dependencies only, never config.**
+- **Release.** **Build plus one deploy’s config.** The same build with production config is a production release; with staging config, a staging release.
+- **Run.** Launch processes from a release.
+
+The strictness buys two things. First, **instant, free rollbacks**: builds are **immutable**, and releases form an **append-only ledger**, each with an ID, never modified. One afternoon, the build of commit 97 goes out as **release 100**. Two hours later someone rotates the database password: **release 101**, same build, new config. Later, new code merges: **release 102**. Dashboards fill with errors, and Slack fills with complaints. Rather than debug in production while customers wait, you **re-run release 101**, live in seconds, and investigate 102 at your own pace. Release 101 still means exactly what it meant: the same build plus the same config. Heroku releases, Docker image tags and Kubernetes rollouts all work this way.
+
+```stack title="Releases form an append-only ledger (newest on top)"
+v103 | build 97 + config B | rollback: a copy of v101 {ok}
+v102 | new build + config B | errors everywhere {err}
+v101 | build 97 + config B | password rotated
+v100 | build 97 + config A | first release
+```
+
+On Heroku you can see the ledger never shrinks: `heroku releases:rollback v101` doesn’t delete anything, it records a new release, v103, that copies v101’s build and config. History is never rewritten, only appended to.
+
+Second, **no editing code in production**. Code enters only at build time, and there is **no path** from a running machine back into a build. In the snowflake era, engineers SSH’d in to hot-patch and reload, and production drifted away from the repository. The rewrite makes **immutability**, implied in 2011, **mandatory**.
+
+## VI. Processes
+
+<PullQuote cite="Factor VI">Execute the app as one or more stateless processes.</PullQuote>
+
+Processes **remember nothing between requests** and **share nothing** (no shared memory, no shared disk). Anything persistent lives in a **stateful backing service**. Assume **any process can serve any request**, and **any process can vanish at any moment**. Memory and local disk are fine as a **single-transaction cache**: download a file, process it in a temp file, write the result to the database. Nothing later depends on it.
+
+**Sticky sessions** violate the factor. With sessions in process memory, one instance works fine; scale to two, and a user who logged in on instance 1 lands on instance 2 and is **randomly logged out**:
+
+```sequence title="Sessions in process memory: logged out at random"
+B: Browser [browser]
+L: Load balancer [lb]
+A: Instance 1 [server]
+C: Instance 2 [server]
+B -> L: POST /login
+L -> A: POST /login
+note over A: session 7f3a, kept in memory
+A --> L: 200 OK
+L --> B: 200 OK, cookie sid=7f3a {ok}
+B -> L: GET /tasks, cookie sid=7f3a
+L -> C: GET /tasks, cookie sid=7f3a
+note over C: sid 7f3a? Never heard of it {err}
+C --> L: 401
+L --> B: 401 Unauthorized {err}
+```
+
+Sticky sessions make the load balancer keep routing each user to "their" instance. The document firmly rejects them: **kill** that instance, and all its users are logged out; **add** an instance, and it gets none of the existing users. Sessions are **state**: put them in **Redis** or your database, and every instance becomes interchangeable.
+
+```arch title="State in a backing service: any process can serve any request"
+direction down
+b: Browser [browser]
+lb: Load balancer [lb]
+group web "Stateless web processes" [server] {
+  w1: Instance 1 [server]
+  w2: Instance 2 [server]
+  w3: Instance 3 [server]
+}
+r: Redis [cache] (sessions)
+b -> lb
+lb -> w1, w2, w3
+w1, w2, w3 -> r
+```
+
+And **WebSockets**? In our real-time work, a socket lives in one process’s memory, and we used **pub/sub** so other instances could reach it. My view: statelessness is the **default everywhere**, but you may break it **when the feature itself is the state**. The rule of thumb: **if you can’t kill any process at any moment without a user losing data, you have state where it doesn’t belong.**
+
+<Callout kind="note" title="Halfway there">
+
+Code lives in **one repository**; **dependencies** are declared and isolated; **differences** live in the environment; **backing services** attach through handles; production is reached by **build, release, run**; and the app runs as **disposable, forgetful processes**.
+
+</Callout>
+
+<Ornament />
+
+## VII. Port Binding
+
+<PullQuote cite="Factor VII">Export services via port binding.</PullQuote>
+
+Obvious now, but historically important. In 2011 a **PHP** app didn’t run itself: **Apache** ran, with PHP loaded as a module. A **Java** app was a file dropped into **Tomcat’s** folder. The web server’s version and config became part of your app’s environment, and erosion followed. The rule: the app is **self-contained**, bringing its **own HTTP server as a library** (declared under factor II), and **exports itself by binding to a port**. Locally it is `localhost:8080`; in production a **routing layer** maps a public hostname to the port.
+
+Which port? Often the platform decides and tells you through the environment: Heroku and Cloud Run set a **`PORT`** variable, and your app must listen on it. That is why the config code above reads `PORT` with a fallback.
+
+<Callout kind="warning" title="Listen on every interface inside a container">
+
+A server that binds `127.0.0.1` only accepts connections from inside its own container, so the platform’s health check and router can’t reach it, and the deploy fails with nothing useful in the logs. Inside a container, bind `0.0.0.0` (in Go, `":" + port` does this; in Node, pass `'0.0.0.0'` to `listen`; with uvicorn, `--host 0.0.0.0`).
+
+</Callout>
+
+A consequence: **any app can be a backing service** for another, just by binding a port. What aged: **serverless**. An AWS Lambda function binds no port; the platform calls an exported handler function. So the rewrite keeps port binding as the headline, but says the app exports its service **through a declared interface**, covering both servers and functions.
+
+## VIII. Concurrency
+
+<PullQuote cite="Factor VIII">Scale out via the process model.</PullQuote>
+
+In 2011 every runtime scaled its own way: **Java** ran one huge JVM process that multiplexed work across threads; **PHP** had Apache spawn small child processes on demand. The factor makes **the process a first-class citizen**, in the spirit of Unix daemons, with **process types** for different work: **web** for HTTP, **worker** for heavy background jobs (video encoding, image resizing), **scheduler** for timed tasks like a midnight email. Each type **scales independently**.
+
+A food-delivery app, with each process using about **500 MB**. At **lunchtime** it needs **10 web** processes but only **2 workers**. If web and worker were one process type, ten copies would mean ten workers too: eight of them idle, **4 GB** of memory doing nothing. Split, 10 web plus 2 workers is **6 GB** instead of **10**. At **night**, orders drop and batch jobs grow: **5 web, 20 workers**. The type-and-count setting (`web=3`, `worker=2`) is the **process formation**, still visible in **Procfiles** and Kubernetes’ `replicas: 3`.
+
+```chart bar unit="GB" title="Lunchtime memory at 500 MB per process: 10 combined copies, or 10 web + 2 workers"
+Combined: 10 {err}
+Split: 6 {ok}
+```
+
+```yaml title="A Procfile declaring three process types"
+web:       ./tasker serve
+worker:    ./tasker work --queues default,email
+scheduler: ./tasker schedule
+```
+
+The model **doesn’t forbid threads**: use JVM threads, goroutines or Node’s event loop freely inside a process ([Chapter 23](/backend/concurrency/)). But **the unit of scaling is the process**, because one machine only grows so far. And a twelve-factor app **never daemonizes** itself or writes a PID file; it runs in the **foreground**, and its life cycle is the **platform’s job**. Orchestrators absorbed this factor so thoroughly that you rarely think about it, unless you deploy straight onto a machine with **systemd**, where it still applies.
+
+## IX. Disposability
+
+<PullQuote cite="Factor IX">Maximize robustness with fast startup and graceful shutdown.</PullQuote>
+
+Processes must start and stop **at a moment’s notice** with nothing bad happening ([Chapter 19](/backend/graceful-shutdown/) covered graceful shutdown in depth). Platforms start and stop processes constantly: scaling adds them, deployments replace them, orchestrators move them. Deploy **five times a week to ten instances**, and that is **50 stops and 50 starts** before any autoscaling. **A process dying is no longer an incident; it is part of the release cycle.**
+
+**Fast startup**: with a **60-second** boot, a rolling deploy of ten instances, one at a time, takes **ten minutes**, and the autoscaler is always a minute late to a spike. At **two seconds**, it is negligible. **Graceful shutdown**: on **SIGTERM**, a web process **stops accepting** new requests, **finishes** the in-flight ones, then exits. A worker **returns its current job to the queue**, which requires **re-entrancy**: a returned job must leave no dirty state, so wrap it in a **transaction** or make it **idempotent**.
+
+```sequence title="Disposability: what a graceful stop looks like"
+P: Platform [container] (Kubernetes, Heroku…)
+L: Load balancer [lb]
+A: Web process [server]
+D: Postgres [db]
+par
+P -> L: out of rotation
+and
+P -> A: SIGTERM
+end
+note over A: stop accepting; finish requests
+A -> D: last queries
+D --> A: results
+A -> D: close pool
+note over A: exit 0 {ok}
+note over P: still alive at 30 s? SIGKILL {err}
+```
+
+SIGTERM is the polite case, with a **grace period** to wrap up before the platform sends **SIGKILL**: **30 seconds** by default on Kubernetes and Heroku, but only **10** for a plain `docker stop`. Here is the web side of it, in three stacks:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js (Express 5)"
+import express from 'express';
+import pg from 'pg';
+
+const pool = new pg.Pool({ connectionString: process.env.TASKER_DATABASE_URL });
+const app = express();
+
+app.get('/healthz', (req, res) => res.sendStatus(204));
+app.get('/tasks', async (req, res) => {
+  const { rows } = await pool.query('SELECT id, title, status FROM tasks ORDER BY id');
+  res.json(rows);
+});
+
+const port = Number(process.env.PORT ?? 8080);
+const server = app.listen(port, '0.0.0.0', () => console.log(`listening on ${port}`));
+
+process.on('SIGTERM', () => {
+  console.log('SIGTERM received: draining');
+  server.close(async () => {                 // stop accepting; runs once in-flight requests finish
+    await pool.end();                        // then release the database connections
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 25_000).unref(); // give up before the platform's SIGKILL
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI + uvicorn)"
+import os
+from contextlib import asynccontextmanager
+
+import asyncpg
+from fastapi import FastAPI
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.pool = await asyncpg.create_pool(os.environ["TASKER_DATABASE_URL"])
+    yield                                    # serving requests
+    await app.state.pool.close()             # runs after uvicorn has drained in-flight requests
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/healthz", status_code=204)
+async def healthz() -> None:
+    return None
+```
+
+```sh
+uvicorn main:app --host 0.0.0.0 --port "$PORT" --timeout-graceful-shutdown 25
+```
+
+On SIGTERM, uvicorn stops accepting connections, waits for in-flight requests (up to the timeout you give it), then runs the shutdown half of `lifespan`.
+
+</Tab>
+<Tab label="Go">
+
+```go title="cmd/tasker/serve.go (net/http, Go 1.22+)"
+func serve(cfg config.Config, pool *pgxpool.Pool) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	srv := &http.Server{Addr: ":" + cfg.Port, Handler: mux} // ":8080" listens on every interface
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	slog.Info("listening", "port", cfg.Port)
+
+	select {
+	case err := <-errc:
+		return err // could not bind the port, for example
+	case <-ctx.Done(): // SIGTERM from the platform, or Ctrl+C
+	}
+
+	slog.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	err := srv.Shutdown(shutdownCtx) // stop accepting, wait for in-flight requests
+	pool.Close()                     // then release the database connections
+	return err
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="When SIGTERM never arrives">
+
+- In a Dockerfile, use the **exec form**, `CMD ["node", "server.js"]`. The shell form, `CMD node server.js`, runs your app under `/bin/sh -c`, and the shell doesn’t pass SIGTERM on: your handler never runs, and the platform kills the process when the grace period ends.
+- A process running as **PID 1** gets no default signal handling from the kernel, so an app that installs no SIGTERM handler simply ignores the signal. Handle it yourself, or run with a tiny init such as `docker run --init`.
+- On Kubernetes, removing a pod from the Service and sending it SIGTERM happen **at the same time**, so a few new requests can still arrive just after the signal. Many teams pause a few seconds before closing the listener (in a preStop hook or at the top of the handler).
+
+</Callout>
+
+Hardware failure or an **OOM kill** gives no warning at all. Design so any process can die **at any instruction**. The document points to **crash-only design**: if you can survive crashes, you hardly need a separate shutdown path, because **the crash path is the shutdown path**.
+
+## X. Dev/Prod Parity
+
+<PullQuote cite="Factor X">Keep development, staging and production as similar as possible.</PullQuote>
+
+| Gap | Traditional | Twelve-factor |
+| --- | --- | --- |
+| Time | Deploy every week or two | Deploy **every few hours** |
+| Personnel | Different people write and deploy | **The same people** write, deploy and read the logs |
+| Tools | Different stacks in each place | Environments **as similar as possible** |
+
+The **time** and **personnel** gaps are largely closed today. The **tools** gap persists. The classic trap: an ORM (**Drizzle**, **Prisma**, **GORM**, **SQLAlchemy**) abstracts the database, so developers use **SQLite** locally and **Postgres** in production. But in Postgres `LIKE` is **case-sensitive** (`ILIKE` isn’t), while in SQLite `LIKE` ignores case for ASCII by default. A search feature built locally behaves differently in production, with **no error, no warning, no log**:
+
+```text frame="terminal" title="The same query, two databases"
+$ sqlite3 dev.db "SELECT title FROM tasks WHERE title LIKE '%invoice%';"
+Send Invoice to ACME
+$ psql "$TASKER_DATABASE_URL" -c "SELECT title FROM tasks WHERE title LIKE '%invoice%';"
+ title
+-------
+(0 rows)
+```
+
+Use the **same backing services** everywhere; today that is one `docker compose up`:
+
+```yaml title="compose.yaml: production’s backing services, on your laptop"
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: tasker
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: tasker
+    ports: ["5432:5432"]
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+```
+
+The 2026 nuance: Docker made local and production identical for a while, and then teams moved to **managed services**. **DynamoDB** can’t run on your laptop; emulators like **LocalStack** mimic documented behaviour, but not the proprietary implementation. There is no blanket rule against managed services. **When the benefits are large, accept the parity gap**, knowingly.
+
+## XI. Logs
+
+<PullQuote cite="Factor XI">Treat logs as event streams.</PullQuote>
+
+Logs used to mean **log files**. The factor says **the file was never the log**, just one output format. A log is a **time-ordered stream of events** that flows as long as the app runs. The app should **not concern itself** with routing or storing it: no file paths, no **rotation**. It writes each event, **unbuffered**, to **standard output**. The **environment** captures the stream and decides where it goes: a file, or a **log drain** for analysis (syslog in 2011; **Loki** or **Datadog** today).
+
+Two reasons. Destinations become **config**, so no code changes between environments. And **streams compose**: on your laptop you read them live; in a container, the runtime stamps each line with its process and hands it to a collector; in production, the platform **merges every instance’s stream** into **one timeline**, so you never hunt across machines. Write one **JSON object per line** (Go’s `log/slog` with a JSON handler, pino in Node, a JSON formatter for Python’s `logging`), and the collector can search by field instead of by regex:
+
+```text frame="terminal" title="docker compose logs -f  (two process types, one stream)"
+$ docker compose logs -f web worker
+web-1     | {"time":"2026-12-12T09:41:07.112Z","level":"INFO","msg":"listening","port":8080}
+worker-1  | {"time":"2026-12-12T09:41:07.348Z","level":"INFO","msg":"job server started","queues":["default","email"]}
+web-1     | {"time":"2026-12-12T09:41:09.501Z","level":"INFO","msg":"request","method":"PATCH","path":"/tasks/42","status":200,"ms":12}
+worker-1  | {"time":"2026-12-12T09:41:09.530Z","level":"INFO","msg":"job done","job":"email.task_moved","ms":180}
+```
+
+Neither process knows where its lines end up; Compose prefixes each with its source and interleaves them in time order. Treat **metrics** and **traces** ([Chapter 18](/backend/observability/)) as modern **additions**; the 2011 text simply predates them.
+
+## XII. Admin Processes
+
+<PullQuote cite="Factor XII">Run admin/management tasks as one-off processes.</PullQuote>
+
+A **one-off process** runs **once**, next to the long-running ones, then **exits**: a **database migration**, a script to fix production data. It must run in an **identical environment**: the **same codebase at the same commit** (so a deploy ships both), the **same config**, the **same dependency isolation**. The old way was to SSH into a server and type an UPDATE by hand, with **no review and no record**, and production drifted from the code. The classic example is **migrations** that ship with the code and run as a one-off process **before** the app starts.
+
+Every platform has a way to say "run this command from the current release, then stop":
+
+```sh
+docker compose run --rm web ./tasker migrate up            # same image, same environment, then exits
+heroku run ./tasker archive --older-than 90d               # a one-off dyno from the current release
+```
+
+Heroku goes one step further with a `release:` line in the Procfile: that command runs as a one-off process **before** each new release goes live, and a failure stops the release. On Kubernetes, a **Job** built from the same image plays the same role.
+
+## The Factors in Practice
+
+In my demo, the task app runs on a Linux machine over SSH, driven by a **Procfile** (Heroku’s invention for declaring process types), with the **Overmind** process manager starting the formation. The boot sequence is the factors in order: a **schema check**, the **background job server**, then the server **binding its port**, with logs streaming to **stdout**. In a second pane, a **one-off admin process** for auto-archiving runs from the same code, config and environment, and **exits**. Then Ctrl+C: the **connection pool closes**, the job server **waits for workers**, and the process reports a **clean exit**. Factors VIII, IX and XII, live.
+
+The same app on Kubernetes reads like a checklist of the factors. Here is its web Deployment, annotated:
+
+```yaml title="k8s/web.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tasker-web
+spec:
+  replicas: 3                                   # VIII: the process formation (web=3)
+  selector:
+    matchLabels: { app: tasker, process: web }
+  template:
+    metadata:
+      labels: { app: tasker, process: web }
+    spec:
+      terminationGracePeriodSeconds: 30         # IX: time between SIGTERM and SIGKILL
+      containers:
+        - name: web
+          image: ghcr.io/acme/tasker:3f9a1c2    # I, V: an immutable build, tagged by commit
+          args: ["serve"]
+          ports:
+            - containerPort: 8080               # VII: the app binds this port itself
+          envFrom:                              # III: config from the environment
+            - configMapRef: { name: tasker-config }
+            - secretRef: { name: tasker-secrets }
+          readinessProbe:                       # only route traffic once it can serve
+            httpGet: { path: /healthz, port: 8080 }
+```
+
+No log files are configured anywhere (XI: the cluster collects stdout), and the database appears only as a URL inside `tasker-config` and `tasker-secrets` (IV).
+
+## Going deeper: Beyond Twelve
+
+People have proposed additions over the years. Kevin Hoffman’s *Beyond the Twelve-Factor App* (2016) adds **API first** (design the contract before the code, which is our [OpenAPI chapter](/backend/openapi/) next), **telemetry** (metrics, traces and health checks as first-class concerns), and **authentication and authorization** built in from the start. You will recognise all three from this book. The lesson is the same as the original’s: write down the contract between your app and its world, so that machines and teammates can rely on it.
+
+## Looking Back
+
+| # | Factor | One-line rule | Status today |
+| --- | --- | --- | --- |
+| 1 | Codebase | One repo, many deploys | Universal; monorepos fine |
+| 2 | Dependencies | Declare and isolate | Lock files; Docker |
+| 3 | Config | In the environment | Secrets in a manager or files |
+| 4 | Backing services | Attached by handle | Aged extremely well |
+| 5 | Build, release, run | Separate, immutable | Now mandatory |
+| 6 | Processes | Stateless, share nothing | No sticky sessions |
+| 7 | Port binding | Self-contained service | Declared interface |
+| 8 | Concurrency | Scale by process type | Absorbed by orchestrators |
+| 9 | Disposability | Fast start, graceful stop | Essential |
+| 10 | Dev/prod parity | Close the gaps | Tools gap remains |
+| 11 | Logs | Unbuffered stdout stream | Plus metrics, traces |
+| 12 | Admin processes | One-off, same environment | Migrations |
+
+<KeyPoints title="Remember">
+
+- The twelve factors are a **contract with the platform**, and a defence against **erosion**.
+- Build an **image** from one commit; it carries code and dependencies, **never config**.
+- Read config from the **environment** once at startup, validate it, and fail fast; keep secrets in a manager or mounted files as you grow.
+- A **release** is build plus config, immutable and numbered; rolling back means running an old release again.
+- Processes are **stateless** and **disposable**: sessions in Redis, `0.0.0.0` and `PORT`, SIGTERM drains and exits inside the grace period.
+- Scale by **process type**; use the **same backing services** in development; write **JSON lines to stdout**; run migrations as **one-off processes** from the same release.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Snowflake server | A hand-built, unreproducible machine. |
+| Software erosion | Decay without code changes, through environmental drift. |
+| Deploy | One running instance of the codebase. |
+| Lock file | Exact versions of all dependencies, including transitive ones. |
+| Resource handle | The URL and credentials for a backing service. |
+| Release | A build combined with one deploy’s config; immutable. |
+| Sticky session | Routing a user to the same instance; a violation of factor VI. |
+| Process formation | The process types and counts an app runs. |
+| Procfile | A file declaring process types and their commands. |
+| Grace period | The time between SIGTERM and SIGKILL when a platform stops a process. |
+| Crash-only design | Software whose crash path is its shutdown path. |
+| Log drain | A backing service receiving the log stream. |
+
+## Check Your Understanding
+
+<MCQ q="Your API works on your laptop, but in its container the platform’s health check can’t connect. The code calls `listen(8080, '127.0.0.1')`. What is wrong?" options={["Port 8080 is reserved inside containers", "It only accepts connections from inside its own container; it should bind 0.0.0.0", "Health checks need HTTPS", "The app must be daemonized first"]} answer={1}>
+
+`127.0.0.1` is the container’s own loopback interface, which nothing outside the container can reach. Bind `0.0.0.0`, and listen on the port the platform gives you.
+
+</MCQ>
+
+<MCQ q="Which of these breaks factor V, build, release, run?" options={["Tagging each image with its commit SHA", "Baking the production database URL into the image at build time", "Rolling back by re-running an earlier release", "Running migrations as a one-off process before the release goes live"]} answer={1}>
+
+A build must contain **code and dependencies only**. Baking config in ties the image to one deploy, so the same build can’t be promoted from staging to production, and the credential now lives in every copy of the image.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What is a twelve-factor app, in two sentences?">
+
+A contract between an app and its platform, stating what must be true so any machine, platform or teammate can run, scale and update it without surprises.
+
+</Question>
+
+<Question q="What were snowflake servers, and what is software erosion?">
+
+Unique hand-built servers no one could reproduce; apps decaying without code changes as their environment drifts.
+
+</Question>
+
+<Question q="Describe four deploys of one codebase. Are monorepos a violation?">
+
+Production at 97, staging at 99, a laptop at 100 plus unpushed commits, all from one repository. Monorepos are fine if each app maps to one codebase.
+
+</Question>
+
+<Question q="What is the difference between declaring and isolating dependencies?">
+
+Declaring lists every dependency (manifest, lock file); isolating stops the machine’s own copies from leaking in.
+
+</Question>
+
+<Question q="State the open-source test for config, and summarise the secrets debate.">
+
+Could you open-source the code now without exposing a credential? Environment variables leak secrets through child processes, crash reports and /proc, so growing teams use a secret manager or secrets mounted as files.
+
+</Question>
+
+<Question q="Why should an app validate its config at startup?">
+
+So a missing or malformed value stops the process immediately with a clear message, instead of failing later on a real request.
+
+</Question>
+
+<Question q="What is the test for backing services?">
+
+Swap a local service for a managed one by changing only the URL, not the code.
+
+</Question>
+
+<Question q="How do build, release and run make rollbacks instant?">
+
+Releases are immutable build-plus-config snapshots in a ledger; rolling back means running an earlier release again (Heroku even records it as a new release).
+
+</Question>
+
+<Question q="Why are sticky sessions a violation?">
+
+Killing an instance logs out its users, and new instances receive none of the existing users.
+
+</Question>
+
+<Question q="Why separate web and worker process types?">
+
+They need different numbers at different times; scaling them together wastes resources.
+
+</Question>
+
+<Question q="What should a web process do on SIGTERM, and how long does it have?">
+
+Stop accepting new requests, finish the in-flight ones, close its connections and exit, all before the grace period ends: 30 seconds by default on Kubernetes and Heroku, 10 for `docker stop`.
+
+</Question>
+
+<Question q="Why might a containerised app never see SIGTERM?">
+
+A shell-form CMD runs it under `/bin/sh`, which doesn’t forward the signal, and as PID 1 an app without its own handler ignores SIGTERM. Use the exec form and handle the signal, or run with an init.
+
+</Question>
+
+<Question q="Explain the SQLite and Postgres LIKE trap.">
+
+LIKE is case-sensitive in Postgres but case-insensitive (for ASCII) in SQLite, so behaviour silently differs.
+
+</Question>
+
+<Question q="Why should logs go to stdout?">
+
+Destinations become config, and streams from all instances can be merged into one timeline.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [The Twelve-Factor App](https://12factor.net/): the original document, short enough to read in one sitting.
+- [Heroku Dev Center: The Procfile](https://devcenter.heroku.com/articles/procfile): process types, the formation and the release phase.
+- [Kubernetes: Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination): exactly what happens between SIGTERM and SIGKILL.
+- [Dockerfile reference](https://docs.docker.com/reference/dockerfile/): the exec and shell forms of CMD and ENTRYPOINT, and why they matter for signals.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Origin | Heroku, 2011; open-sourced and being rewritten since 2024. |
+| Code and deps | One codebase, many deploys; declare and isolate; images tagged by commit. |
+| Config and services | Environment variables, validated at startup; secrets in a manager or files; resources by handle. |
+| Delivery | Build, release, run; immutable releases; rollback by re-running a release. |
+| Runtime | Stateless processes, port binding on `0.0.0.0`, process types, SIGTERM and the grace period. |
+| Operations | Parity with the same backing services, JSON logs on stdout, one-off admin processes. |

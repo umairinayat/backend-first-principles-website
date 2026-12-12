@@ -1,0 +1,725 @@
+---
+title: "Task Queues and"
+subtitle: "Background Jobs"
+navTitle: "Task Queues and Background Jobs"
+kind: chapter
+number: 14
+module: apis-and-data
+summary: "In which we take work out of the request–response cycle: why a sign-up email should never be sent inline, how producers, brokers and workers cooperate, how retries with backoff and jitter, acknowledgements and visibility timeouts keep tasks from being lost, why at-least-once delivery demands idempotent jobs, where dead tasks go, and how to write, chain, schedule and run workers with BullMQ, Celery and Asynq."
+epigraph:
+  quote: "Offload what is slow and not urgent, and your APIs stay fast."
+  cite: "from this chapter"
+legacyId: 14
+---
+
+<Outcomes>
+
+- Decide which work belongs in the background, and explain what goes wrong when it runs inline.
+- Draw the producer, broker and worker architecture, and follow one job through its states.
+- Configure retries with exponential backoff and jitter, and explain why the jitter matters.
+- Explain acknowledgements and visibility timeouts, and why they give you at-least-once delivery.
+- Write jobs that are safe to run twice, and use a dead-letter queue for the ones that never succeed.
+- Write a producer and a worker with BullMQ, Celery or Asynq, and chain and schedule tasks.
+- Keep the database and the queue consistent with the transactional outbox.
+
+</Outcomes>
+
+## What Is a Background Task?
+
+A background task is **any code that runs outside the request–response cycle**: outside the familiar loop of a client sending a request and the server sending back a response. It is work that doesn’t need to happen **immediately**, isn’t critical at the moment of the request, and isn’t synchronous, so it can be **offloaded to a separate process**. Understanding background jobs is essential for building **scalable** and **responsive** backends.
+
+## The Sign-Up Email
+
+Here is the example that explains everything. A user signs up on your SaaS with their email, name and password. The frontend calls your backend. The backend validates the input (the email format, the password’s length and complexity), saves the user, and then must **send a verification email**, containing a link or a **six- or eight-digit one-time code**, to prove the user really owns that address.
+
+How does sending an email work? You use a **third-party email provider**, such as **Resend**, **Brevo** or **Mailgun**, or any SMTP provider. You fill an **HTML template** with the code or link, set the recipient, subject and sender, and make an **API call** to the provider. It checks your API key, sends the email, and tells you whether it succeeded.
+
+### What goes wrong when you do it inline
+
+You don’t control the provider. **Traffic spikes** or **downtime** on their side can make that API call fail, or, worse, hang for many seconds while your user stares at a spinner.
+
+- **Without proper error handling**, the whole **sign-up API fails**. A terrible experience.
+- **With error handling**, sign-up succeeds and the UI says "we sent you a verification email," but **it was never sent**. The user has to come back and click "resend," which fails again if the provider is still down. Still a bad experience.
+
+```sequence title="Sending the email inside the request"
+U: User [browser]
+A: API server [server]
+P: Email provider [email]
+U -> A: POST /signup
+note over A: Save the user, create the code
+A -> P: POST /emails (the verification email)
+P --> A: 503 Service Unavailable {err}
+alt no error handling
+A --> U: 500 Internal Server Error {err}
+else the error is caught
+A --> U: 201 Created: "email sent" (it wasn’t) {warn}
+end
+```
+
+## Doing It in the Background
+
+1. The server does its initial processing: writes to the database, generates the code, builds the email.
+2. Instead of calling the provider, it **packages** what the email needs into a serialisable format, such as **JSON**, and **pushes a task onto a queue**.
+3. It **returns immediately** with success (**200** or **201**), and the user sees "verification email sent."
+4. On the other side, a **consumer**, or **worker**, a program running in a **separate process**, picks up the task, **deserialises** it (into a Python dict, a JS object, a Go struct), and runs the **handler** registered for it: exactly the send-email logic that would otherwise have run inline.
+5. Workers are configured with **which queue** to read and **what data** to expect. You can have separate queues for **email**, **in-app notifications**, **push notifications** and so on.
+
+This usually completes within **milliseconds to a few seconds**, maybe five or ten under heavy load. That is perfectly fine, since verification links typically stay valid for **15 or 20 minutes**.
+
+```sequence title="The same sign-up with a task queue"
+U: User [browser]
+A: API [server]
+Q: Queue [queue] (Redis)
+W: Worker [worker]
+U -> A: POST /signup
+A -> Q: enqueue send-verification
+    {"userId": 42,
+     "verificationId": 7}
+A --> U: 201 Created {ok}
+W -> Q: fetch next job
+Q --> W: job verify-42-7
+note left of W: Sends the email
+W -> Q: ack: completed {ok}
+```
+
+Notice that the API’s answer no longer depends on the provider at all. If the provider is down, the user still gets their `201` in milliseconds, and the job waits in the queue until it can succeed.
+
+## When Things Fail: Retries
+
+If the provider is down, the handler fails, and so the **task fails**. Inline, that would have meant a **500**. In the background, the queue library simply puts the task back for a **retry**. The well-known libraries are **Celery** (Python), **BullMQ** (Node.js) and **Asynq** (Go).
+
+Retries usually use **exponential backoff**: retry after one minute, then two, then four, then eight, up to a configured **maximum** such as five attempts. Big providers rarely stay down for many minutes, so usually one or two retries succeed, and the user still gets their email. Backing off, rather than retrying instantly in a tight loop, also gives a struggling provider room to recover instead of hammering it while it is down.
+
+There is one refinement you should always add: **jitter**. Picture an outage that makes ten thousand email jobs fail in the same second. With plain exponential backoff, all ten thousand retry in the same second one minute later, then again two minutes after that: you have turned your own retries into a synchronised wave that hits the provider exactly as it is trying to come back. Jitter randomises each delay. With **full jitter**, the wait before retry *n* is a random value between zero and the exponential delay, so the retries spread out evenly.
+
+```timeline title="Exponential backoff, with and without jitter (the provider is down until minute 5)" unit="min"
+Job A (no jitter) | 0-0.2 err, 0.2-1.2 idle "1 min", 1.2-1.4 err, 1.4-3.4 idle "2 min", 3.4-3.6 err, 3.6-7.6 idle "4 min", 7.6-7.8 ok
+Job B (no jitter) | 0-0.2 err, 0.2-1.2 idle "1 min", 1.2-1.4 err, 1.4-3.4 idle "2 min", 3.4-3.6 err, 3.6-7.6 idle "4 min", 7.6-7.8 ok
+Job A (full jitter) | 0-0.2 err, 0.2-0.9 idle, 0.9-1.1 err, 1.1-2.2 idle, 2.2-2.4 err, 2.4-5.6 idle, 5.6-5.8 ok
+Job B (full jitter) | 0-0.2 err, 0.2-0.5 idle, 0.5-0.7 err, 0.7-2.5 idle, 2.5-2.7 err, 2.7-5.2 idle, 5.2-5.4 ok
+mark 5 "provider recovers" {ok}
+```
+
+Without jitter, jobs A and B (and the other 9,998) fail, wait and retry in perfect lockstep. With jitter, every job picks its own random wait under the same exponential ceiling, so the load arrives as a trickle. All three libraries support it: Celery’s `retry_jitter` is on by default, BullMQ’s `backoff` takes a `jitter` option, and Asynq’s default retry delay already includes a random component.
+
+So background tasks give you two big advantages. **Responsiveness**: your APIs aren’t blocked by external services or heavy processing. And **built-in retries and failure detection** for work that is prone to failure. In short: offload time-consuming, non-critical work, and you get responsive APIs, no timeouts caused by external dependencies, and a better user experience.
+
+<Callout kind="warning" title="Not every failure deserves a retry">
+
+Retries are for **transient** failures: timeouts, `503`, `429`, a dropped connection. A job whose payload is malformed, or whose user has been deleted, will fail the same way on every attempt. Mark those as permanent failures straight away (Asynq has `asynq.SkipRetry`, BullMQ has `UnrecoverableError`, and in Celery you simply don’t list that exception in `autoretry_for`), so they don’t burn five attempts and an hour of delays first.
+
+</Callout>
+
+## Common Background Tasks
+
+1. **Sending emails**: verification, welcome, password reset.
+2. **Processing images and videos**: resizing into several sizes and formats for different devices (smaller on mobile, larger on 2XL and XL desktop screens) and network conditions.
+3. **Generating reports**: a project-management app sending **daily, weekly or monthly** PDF or HTML reports (completed tasks, pending tasks, sprint statistics) at midnight or on Sundays, using **cron jobs** or scheduled tasks. Celery and BullMQ both support scheduling.
+4. **Push notifications**: think of **Swiggy** or **Zomato** telling you "your delivery partner has reached the restaurant." When the app is installed, the device registers with its platform’s push service: **Firebase Cloud Messaging** (FCM) on Android and **Apple Push Notification service** (APNs) on iOS. Your backend stores the device’s token and calls FCM or APNs, which delivers the notification; a backend **cannot** push to phones directly. Because it is an external call, it is offloaded.
+
+## How a Task Queue Works
+
+A task queue is a system for **managing and distributing** background jobs: the engine that reliably hands work to separate processes. Think of it as a **to-do list for your backend**: your application code adds items, and workers take them off one at a time.
+
+```arch title="Producers, a broker and a pool of workers"
+group prod "Producers" {
+  api: API server [server] (sign-up handler)
+  cron: Scheduler [cron] (nightly reports)
+}
+broker: Broker [queue] (Redis · RabbitMQ · SQS)
+group pool "Worker processes" [worker] {
+  w1: Worker 1 [worker]
+  w2: Worker 2 [worker]
+  w3: Worker 3 [worker]
+}
+api, cron -> broker
+broker -> w1, w2, w3
+```
+
+| Component | Role |
+| --- | --- |
+| Producer | Your application code (Node, Python, Go…). It creates the task with everything the worker will need (usually IDs such as the user ID, plus a task name), **serialises** it, usually to JSON, and pushes it. Pushing is called **enqueueing**. |
+| Queue / broker | Stores tasks until a worker is ready: a temporary holding area. Technologies include **Redis** (used by BullMQ, Asynq and often Celery), **RabbitMQ**, and **AWS SQS**, a fully managed queue service. |
+| Consumer / worker | Runs in a **separate process or thread**, constantly watches the queue, takes tasks off it (**dequeues**) and executes them. A worker usually runs several tasks at once, which is its **concurrency**. |
+
+Because the queue sits in the middle, the two sides scale independently. A sale that triples sign-ups just makes the queue longer for a few minutes; if it stays long, you start more workers, without touching the API servers.
+
+## Acknowledgements and the Visibility Timeout
+
+When a worker finishes a task, it sends an **acknowledgement (ack)**, and the queue removes the task. If no acknowledgement arrives, the queue decides, based on its settings, whether the task was **unresponsive** or **failed**, and applies its retry rules. Celery, BullMQ and Asynq handle these edge cases for you, but only if you understand which settings they use.
+
+The **visibility timeout** is the period during which a task counts as **in progress** with one worker, hidden from the others. If that worker doesn’t acknowledge in time (because it **crashed**, or an external service **hung**), the queue makes the task **visible to other workers** again. Amazon SQS uses exactly this name (30 seconds by default); BullMQ calls the same idea a **lock** that the worker keeps renewing, and a job whose lock lapses is **stalled** and goes back to the waiting list.
+
+```sequence title="A crashed worker doesn’t lose the task"
+A: Worker A [worker]
+Q: Queue [queue]
+B: Worker B [worker]
+A -> Q: receive
+Q --> A: task #42, hidden from others for 30 s
+note over A: Crashes halfway: no ack {err}
+... 30 seconds pass ...
+B -> Q: receive
+Q --> B: task #42 again
+note over B: Runs it from the start
+B -> Q: ack: delete task #42 {ok}
+```
+
+So a task is **not lost** when a worker dies: as long as the broker itself keeps its data, somebody eventually acknowledges each task, as a success or a final failure. But look at what had to happen for that: task #42 **ran twice**, at least partly. And the same thing happens without any crash, if a task simply takes **longer** than the visibility timeout: the queue assumes the worker is dead and hands the task to a second worker while the first is still running it.
+
+<Callout kind="production" title="Set the timeout from your slowest job">
+
+Set the visibility timeout comfortably above your slowest job’s normal duration, and for long jobs, extend it while you work (SQS has `ChangeMessageVisibility`; BullMQ renews its lock automatically, as long as your job doesn’t block Node’s event loop with long CPU work). With Celery on a Redis broker, unacknowledged tasks are redelivered after the broker’s `visibility_timeout`, one hour by default, so a task scheduled with a countdown longer than that can be delivered twice.
+
+</Callout>
+
+## At-Least-Once Delivery and Idempotent Jobs
+
+When exactly a worker acknowledges decides what a crash costs you:
+
+| The worker acks | If it crashes mid-task | You get |
+| --- | --- | --- |
+| **before** running the task | the task is gone: nobody will run it again | **at-most-once** delivery |
+| **after** running the task | the task is redelivered and runs again | **at-least-once** delivery |
+
+Most queues give you **at-least-once**, and it is almost always what you want: a duplicate is a nuisance, a lost task is a bug nobody notices. Be careful with Celery here: its default is to acknowledge a task **just before** running it, so a worker that dies mid-task loses it. Set `task_acks_late = True` (and `task_reject_on_worker_lost = True`, so a killed worker process requeues its task instead of acknowledging it).
+
+What about **exactly-once**? Between processes on a network, where any message or acknowledgement can be lost, you can’t count on a task being **delivered** exactly once. What you can do is make its **effect** happen once, even if the task runs twice. A task with that property is **idempotent**, the same idea as idempotent HTTP methods in [the HTTP chapter](/backend/http/).
+
+When the job’s whole effect lives in **your own database**, there is a clean way: record that the job is done **in the same transaction** as the work. Here a "sign-up bonus" job claims its key and credits the points in one statement:
+
+```sql title="signup_bonus.sql: an idempotent job in one statement"
+WITH claimed AS (
+  INSERT INTO processed_jobs (job_key) VALUES ('signup-bonus:42')
+  ON CONFLICT (job_key) DO NOTHING      -- job_key is the primary key
+  RETURNING job_key
+)
+UPDATE wallets SET points = points + 100
+WHERE user_id = 42 AND EXISTS (SELECT 1 FROM claimed);
+```
+
+```text frame="terminal" title="psql: the same job, run twice"
+app=# \i signup_bonus.sql
+UPDATE 1
+app=# \i signup_bonus.sql
+UPDATE 0
+```
+
+The first run inserts the key and credits 100 points. The second finds the key already there, so `claimed` is empty and nothing is updated. Both happen in one transaction, so you can never end up with one without the other.
+
+When the effect is **outside** your database, such as an email or a payment, no transaction can span both, and you have to choose your failure:
+
+```js title="A welcome-email job that is safe to retry"
+async function sendWelcomeEmail(job) {
+  const key = `welcome:${job.data.userId}`;          // one welcome email per user, ever
+  if (await db.sentEmails.exists(key)) return;        // already sent: do nothing
+  await emailProvider.send({ to: job.data.email, template: 'welcome' });
+  await db.sentEmails.insert({ key });                // unique constraint on key
+}
+```
+
+Notice the key is built from the **business meaning** ("the welcome email for user 42"), not from the task ID, so even if the producer accidentally enqueues the job twice, the user gets one email. Two small gaps remain: if the worker crashes between sending and recording, the retry sends a second email; and two copies running at the very same moment can both pass the check. For an email, one rare duplicate is acceptable. For a payment it isn’t, so there you pass an **idempotency key** to the provider itself: Stripe, for example, accepts an `Idempotency-Key` header and will not charge twice for the same key.
+
+<MCQ q="A Celery worker with default settings is killed halfway through a task. What happens to that task?" options={["It is redelivered to another worker immediately", "It is redelivered after the visibility timeout", "It is lost: Celery acknowledged it just before running it", "It is moved to the dead-letter queue"]} answer={2}>
+
+By default Celery acknowledges a task message just before executing it, which is at-most-once. To get at-least-once, set `task_acks_late = True` and `task_reject_on_worker_lost = True`, and make the task idempotent.
+
+</MCQ>
+
+## Dead-Letter Queues
+
+What happens to a task that fails after its final retry? You don’t want to delete it silently, and you don’t want it retrying forever. Most systems move it to a **dead-letter queue (DLQ)**: a separate place for failed tasks, kept for inspection. Alert on its size, fix the underlying bug, and then **replay** the tasks. A growing DLQ is one of the clearest signals that something is broken.
+
+Each tool spells it differently:
+
+- **BullMQ** keeps exhausted jobs in the queue’s **failed** set. Keep them with `removeOnFail: false` (or a generous count), inspect them in a dashboard such as Bull Board, and replay one with `job.retry()`.
+- **Asynq** moves a task that has used up its retries to the **archive**, where you can browse it and run it again with the Asynq CLI or the Asynqmon web UI.
+- **RabbitMQ** (a common Celery broker) lets you declare a **dead-letter exchange** on a queue; rejected or expired messages are routed there.
+- **Amazon SQS** has it built in as a **redrive policy**: after a message has been received a set number of times without being deleted, SQS moves it to the DLQ you name.
+
+```sh title="SQS: move a message to emails-dlq after 5 failed receives"
+aws sqs set-queue-attributes \
+  --queue-url https://sqs.eu-west-1.amazonaws.com/123456789012/emails \
+  --attributes '{"RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:eu-west-1:123456789012:emails-dlq\",\"maxReceiveCount\":\"5\"}"}'
+```
+
+## The Life of a Job
+
+Put retries, timeouts and the DLQ together, and every job moves through the same handful of states. These are BullMQ’s names; the other libraries use very similar ones.
+
+```state title="The states of a job"
+direction down
+s: start [start]
+waiting: Waiting
+delayed: Delayed {info}
+active: Active {accent}
+completed: Completed {ok}
+failed: Failed (the DLQ) {err}
+s -> waiting: enqueued
+s -> delayed: enqueued with a delay
+delayed -> waiting: delay is over
+waiting -> active: a worker takes it
+active -> completed: handler returns
+active -> delayed: throws, retries left
+active -> failed: throws, no retries left
+active -> waiting: stalled (worker died)
+failed -> waiting: replayed
+```
+
+Two transitions are worth pointing at. A failed attempt with retries left goes to **delayed**, not straight back to waiting: that is where the backoff happens. And a job whose worker disappeared goes back to **waiting** without counting as a failure; if it stalls too many times, BullMQ fails it.
+
+## A Worker in Code
+
+Here is the sign-up email with all of the above: a named queue, a small serialisable payload, five attempts with exponential backoff and jitter starting at one minute, and a worker process handling ten jobs concurrently. Throwing an error (or, in Go, returning one) marks the attempt as failed and schedules the retry.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="queue.js (BullMQ)"
+import { Queue } from 'bullmq';
+
+export const connection = { host: 'localhost', port: 6379 };  // a Redis with maxmemory-policy noeviction
+export const emails = new Queue('emails', { connection });
+```
+
+```js title="signup.js (the producer, inside the request handler)"
+await emails.add('send-verification', { userId: user.id, verificationId: v.id }, {
+  jobId: `verify-${user.id}-${v.id}`,       // adding the same ID again is ignored
+  attempts: 5,
+  backoff: { type: 'exponential', delay: 60_000, jitter: 0.5 }, // ~1, 2, 4, 8 min
+  removeOnComplete: 1000,                    // keep the last 1,000 completed jobs
+  removeOnFail: false,                       // keep every failure for inspection
+});
+res.status(201).json({ message: 'Check your inbox' });
+```
+
+```js title="worker.js (a separate process: node worker.js)"
+import { Worker } from 'bullmq';
+import { connection } from './queue.js';
+
+const log = (msg) => console.log(new Date().toISOString().slice(11, 19), msg);
+
+const worker = new Worker('emails', async (job) => {
+  log(`${job.id} attempt ${job.attemptsMade + 1}`);
+  const user = await db.users.findById(job.data.userId);
+  await emailProvider.sendVerification(user, job.data.verificationId); // throws on failure
+}, { connection, concurrency: 10 });
+
+worker.on('completed', (job) => log(`${job.id} completed`));
+worker.on('failed', (job, err) => log(`${job.id} failed: ${err.message}`));
+
+process.on('SIGTERM', async () => { await worker.close(); process.exit(0); }); // finish current jobs
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="tasks.py (Celery with a Redis broker)"
+from celery import Celery
+
+app = Celery("app", broker="redis://localhost:6379/0")
+app.conf.update(
+    task_acks_late=True,              # ack after the task runs: at-least-once
+    task_reject_on_worker_lost=True,  # requeue if the worker process dies mid-task
+    worker_prefetch_multiplier=1,     # don't hoard tasks a busy worker can't start yet
+)
+
+
+class ProviderError(Exception):
+    """Raised by our email client for 429, 5xx and timeouts."""
+
+
+@app.task(
+    autoretry_for=(ProviderError,),
+    max_retries=4,       # 1 attempt + 4 retries = 5 attempts
+    retry_backoff=60,    # 60 s, 120 s, 240 s, 480 s
+    retry_jitter=True,   # the default: a random delay between 0 and that value
+)
+def send_verification(user_id: int, verification_id: int) -> None:
+    user = db.get_user(user_id)
+    email_provider.send_verification(user, verification_id)
+```
+
+```python title="signup.py (the producer, inside the request handler)"
+send_verification.delay(user.id, verification.id)
+```
+
+```sh title="Start a worker (a separate process)"
+celery -A tasks worker --loglevel=INFO --concurrency=10
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="tasks/tasks.go (Asynq)"
+package tasks
+
+import (
+	"encoding/json"
+
+	"github.com/hibiken/asynq"
+)
+
+const TypeSendVerification = "email:send-verification"
+
+type SendVerificationPayload struct {
+	UserID         int64 `json:"userId"`
+	VerificationID int64 `json:"verificationId"`
+}
+
+func NewSendVerification(userID, verificationID int64) (*asynq.Task, error) {
+	payload, err := json.Marshal(SendVerificationPayload{userID, verificationID})
+	if err != nil {
+		return nil, err
+	}
+	// MaxRetry(4): one attempt plus up to four retries.
+	return asynq.NewTask(TypeSendVerification, payload, asynq.MaxRetry(4), asynq.Queue("emails")), nil
+}
+```
+
+```go title="signup.go (the producer, inside the request handler)"
+task, err := tasks.NewSendVerification(user.ID, v.ID)
+if err == nil {
+	_, err = queue.Enqueue(task) // queue is an *asynq.Client created once at startup
+}
+if err != nil {
+	http.Error(w, "could not queue the email", http.StatusInternalServerError)
+	return
+}
+w.WriteHeader(http.StatusCreated)
+```
+
+```go title="cmd/worker/main.go (a separate process)"
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+
+	"github.com/hibiken/asynq"
+
+	"example.com/app/tasks"
+)
+
+func handleSendVerification(ctx context.Context, t *asynq.Task) error {
+	var p tasks.SendVerificationPayload
+	if err := json.Unmarshal(t.Payload(), &p); err != nil {
+		return fmt.Errorf("bad payload: %v: %w", err, asynq.SkipRetry) // retrying can't fix this
+	}
+	user, err := db.User(ctx, p.UserID)
+	if err != nil {
+		return err
+	}
+	return emailProvider.SendVerification(ctx, user, p.VerificationID) // an error means "retry later"
+}
+
+func main() {
+	srv := asynq.NewServer(
+		asynq.RedisClientOpt{Addr: "localhost:6379"},
+		asynq.Config{Concurrency: 10, Queues: map[string]int{"emails": 1}},
+	)
+	mux := asynq.NewServeMux()
+	mux.HandleFunc(tasks.TypeSendVerification, handleSendVerification)
+	if err := srv.Run(mux); err != nil { // Run stops cleanly on SIGTERM or SIGINT
+		log.Fatal(err)
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+Here is the Node.js worker’s output when the provider fails once and then recovers. The retry came about 54 seconds later, not exactly 60: that is the jitter at work.
+
+```text frame="terminal" title="node worker.js"
+09:41:07 verify-42-7 attempt 1
+09:41:08 verify-42-7 failed: Email API answered 503
+09:42:02 verify-42-7 attempt 2
+09:42:02 verify-42-7 completed
+```
+
+<Callout kind="tip" title="Pass IDs, not objects">
+
+Put **IDs** in the payload (`userId: 42`), not the whole user record, and let the worker load fresh data. The payload stays tiny, the job doesn’t act on a stale copy if it runs an hour later after retries, and secrets such as one-time codes don’t sit in plain text in your queue and its dashboards.
+
+</Callout>
+
+## Types of Tasks
+
+### One-off tasks
+
+Triggered once by an event: the verification email after registration, the welcome email after verification, a password-reset email, a notification when someone messages you. This is the **most common** type.
+
+### Recurring tasks
+
+Run periodically: **daily, monthly or yearly reports**, and **cleanup and maintenance**. For example, with stateful authentication, users log in and out repeatedly and leave **orphaned sessions** behind in the sessions table. A recurring job, monthly or every few months, deletes old inactive sessions to free storage.
+
+Each library has a scheduler that enqueues these on a **cron** schedule: **Celery beat**, BullMQ’s **job schedulers** (`queue.upsertJobScheduler`), and Asynq’s **Scheduler**. One trap: run **exactly one** scheduler process. Two copies of Celery beat means every nightly report is sent twice. (BullMQ’s schedulers live in Redis, so they don’t have this problem.)
+
+### Chained tasks (parent and child)
+
+Take a learning platform like **Udemy**. An instructor uploads a video; the backend acknowledges immediately, and the upload goes straight to storage, for example **S3 via a pre-signed URL**. Then a chain begins:
+
+1. **Encode** the video into several resolutions and formats (the parent).
+2. After encoding, **generate thumbnails**.
+3. After that, **process the thumbnail images** into several resolutions.
+4. **In parallel** with thumbnail generation (also after encoding), **generate a transcript and subtitles**.
+
+A child runs only after its parent **completes successfully**, and independent siblings can run **in parallel**.
+
+```flow title="A chain of tasks after a video upload"
+up: Video uploaded to S3 [storage]
+enc: Encode [worker] (1080p · 720p · 480p)
+th: Generate thumbnails [worker]
+rs: Resize thumbnails [worker]
+tr: Transcribe [worker] (subtitles)
+up -> enc {main}
+enc -> th {main}
+th -> rs {main}
+enc -> tr: in parallel
+```
+
+Celery calls this a **canvas**, and the whole diagram is one expression, where each task receives its parent’s result as its first argument:
+
+```python title="The video pipeline as a Celery canvas"
+from celery import chain, group
+
+pipeline = chain(
+    encode.s(video_id),
+    group(
+        chain(make_thumbnails.s(), resize_thumbnails.s()),
+        transcribe.s(),
+    ),
+)
+pipeline.delay()
+```
+
+BullMQ models dependencies with **flows** (the `FlowProducer` class), but with the words the other way round: a BullMQ parent job runs **after** all its children have completed, so "encode" would be a child of "generate thumbnails."
+
+### Batch tasks
+
+**Deleting an account** is a good example. A large platform may hold a user’s data across **shards and regions**; deleting all of it could take **40 to 60 seconds or more**, far too long to block an API. One option is to respond **200**, log the user out, and give them a **grace period** of three or seven days to change their mind before deleting permanently. Without a grace period: respond 200, log them out, and push a "delete account" task. The worker deletes the projects they own, their entities in other projects, their profile, their **assets** (logos, cover images), and the account itself, then emails a confirmation. One task triggering many sub-tasks is a batch.
+
+Reports are another batch: at midnight, or at the end of the week, trigger **thousands** of identical "generate and send report" tasks for thousands of users.
+
+## Design Considerations
+
+At scale, keep these in mind:
+
+1. **Idempotency.** Tasks must be safe to run **more than once** without unwanted side effects. For work inside one database, use a **transaction**: if something fails halfway, it **rolls back**, so the retry starts cleanly from zero. The delete-account task can’t be one transaction, though, because it touches several databases and object storage. There, make every step idempotent instead (deleting something that is already gone is a no-op), so a retry simply carries on from where the last attempt stopped.
+2. **Robust error handling.** Everything runs in a separate process, so catch and **log** errors and allow **retries**. Separate transient failures, which deserve a retry, from permanent ones, which don’t. Don’t miss edge cases.
+3. **Monitoring.** Track the number of tasks in the queue, how long the **oldest** one has been waiting, successes, failures, and **why** they failed (external or internal causes), with metrics in tools like **Prometheus** and **Grafana**. (Logs, traces and metrics get [a chapter of their own](/backend/observability/).)
+4. **Scalability.** Design so you can add more consumers **horizontally** when your user base doubles.
+5. **Ordering.** Most queues don’t promise strict order once you have several workers and retries. If tasks must run in a particular order, make sure your library supports **ordered delivery** (SQS FIFO queues with a message group per user, for example), or design the tasks so order doesn’t matter.
+6. **Rate limiting.** When tasks call external services, limit their rate so you don’t overload those services, incur extra charges, or hit their limits. BullMQ workers, for example, take a `limiter` option such as ten jobs per second.
+
+## Best Practices
+
+These come from my own experience:
+
+1. **Keep tasks small and focused**: one unit of processing per task. If one step depends on another, use **chained tasks**, so a failing child doesn’t force everything to repeat. A big task that fails late wastes CPU. Small tasks are easier to scale, debug, monitor and retry.
+2. **Avoid long-running tasks.** A long task is a signal to split it into concurrent tasks or a parent–child chain. Long tasks also collide with visibility timeouts and with deployments.
+3. **Handle and log errors properly.** It gives the queue the chance to retry, and gives you what you need to debug, including whether the cause was external or internal.
+4. **Monitor queue length and worker health**, with **alerts**: if the queue grows beyond a threshold, scale up; if workers go down, investigate. Dashboards help: **Flower** for Celery, **Bull Board** for BullMQ, **Asynqmon** for Asynq.
+5. **Shut workers down gracefully.** When a deploy sends `SIGTERM`, stop taking new jobs and let the current ones finish (`worker.close()` in BullMQ; Celery and Asynq do this on `SIGTERM` by themselves). More on this in [the graceful shutdown chapter](/backend/graceful-shutdown/).
+6. **Set timeouts on every external call** inside a task. A call that hangs forever holds a worker slot forever, and enough of them stop your whole queue.
+
+<Ornament />
+
+## Going deeper: The Outbox Pattern
+
+A subtle trap: your handler saves the user to the database, then enqueues the email task. What if the process crashes in between? The user exists, but the email task was never queued. Or the reverse: the task is queued, but the database transaction rolls back, and a worker emails a user who doesn’t exist. The **transactional outbox** fixes this. Inside the **same database transaction** as your business write, insert a row into an `outbox` table describing the task. A small relay process reads the outbox and pushes those tasks to the real queue. Because the business write and the outbox row commit together, you can never end up with one without the other.
+
+```sequence title="The transactional outbox: the user and the task commit together"
+A: API server [server]
+D: Postgres [db]
+R: Outbox relay [worker]
+Q: Broker [queue]
+A -> D: one transaction
+    BEGIN;
+    INSERT INTO users …;
+    INSERT INTO outbox …;
+    COMMIT;
+D --> A: committed {ok}
+R -> D: poll for unsent rows
+    SELECT … FROM outbox
+    WHERE sent_at IS NULL
+    ORDER BY id LIMIT 100
+    FOR UPDATE SKIP LOCKED
+D --> R: rows
+R -> Q: enqueue the task
+R -> D: mark the rows as sent
+```
+
+Either both rows commit or neither does, so a user can never exist without the task that welcomes them.
+
+The relay is itself at-least-once: if it crashes after enqueueing but before marking the row as sent, it enqueues the task again on restart. That is fine, because your tasks are idempotent.
+
+That `FOR UPDATE SKIP LOCKED` is worth knowing on its own. It lets many processes take rows from the same table without blocking each other, each skipping rows that another has locked, which is why Postgres alone can serve as a perfectly good job queue at moderate volume. Libraries such as **pg-boss** (Node.js) and **River** (Go) are built on it, and with the queue in the same database as your data, enqueueing becomes part of your transaction for free.
+
+## Looking Back
+
+We took the sign-up email out of the request, gave it retries, and then followed it through everything that can go wrong on the way: crashed workers, slow workers, duplicates, jobs that never succeed, and the crash between saving a user and queueing their email. The tools differ in names, but the ideas are the same everywhere.
+
+<KeyPoints title="Remember">
+
+- Background tasks run **outside the request–response cycle**, keeping APIs **fast and reliable**: the API answers in milliseconds even when a provider is down.
+- A task queue has a **producer**, a **broker** and **workers**; tasks are **enqueued**, **dequeued** and **acknowledged**. Pass **IDs**, not objects.
+- Retry transient failures with **exponential backoff plus jitter**; fail permanent errors immediately.
+- **Visibility timeouts** and late acks mean a crashed worker doesn’t lose a task, which means tasks can **run twice**: delivery is **at-least-once**.
+- So make every task **idempotent**: a transaction plus a job key for database work, a business key or a provider idempotency key for external effects.
+- Tasks that exhaust their retries go to a **dead-letter queue**: alert on it, fix, replay.
+- Task types: **one-off**, **recurring** (one scheduler), **chained**, **batch**. Keep tasks **small**, set timeouts, and use the **outbox** to enqueue reliably.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Background task | Work done outside the request–response cycle. |
+| Producer | The code that creates and enqueues tasks. |
+| Broker / queue | Where tasks wait (Redis, RabbitMQ, SQS). |
+| Worker / consumer | A separate process that dequeues and runs tasks. |
+| Concurrency | How many tasks one worker runs at the same time. |
+| Acknowledgement | A worker’s signal that a task is finished, so the broker can remove it. |
+| Visibility timeout | How long a task stays hidden while one worker handles it. |
+| Stalled job | A job whose worker stopped renewing its lock; it goes back to waiting. |
+| Exponential backoff | Retrying with waits that double each time. |
+| Jitter | Randomness added to retry delays so that many retries don’t line up. |
+| At-least-once | Every task runs, but some may run more than once. |
+| At-most-once | No task runs twice, but some may never run. |
+| Idempotent task | A task that can safely run more than once. |
+| Dead-letter queue | Where tasks go after their final failed attempt. |
+| Cron | A schedule for recurring jobs. |
+| Transactional outbox | Writing a task to an outbox table in the same transaction as the business data, and relaying it to the queue afterwards. |
+
+## Check Your Understanding
+
+<MCQ q="An SQS queue has a 30-second visibility timeout. A video job normally takes 45 seconds, and the worker does not extend the timeout. What happens?" options={["The job fails after 30 seconds and goes to the dead-letter queue", "SQS waits for the worker, because it is still connected", "The message becomes visible again at 30 seconds, and a second worker starts the same job", "The worker’s acknowledgement at 45 seconds is rejected, so the job retries forever"]} answer={2}>
+
+The broker can’t tell a slow worker from a dead one. When the timeout passes, the message is handed out again, so two workers process it at once. Raise the timeout above the job’s duration, or extend it while working, and make the job idempotent anyway.
+
+</MCQ>
+
+<MCQ q="An outage makes 10,000 email jobs fail in the same second. Each retries with exponential backoff (1, 2, 4 minutes) but no jitter. What is the problem?" options={["None: backoff already spreads the retries out", "All 10,000 retry in the same instant each time, in waves that hit the recovering provider together", "The jobs are retried in a random order, so emails arrive out of order", "The queue drops jobs that fail at the same time"]} answer={1}>
+
+Backoff spaces out the attempts of **one** job, but jobs that failed together stay in lockstep. Jitter randomises each delay so the retries arrive as a trickle instead of a wave.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What makes a piece of work suitable for the background?">
+
+It doesn’t need to happen immediately, isn’t critical to the response, and can run in a separate process.
+
+</Question>
+
+<Question q="Describe both bad outcomes of sending the verification email inline.">
+
+Either the whole sign-up fails, or sign-up succeeds while claiming an email was sent that never was.
+
+</Question>
+
+<Question q="What does the API return when the email is queued instead?">
+
+Success (200 or 201) immediately, with "verification email sent."
+
+</Question>
+
+<Question q="What is exponential backoff? Give the example schedule, and explain what jitter adds.">
+
+Retrying with waits that double: 1 minute, then 2, 4, 8… up to a maximum number of retries. Jitter randomises each wait (with full jitter, anywhere between zero and the exponential delay), so jobs that failed together don’t all retry together.
+
+</Question>
+
+<Question q="Name the three components of a task queue and what each does.">
+
+The producer creates and enqueues tasks; the broker stores them; workers dequeue and execute them.
+
+</Question>
+
+<Question q="What happens if a worker crashes before acknowledging a task? And what if it is just slow?">
+
+After the visibility timeout, the task becomes visible again, and another worker picks it up. If the worker is merely slower than the timeout, the same thing happens while it is still working, so the task runs twice.
+
+</Question>
+
+<Question q="What is the difference between at-most-once and at-least-once delivery, and which does Celery give by default?">
+
+Acknowledging before running means a crash loses the task (at-most-once); acknowledging after means a crash causes a rerun (at-least-once). Celery acknowledges just before running by default; set `task_acks_late` and `task_reject_on_worker_lost` for at-least-once.
+
+</Question>
+
+<Question q="How can a job that credits points to a wallet be made idempotent?">
+
+Insert a unique job key into a processed-jobs table in the same transaction as the update, and only update if the insert succeeded. A rerun finds the key and changes nothing.
+
+</Question>
+
+<Question q="Why build an email job’s idempotency key from &quot;welcome email for user 42&quot; rather than from the task ID?">
+
+If the producer enqueues the job twice, the two tasks have different IDs but the same business meaning. A business key catches that duplicate; a task ID doesn’t.
+
+</Question>
+
+<Question q="What is a dead-letter queue, and what do you do with it?">
+
+The place tasks go after their final failed attempt. Alert on its size, find and fix the cause, then replay the tasks.
+
+</Question>
+
+<Question q="Give one example each of one-off, recurring, chained and batch tasks.">
+
+One-off: a verification email. Recurring: a monthly report or session cleanup. Chained: encode a video, then thumbnails. Batch: deleting an account, or thousands of reports.
+
+</Question>
+
+<Question q="Why can’t the delete-account task rely on a single transaction, and what do you do instead?">
+
+It touches several databases and object storage, which no single transaction covers. Make each step idempotent, so a retry continues from where the last attempt stopped.
+
+</Question>
+
+<Question q="What problem does the transactional outbox solve?">
+
+The crash between writing to the database and enqueueing the task (or the reverse). The task is written to an outbox table in the same transaction as the data, and a relay moves it to the queue afterwards.
+
+</Question>
+
+<Question q="Why keep tasks small?">
+
+They are easier to scale, debug, monitor and retry, and a late failure wastes less work.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [BullMQ documentation](https://docs.bullmq.io/): queues, workers, retries, flows, job schedulers, and a good "going to production" checklist.
+- [Celery: Tasks](https://docs.celeryq.dev/en/stable/userguide/tasks.html): retries, `acks_late`, idempotency and the other task options in detail.
+- [Asynq](https://github.com/hibiken/asynq): the Go task queue used in this chapter, with its web UI, Asynqmon.
+- [Exponential Backoff and Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/) (AWS Architecture Blog): why jitter matters, with simulations of each variant.
+- [Amazon SQS visibility timeout](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html): the clearest description of visibility timeouts and at-least-once delivery.
+- [Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html): the outbox pattern and its variants.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| What | Work outside the request–response cycle. |
+| Why | Responsive APIs, no timeouts from external services, automatic retries. |
+| How | Producer → broker → workers; ack; visibility timeout; at-least-once delivery. |
+| Retries | Exponential backoff plus jitter for transient errors; fail permanent errors at once. |
+| Safety | Idempotent tasks; dead-letter queue for exhausted tasks; outbox for reliable enqueueing. |
+| Libraries | Celery (Python), BullMQ (Node.js), Asynq (Go); Postgres with `SKIP LOCKED` at moderate volume. |
+| Types | One-off, recurring (one scheduler), chained, batch. |
+| Design | Idempotency, error handling, monitoring, scaling, ordering, rate limits. |
+| Practice | Small, focused, short tasks; IDs in payloads; timeouts; graceful shutdown; alert on queue age and the DLQ. |

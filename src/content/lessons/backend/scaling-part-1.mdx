@@ -1,0 +1,736 @@
+---
+title: "Scaling and Performance:"
+subtitle: "Thinking Clearly Under Load"
+kind: chapter
+number: 21
+module: security-scale-concurrency
+summary: "In which we learn the language of performance (latency, percentiles, throughput and utilization), tie them together with Little’s Law, see from queueing theory and a simulation why systems collapse long before 100%, work out what a request really costs, hunt bottlenecks with profilers, flame graphs and traces instead of hunches, fix the classic database problems, cache wisely, and weigh scaling up against scaling out."
+epigraph:
+  quote: "Never guess. Always measure."
+  cite: "the lesson of this chapter"
+legacyId: 21
+---
+
+<Outcomes>
+
+- Describe performance with **percentiles**, and explain why averages hide the users who suffer most.
+- Use **Little’s Law** to connect throughput, latency and the number of requests in flight, and size pools with it.
+- Explain, with numbers, why latency explodes as **utilization** approaches 100%, and how much headroom to keep.
+- Work out what **one request costs** in CPU, connections and memory, and what that means for capacity.
+- Find a bottleneck with **timing, profilers, flame graphs and traces**, then fix N+1 queries, missing indexes and connection exhaustion.
+- Choose between **scaling up** and **scaling out**, knowing what each really costs.
+
+</Outcomes>
+
+## How to Think About Performance
+
+**Scaling** and **performance** are buzzwords, and equally important ideas. They mean different things for frontends and for infrastructure, so let’s keep them firmly in **backend** territory. I am going to start from the very beginning ("what do we even mean by performance?") and build, layer by layer, an intuition for how systems behave **under load**, where **bottlenecks hide**, and how to think clearly when **everything seems to be falling apart**. The goal isn’t a few scaling tricks. It is **a way of thinking** you can apply to any system.
+
+## What "Fast" Means: Latency
+
+A user clicks a button. The browser sends a request across the internet to your server. The server processes it, perhaps **queries the database**, perhaps **calls another API** (Resend, to send an email). It sends back a response, usually JSON, across the internet. The browser parses it and **renders** a few cards. The **total time**, from click to render, is **latency**: the first and most fundamental concept in performance. (On the server side we usually measure the part we control: from the moment the request arrives to the moment the response leaves.)
+
+Performance needs **numbers**, not words like "fast." And whenever anyone says your app is slow or fast, they are talking about latency, whether they know the word or not.
+
+But latency isn’t **one** number. One request takes **50 ms**, another **200 ms**. Perhaps the first was served from a **cache** close to the user (a CDN, or Redis), while the second went all the way to the database. Or the first arrived when the server was **idle**, and the second when it was juggling fifty other requests. Real traffic is unpredictable in a way whiteboard diagrams never are.
+
+## Why Averages Lie
+
+The average of 50 and 200 is 125 ms. Does that tell you anything? For performance, averages are misleading; in my opinion, **pretty much useless**, because what matters is the **variation**.
+
+Say you have 1,000 requests: **99%** finish in **30 to 50 ms**, and **1%** take **5 seconds**. The average comes out at about **90 ms**. That 1% are real people having a miserable time. Scale it up: at **a million requests a day**, **10,000 requests** sit staring at a spinner for five seconds, while your average proudly reports that everything is fine.
+
+## Percentiles
+
+So we use **percentiles**, the vocabulary of every performance discussion:
+
+| Term | Meaning | Example |
+| --- | --- | --- |
+| P50 | Half of requests are this fast or faster | 400 ms |
+| P90 | 90% are faster; **10%** are this slow or slower | 900 ms |
+| P99 | 99% are faster; **1%** are this slow or slower | 2 s |
+
+A handy trick: **100 minus the percentile** is the share of users suffering at least that latency. Backend engineers care most about **P95 and P99**, and not only out of sympathy. The slowest requests are where the **most complex logic**, the **heaviest queries** and the **coordination with other services** (emails, payments, webhooks) live. And the users behind them are often your **most valuable**: someone **paying** triggers far more work than someone **browsing**.
+
+Here are the 1,000 requests from the example above, summarised both ways:
+
+```chart bar unit="ms" scale=log title="The example’s 1,000 requests: the average describes no one"
+P50: 40
+P90: 48
+P99: 50
+Average: 90 {warn}
+P99.9: 5000 {err}
+```
+
+The average is **slower than 99% of requests** and **55 times faster** than the slowest 1%: it describes nobody’s experience. And look at P99: **50 ms**. With exactly 1% of requests slow, the tail sits just beyond P99, so even P99 misses it. That is why large services also watch **P99.9** and the **maximum**. Notice also that percentiles **can’t be averaged**: the average of ten servers’ P99s is not the fleet’s P99. Your monitoring system has to compute percentiles from the raw data, or from histograms.
+
+## Throughput
+
+Latency is how long **one** request takes. **Throughput** is how many requests the system handles **per unit of time**, usually **requests per second (RPS)**. Latency can look great at **10 RPS** (150 ms) and jump to **2 seconds** at **1,000 RPS**. Together they answer practical questions: Will we survive **Black Friday**? The traffic from an **email campaign**, or a mention on a popular **podcast**? How many concurrent users can we take before we need more resources? And their relationship is not gentle: as throughput rises, latency rises **slowly at first, then dramatically**. To see why, let’s go and buy an ice cream.
+
+## Utilization: The Ice-Cream Shop
+
+**Sunday evening**: the ice-cream shop is empty. You order, pay and get your cone **instantly**: **low utilization, low latency**. **Tuesday lunchtime**: a **huge queue**. The server still takes **two minutes per cone**; their speed hasn’t changed. But your wait is far longer, because you are waiting for everyone ahead of you.
+
+Backend servers behave exactly the same way. At low utilization, each request is picked up and answered almost immediately. As requests pile up, each waits for the ones ahead, forming a **queue**. **Higher utilization means longer queues and longer waits.**
+
+**Utilization** is the **percentage of your system’s capacity in use**: 0% is idle; 100% is maxed out and on the **brink of collapse**. Here is the counter-intuitive part. We expect latency to grow in a straight line with utilization. In reality, as utilization approaches **100%**, latency grows **explosively**.
+
+Queueing theory gives us the exact shape for the simplest case, one server with requests arriving at random (the **M/M/1 queue**). If one request needs **S** milliseconds of work and the server is busy a fraction **ρ** of the time, the average time a request spends in the system is **S ÷ (1 − ρ)**. With 10 ms of work per request:
+
+```chart line unit="ms" x="utilization (%)" title="One server, 10 ms of work per request: time in the system (M/M/1)"
+x: 0 5 10 15 20 25 30 35 40 45 50 55 60 65 70 75 80 85 90 95
+average: 10 10.5 11.1 11.8 12.5 13.3 14.3 15.4 16.7 18.2 20 22.2 25 28.6 33.3 40 50 66.7 100 200
+P99: 46 48 51 54 58 61 66 71 77 84 92 102 115 132 154 184 230 307 461 921 {err}
+```
+
+At 50% the average request takes **twice** its own work time; at 80%, **five times**; at 90%, **ten**; at 95%, **twenty**. The work didn’t change; the **waiting** did. And the P99 is worse still. You don’t have to trust the formula: here is a tiny simulation of that same server, a million random requests at each load level:
+
+```js title="queue.mjs"
+// queue.mjs: one server, requests arriving at random, each needing 10 ms of work on average.
+// Raise the arrival rate and watch what happens to the time each request spends in the system.
+let seed = 42;
+const rand = () => {                                      // mulberry32: a small seeded generator
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return 1 - ((t ^ (t >>> 14)) >>> 0) / 4294967296;      // in (0, 1]: safe for Math.log
+};
+const exp = (mean) => -mean * Math.log(rand());          // exponential: bursty, like real traffic
+
+const SERVICE_MS = 10;
+const pct = (sorted, p) => sorted[Math.ceil((p / 100) * sorted.length) - 1];
+
+for (const utilization of [0.5, 0.7, 0.8, 0.9, 0.95]) {
+  const arrivalGap = SERVICE_MS / utilization;            // mean time between arrivals
+  let now = 0, serverFreeAt = 0;
+  const latencies = [];
+  for (let i = 0; i < 1_000_000; i++) {
+    now += exp(arrivalGap);                               // next request arrives
+    const start = Math.max(now, serverFreeAt);            // wait if the server is busy
+    serverFreeAt = start + exp(SERVICE_MS);               // do the work
+    latencies.push(serverFreeAt - now);                   // queueing + work
+  }
+  latencies.sort((a, b) => a - b);
+  const mean = latencies.reduce((s, x) => s + x, 0) / latencies.length;
+  console.log(`utilization ${String(utilization * 100).padStart(2)}%  mean ${mean.toFixed(0).padStart(3)} ms  p50 ${pct(latencies, 50).toFixed(0).padStart(3)} ms  p99 ${pct(latencies, 99).toFixed(0).padStart(4)} ms`);
+}
+```
+
+```text frame="terminal" title="node queue.mjs"
+utilization 50%  mean  20 ms  p50  14 ms  p99   92 ms
+utilization 70%  mean  33 ms  p50  23 ms  p99  153 ms
+utilization 80%  mean  49 ms  p50  34 ms  p99  224 ms
+utilization 90%  mean 101 ms  p50  69 ms  p99  462 ms
+utilization 95%  mean 196 ms  p50 138 ms  p99  954 ms
+```
+
+The simulation lands within a few percent of the formula. Real servers aren’t a perfect M/M/1 queue (they have several cores, and requests aren’t all alike), but the shape, flat and then a cliff, is universal.
+
+Think of a **highway**. At **50%** capacity, cars overtake easily and everyone arrives on time. At **80%**, there are slowdowns, and changing lanes takes thought. At **90%**, traffic becomes **unpredictable**: sometimes it flows, sometimes it **jams**, and every brake or merge sends a **ripple** back through the cars behind. At **100%**, nobody moves.
+
+## Headroom and Bursty Traffic
+
+Here is a realisation every backend engineer has to reach: **you cannot run at 100% utilization and expect decent performance**. You need **headroom**. Real production systems typically run at **60–80%**, keeping roughly **20%** in reserve for spikes.
+
+Why? Because **traffic arrives in bursts**, not like a metronome. One minute a flood, the next minute nothing, half an hour later a thousand requests at once. Even with an average load of 40–50%, a burst can push you **past 100%** in an instant, and without headroom, the system falls over. Past 100% there is no "very slow": arrivals outpace the work, the queue grows **without limit**, and requests start timing out.
+
+I am deliberately building **mental models** here, rather than handing you lists like "vertical versus horizontal scaling," so that you can connect the dots yourself.
+
+## Little’s Law: The Queue as an Equation
+
+One simple formula ties latency, throughput and concurrency together:
+
+<PullQuote cite="Little’s Law">Requests in flight = throughput × latency</PullQuote>
+
+A service handling **200 requests per second** with an average latency of **0.25 seconds** has, on average, **50 requests in flight**. It holds for any stable system, whatever the distribution of requests, as long as you use averages over the same period. It is the ice-cream queue, written as an equation, and it is a superb sanity check:
+
+| Throughput | Average latency | In flight | What it means |
+| --- | --- | --- | --- |
+| 200 RPS | 0.25 s | 50 | Normal day: 50 requests, each perhaps holding a DB connection |
+| 200 RPS | 2 s | 400 | Incident: the database slows down, and in-flight work multiplies by eight |
+| 1,000 RPS | 0.05 s | 50 | Ten times the traffic, but fast: the same 50 in flight |
+
+The second row is how outages spread. Nothing changed about your traffic; one dependency got slower, so each request **stays longer**, so **more of them pile up**: eight times the threads, the memory, the open connections. Pools run dry, queues fill, and the slowdown becomes an outage. That is why timeouts and limits matter as much as raw speed.
+
+<MCQ q="A service handles 400 requests per second with an average latency of 50 ms. How many requests are in flight, on average?" options={["8", "20", "80", "2,000"]} answer={1}>
+
+400 per second × 0.05 seconds = 20. If each request holds one database connection for its whole duration, a pool of 20 is just enough on average, and too small for any burst.
+
+</MCQ>
+
+## The Cost of a Request
+
+Little’s Law also tells you **how much capacity you have**. Every request spends a little of several budgets, and the **smallest budget** is your ceiling:
+
+- **CPU.** If a request needs **20 ms of CPU time**, one core can serve at most 1,000 ÷ 20 = **50 per second**; four cores, **200**. Planning for 70% utilization, call it **140**.
+- **Connections.** If each request holds a database connection for **30 ms** and the pool has **20** connections, the pool can serve at most 20 ÷ 0.03 ≈ **660 requests per second**, no matter how many cores you add.
+- **Memory.** If each in-flight request holds **2 MB** (a parsed body, query results, a response buffer), the 400 in flight from the incident row above hold **800 MB**.
+- **Downstream limits.** A third-party API that allows **100 requests per second** caps every endpoint that calls it once per request at 100 per second.
+
+So "how many requests can we handle?" has an answer you can **calculate**, then confirm with a load test. And the answer is whichever budget runs out first: that is your **bottleneck**.
+
+## Finding the Bottleneck
+
+"The system is slow" always means **something specific** is slow. Finding it means **identifying the bottleneck**. Obvious in theory, yet in practice we skip this step and jump to textbook solutions: "Slow? Add **caching**." "Database slow? Upgrade Postgres." "Server slow? **Add more servers**." Sometimes we get lucky. Often we spend days or weeks fixing a problem we **don’t have**, while the real one stays put.
+
+### The slow product page
+
+`GET /products/:id` feels slow, and you assume what everyone assumes: the database. You spend **a week** putting **Redis** in front of it, deploy, and it is **still slow**. Finally you add **timing measurements** throughout the code. The database query: **10 ms**. Redis: **5 ms**. A **logging function** that sends each log to a **remote logging service**, **synchronously**, blocking the request: **about 500 ms**.
+
+Remote logging was fine. Doing it **synchronously** was the problem. The database was never the issue. Other surprising culprits you will meet: **JSON or XML serialization**, or a fast code path that returns a **huge payload** whose transmission takes the time.
+
+<PullQuote cite="the lesson">Never guess. Always measure.</PullQuote>
+
+## Profiling and Flame Graphs
+
+**Profiling** measures **where your application actually spends its time**. A **sampling profiler** interrupts the running app many times a second, records the **call stack** at that instant, and counts how often each stack appears. A function that shows up in 30% of the samples is using about 30% of the CPU. The output can be overwhelming (thousands of functions, each taking a sliver of time), so we read it as a **flame graph**:
+
+```timeline title="A flame graph: width is the share of CPU samples, not time order" unit="% of samples"
+depth 5 | 0-43 cpu "reflect.Value…", 70-90 warn "bcrypt"
+depth 4 | 0-50 cpu "json.Marshal", 50-70 warn "db.Query", 70-100 warn "auth.Check"
+depth 3 | 0-70 warn "handleOrders", 70-100 warn "handleUser"
+depth 2 | 0-100 warn "http.Serve"
+depth 1 | 0-100 warn "main"
+```
+
+Read it from the bottom up. Each bar is a function; the functions it called sit **on top of it**; its **width** is the share of samples in which it was on the stack. The left-to-right order means nothing: functions are usually sorted alphabetically, and the x-axis is **not time** (a chart over time is a different thing, a *flame chart*). So you look for **wide** bars, and especially **wide plateaus**: a bar with nothing on top is a function spending CPU **itself**. Here, half of all CPU time goes into `json.Marshal`, most of it inside reflection: serialization, not the database.
+
+The first time you look at one, you will be surprised: the bottleneck is **never where you expected**. You blamed the complex business logic, and the time went to **JSON serialization**. You blamed a database query, and it was an **external API call inside a loop**. Every mainstream runtime ships a profiler; here is how to get a flame graph from each:
+
+<Tabs>
+<Tab label="Node.js">
+
+```sh
+node --cpu-prof server.js
+# send traffic, then stop the server; Node writes a .cpuprofile file on a normal exit
+```
+
+Open the `.cpuprofile` file in Chrome DevTools (Performance panel, *Load profile*) or in speedscope. If you stop the server with Ctrl+C, add `process.on('SIGINT', () => process.exit(0))`: the profile is only written when the process exits normally.
+
+</Tab>
+<Tab label="Python">
+
+```sh
+pip install py-spy
+py-spy record -o profile.svg --pid 12345    # attach to a running server; Ctrl+C writes the flame graph
+py-spy top --pid 12345                      # or watch the hottest functions live
+```
+
+py-spy samples from outside the process, so it needs no code changes and is safe to point at production (it may need extra permissions to attach).
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go"
+import _ "net/http/pprof" // registers /debug/pprof/ handlers on http.DefaultServeMux
+
+func main() {
+	go func() { log.Println(http.ListenAndServe("localhost:6060", nil)) }() // internal port only
+	// ...your real server, on its own mux
+}
+```
+
+```sh
+go tool pprof -http=:8081 'http://localhost:6060/debug/pprof/profile?seconds=30'
+```
+
+The web UI that opens has a flame graph view. Never expose `/debug/pprof` on a public port.
+
+</Tab>
+</Tabs>
+
+One caveat: CPU profilers are best at **CPU-bound** work, actual computation. **I/O-bound** work (database queries, file access, external API calls) is mostly **waiting**, which CPU profilers capture poorly: a request that waits 500 ms on a socket uses almost no CPU, so it barely appears. And in typical **SaaS backends**, performance problems are **mostly I/O-bound**, unless you are doing image processing or heavy maths.
+
+## Distributed Tracing
+
+That is where **distributed tracing** ([Chapter 18](/backend/observability/)) shines. It follows a request through the system and records when it **entered each component**, when it started each **database query**, each **external call**. Had the product page been traced, the week with Redis would never have happened. This is what its trace would have shown on day one:
+
+```timeline title="The trace that ends the guessing: GET /products/:id" unit="ms"
+GET /products/:id | 0-522 accent "520 ms in total"
+SELECT product | 2-12 io "10 ms"
+Redis GET | 12-17 io "5 ms"
+POST logs.example.com | 18-518 err "about 500 ms, synchronous"
+Serialize JSON | 518-521 cpu
+```
+
+Another day, a trace might show `GET /products/5` spending **2 ms** in business logic and **800 ms** in one database query. Either way, one glance and you know exactly where to look. A trace answers "**where** did this request spend its time?"; a profile answers "**which code** burned the CPU?". You need both.
+
+<Ornament />
+
+## Database Performance
+
+Databases are often the **first place to look**, and for good reason: they do the hardest work. They store data **durably**, handle writes **without losing anything**, keep data **consistent** under concurrent reads and writes with **locking**, and run complex queries over **millions or billions of rows**. So don’t blame them blindly, but do check the common low-hanging fruit.
+
+### The N+1 query problem
+
+A blog homepage shows **20 posts**, each with its **author’s name**, but the list API doesn’t include authors. So the code fetches the list (one call) and then **loops**, fetching each author (twenty calls): **21 calls**. One query for N items, plus N queries for their details: **N+1**. With 1,000 posts, that is **1,001** queries, growing linearly with the list.
+
+Each query carries overhead: a **network round trip**, possibly a **new connection**, and the database must **parse, plan and execute** it. Even at **5 ms** each, 1,000 queries is **five seconds** of spinner. The fix is to **fetch in bulk**: collect the author IDs and fetch them **in one query**, so the page needs **two** queries whether it shows 20 posts or 1,000.
+
+```sequence title="N+1 round trips, or two"
+A: API server [server]
+D: Postgres [db]
+alt N+1
+A -> D: SELECT … FROM posts LIMIT 20
+D --> A: 20 posts
+loop once per post: 20 times
+A -> D: SELECT name FROM users WHERE id = $1
+D --> A: 1 row
+end
+note over A,D: 21 round trips {err}
+else batched
+A -> D: SELECT … FROM posts LIMIT 20
+D --> A: 20 posts
+A -> D: SELECT id, name FROM users
+    WHERE id = ANY($1)
+    $1 = {3, 8, 11, …}
+D --> A: all the authors at once
+note over A,D: 2 round trips, for 20 posts or 1,000 {ok}
+end
+```
+
+The real N+1 usually lives in **backend code**, because the server is, in effect, the database’s "frontend":
+
+```text title="The classic N+1 in server code"
+posts = db.select(posts).where(...)
+for post in posts:
+    author = db.select(users).where(id = post.authorId)
+```
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="posts.js (pg): two queries for any number of posts"
+const { rows: posts } = await pool.query(
+  'SELECT id, title, author_id FROM posts ORDER BY created_at DESC LIMIT 20');
+
+const ids = [...new Set(posts.map((p) => p.author_id))];
+const { rows: authors } = await pool.query(
+  'SELECT id, name FROM users WHERE id = ANY($1)', [ids]);   // pg sends the JS array as a Postgres array
+
+const nameById = new Map(authors.map((a) => [a.id, a.name]));
+for (const post of posts) post.author = nameById.get(post.author_id);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="posts.py (psycopg 3): one query with a JOIN"
+from psycopg.rows import dict_row
+
+async def latest_posts(conn):
+    cur = conn.cursor(row_factory=dict_row)
+    await cur.execute("""
+        SELECT p.id, p.title, u.name AS author
+        FROM posts AS p
+        JOIN users AS u ON u.id = p.author_id
+        ORDER BY p.created_at DESC
+        LIMIT 20
+    """)
+    return await cur.fetchall()
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="posts.go (pgx v5): two queries for any number of posts"
+type Post struct {
+	ID       int64  `db:"id"`
+	Title    string `db:"title"`
+	AuthorID int64  `db:"author_id"`
+	Author   string `db:"-"`
+}
+
+rows, _ := pool.Query(ctx, `SELECT id, title, author_id FROM posts ORDER BY created_at DESC LIMIT 20`)
+posts, err := pgx.CollectRows(rows, pgx.RowToStructByName[Post])
+if err != nil {
+	return nil, err
+}
+
+ids := make([]int64, 0, len(posts))
+for _, p := range posts {
+	ids = append(ids, p.AuthorID)
+}
+names := map[int64]string{}
+var id int64
+var name string
+rows, _ = pool.Query(ctx, `SELECT id, name FROM users WHERE id = ANY($1)`, ids) // a slice becomes a Postgres array
+if _, err := pgx.ForEachRow(rows, []any{&id, &name}, func() error { names[id] = name; return nil }); err != nil {
+	return nil, err
+}
+for i := range posts {
+	posts[i].Author = names[posts[i].AuthorID]
+}
+```
+
+</Tab>
+</Tabs>
+
+**ORMs** make N+1 easy to write by accident, because data access looks like ordinary loops. They also provide the cure: **Django**’s `select_related` (foreign keys) and `prefetch_related` (many-to-many and reverse relations); **Rails**’ `includes`; **SQLAlchemy**’s `selectinload` and `joinedload`; relation loading or joins in **TypeORM, Prisma and Drizzle**; plain **JOINs** in raw SQL. Most ORMs can **print the SQL** they run. Turn that on in development and watch for queries repeating in a loop.
+
+### Indexes
+
+**The most common cause of database performance problems is a missing index.** Imagine a library of **a million books** with **no catalogue**. A reader asks for every book by **John Green**, and you walk the entire building, checking every book, for **three days**. The next request for John Green starts the adventure again. That is a **sequential scan**: the database reads every row of the table, so the cost grows with the table. With a catalogue sorted by author, you walk straight to the right shelf in **minutes**.
+
+An index is a **data structure**, usually a **B-tree** (there are others, such as hash, GIN and BRIN indexes), that keeps a **sorted copy of a column’s values** with **pointers** to their rows. A B-tree is wide and shallow: even for millions of rows it is only **three or four levels deep**, so finding author 3’s posts means reading a handful of pages instead of the whole table. The difference grows with the table: a sequential scan that is fine at ten thousand rows becomes the slowest thing in your system at ten million.
+
+But indexes **aren’t free**. They take **space**, growing with the table. And, more importantly, every **INSERT, UPDATE and DELETE** must also update every index, so indexing everything **slows writes** significantly. The primary key and `UNIQUE` columns are indexed automatically in Postgres; **foreign keys are not**, a classic surprise. Add the **obvious** indexes when you create a table (`books.author_id`, for "all books by this author"). For less obvious columns, **wait**: monitor, look at your traces, confirm which endpoint and which query are slow, and then add the index. Be **cautious, not generous**.
+
+- A **composite index** covers several columns, such as `(user_id, created_at)`, for queries filtering on both. **Order matters**: it serves queries on `user_id` and `created_at`, and on `user_id` alone, including `WHERE user_id = 42 ORDER BY created_at DESC` straight from the index. It is generally no help for `created_at` alone. (PostgreSQL 18 can sometimes *skip-scan* such an index when the first column has few distinct values, but don’t design around it.)
+- A **covering index** includes every column a query needs, so the database answers **from the index alone** (an *index-only scan*). If a 100-column `departments` table is mostly queried for `id` and `name`, a covering index serves those queries directly, at the cost of a bigger index. In Postgres you add the extra columns with `INCLUDE`: `CREATE INDEX ON departments (id) INCLUDE (name)`.
+
+To find which column needs an index in a complex query, prefix it with **EXPLAIN ANALYZE** ([Chapter 12](/backend/databases-postgres/)). Look for **sequential scans** on large tables, add the index, and run it again to confirm an **index scan**. Here is the shape of the plan before and after (`COSTS OFF` hides the estimates, so we can focus on the shape):
+
+```wire label="EXPLAIN (COSTS OFF) SELECT * FROM posts WHERE author_id = 3;" title="Before the index: every row is read"
+Gather  # Combines the results of parallel workers
+  Workers Planned: 2  # Postgres splits big scans across processes
+  ->  Parallel Seq Scan on posts  # Read the whole table…
+        Filter: (author_id = 3)  # …and throw away every row that doesn’t match
+```
+
+```wire label="CREATE INDEX ON posts (author_id); then the same EXPLAIN" title="After the index: straight to the matching rows"
+Index Scan using posts_author_id_idx on posts  # Walk the B-tree to the matching entries
+  Index Cond: (author_id = 3)  # The condition is answered by the index itself
+```
+
+(Exact plans depend on your data: for a value that matches many rows, Postgres may prefer a *bitmap* scan, and for a tiny table, a sequential scan really is fastest.) The workflow: **tracing finds the slow query; EXPLAIN ANALYZE finds the column.** On a big production table, use `CREATE INDEX CONCURRENTLY`, which builds the index without blocking writes.
+
+<MCQ q="A table has an index on `(user_id, created_at)`. Which query can it serve best?" options={["`WHERE created_at > now() - interval '1 day'`", "`WHERE user_id = 42 ORDER BY created_at DESC LIMIT 20`", "`WHERE lower(email) = 'a@example.com'`", "`WHERE total > 100`"]} answer={1}>
+
+The index is sorted by `user_id`, then by `created_at` within each user. Postgres can jump to user 42 and read their rows already in `created_at` order, then stop after 20. Filtering on `created_at` alone would have to look through every user’s section of the index.
+
+</MCQ>
+
+### The cost of connections
+
+Locally, database connections feel free. At scale they are expensive. Opening one involves a **TCP handshake**, **authentication**, negotiating **encryption**, setting up **session state**, and in Postgres, a whole new **server process** with its own memory. Opening and closing a connection per query means paying that cost **again and again**. And databases have a **connection limit**: Postgres’s `max_connections` defaults to **100**, and managed services usually set it from the instance’s memory. Hundreds of connections is normal; thousands is trouble. During a sale, thousands of concurrent requests can **exhaust** it and bring the database down.
+
+A **connection pool** keeps a set of open connections ready. The server **borrows** one, runs its query and **returns** it, and the pool keeps it open for the next query. Size it with Little’s Law: connections needed ≈ queries per second × average query time, plus room for bursts. Modern drivers keep a pool **inside each app instance**:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="db.js (pg)"
+import pg from 'pg';
+
+export const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 20,                          // connections this instance may open
+  idleTimeoutMillis: 30_000,        // close connections idle for 30 s
+  connectionTimeoutMillis: 2_000,   // fail fast when the pool is exhausted, instead of queueing forever
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="db.py (psycopg 3 + psycopg_pool)"
+import os
+from psycopg_pool import AsyncConnectionPool
+
+pool = AsyncConnectionPool(
+    os.environ["DATABASE_URL"],
+    min_size=5,       # kept open even when idle
+    max_size=20,      # connections this instance may open
+    timeout=2.0,      # seconds to wait for a free connection before raising
+    open=False,       # open it in FastAPI's lifespan: await pool.open()
+)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="db.go (pgx v5)"
+cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
+if err != nil {
+	log.Fatal(err)
+}
+cfg.MaxConns = 20                      // connections this instance may open
+cfg.MaxConnIdleTime = 30 * time.Second // close connections idle for 30 s
+
+pool, err := pgxpool.NewWithConfig(ctx, cfg)
+if err != nil {
+	log.Fatal(err)
+}
+defer pool.Close()
+```
+
+pgx waits for a free connection for as long as the request’s `ctx` allows, so give every request a deadline.
+
+</Tab>
+</Tabs>
+
+But under **horizontal scaling**, per-instance pools become a trap: **three instances × 150 connections = 450**, against a database that allows **300**. And autoscaling makes it worse: the moment you add instances to survive a spike, you add connections to the one component that can’t take them. The answer is an **external pooler** shared by every instance, such as **PgBouncer** for Postgres: it holds, say, 250–300 connections, every instance talks to it, and no spike can exhaust the database.
+
+```arch title="Pools inside each instance: 4 × 25 = 100 connections"
+a1: app 1 [server] (pool of 25)
+a2: app 2 [server] (pool of 25)
+a3: app 3 [server] (pool of 25)
+a4: app 4 [server] (pool of 25)
+db: Postgres [db] (100 backend processes)
+a1, a2, a3, a4 -> db
+```
+
+```arch title="A shared pooler: the same 4 instances, 20 real connections"
+a1: app 1 [server]
+a2: app 2 [server]
+a3: app 3 [server]
+a4: app 4 [server]
+pgb: PgBouncer [gateway] (transaction pooling)
+db: Postgres [db] (20 backend processes)
+a1, a2, a3, a4 -> pgb
+pgb -> db: 20 connections
+```
+
+In **transaction pooling** mode, PgBouncer lends a real connection to a client only for the length of one transaction. That is what makes it so efficient, and it has a price: anything that relies on a **session** (a `SET` that should persist, advisory locks, `LISTEN`) doesn’t carry over from one transaction to the next. Read the PgBouncer docs before switching.
+
+## Caching for Performance
+
+If your queries are tuned, your indexes in place and your pooling configured, and the database is **still** the bottleneck, the next step is **caching** ([Chapter 13](/backend/caching/)): keep the results of expensive operations in **Redis**. A hit costs one round trip to Redis, typically around a millisecond inside one region, instead of the full expensive query.
+
+### Invalidation
+
+**Time-based expiry (TTL)** keeps data for, say, 5–10 minutes, then returns to the source. The challenge is choosing the right TTL, which depends on each endpoint’s access pattern. **Event-based invalidation** deletes the cached entry whenever the data changes. No TTL guessing, but you must remember to invalidate **everywhere** the data changes, or users see stale data.
+
+### Where the cache lives
+
+A **local** cache (a map in your server’s memory) is almost instant, but with **ten instances**, each has its own copy, and they drift out of sync. A **distributed** cache (**Redis**, **Memcached**, **Valkey**) is shared by all instances and consistent, at the cost of a network hop. A **tiered** approach combines them: a small local cache (keeping the most recently or frequently used items) in front of a distributed one. Check local, then distributed, then the source.
+
+### Patterns and hit rate
+
+| Pattern | How it works | Trade-off |
+| --- | --- | --- |
+| Cache-aside | Check cache; on a miss, read the database, store, return; invalidate on writes | The most common and intuitive |
+| Write-through | Every write updates the database **and** the cache | Fresh cache; slightly slower writes |
+| Write-behind | Write to the cache, return, update the database **asynchronously** | Fast writes; risk of inconsistency if the database write fails |
+
+The **hit rate** is the share of requests served from the cache. **90%** is very good; **20%** means something is wrong. It depends on the **TTL** (longer means more hits but more staleness), the cache’s **size**, and above all on understanding your **access patterns**: which endpoints are hot, and **when**.
+
+<Ornament />
+
+## Scaling Up: Vertical
+
+As traffic grows, one server is no longer enough. There are two fundamental ways to get more capacity. The first is **vertical scaling**, or **scaling up**: replace your server with a **more powerful** one, with more **CPU cores**, more **RAM**, faster and bigger **storage**, a faster **network card**.
+
+```arch title="Scaling up versus scaling out"
+direction down
+group up "Vertical: a bigger machine" {
+  small: Server [server] (4 vCPU, 16 GB)
+  big: Server [server] (32 vCPU, 128 GB)
+}
+group out "Horizontal: more machines" {
+  lb: Load balancer [lb]
+  s1: Server [server] (4 vCPU)
+  s2: Server [server] (4 vCPU)
+  s3: Server [server] (4 vCPU)
+}
+small -> big: resize
+lb -> s1, s2, s3
+```
+
+Its beauty is **simplicity**. Your architecture and **code don’t change**, and you don’t have to think about statelessness. For CPU-bound work, twice the cores handle roughly twice the requests (for I/O-bound work, check the other budgets first: more cores don’t make the database faster). In the cloud, price usually grows **roughly in proportion** to size within an instance family, so a machine with twice the cores costs about twice as much: no discount, but no penalty either, and you skip the extra operational work of load balancers, distributed state, backups and maintenance across machines.
+
+So why doesn’t everyone just scale up? Three hard limits. A **ceiling**: eventually you reach the **largest machine** your cloud provider sells (today, hundreds of cores), and long before that, the price of the biggest sizes grows faster than your revenue. A **single point of failure**: even a 32-core, 96 GB beast can **crash**, and if it is down for two hours, so is your entire service (standby servers and automatic failover reduce the risk, but don’t remove it). Resizing usually means a **restart**, too. And **no geographic distribution**: if your server is in the **USA** and **40% of your users are in India**, they will always see higher latency.
+
+## Scaling Out: Horizontal
+
+**Horizontal scaling**, or **scaling out**, adds **more instances** of an ordinary server, working together. In theory it offers **linear capacity** (one server handles 1,000 RPS, so five handle 5,000, with **no hard limit**), **redundancy** (if one instance fails, the others carry on), and **geographic distribution** (instances in several regions, with a load balancer sending users to the nearest).
+
+I said "in theory" for a reason: the price is **complexity**. How do you **distribute requests**? With a **load balancer**, a new component, plus a choice of algorithm. How do servers stay **in sync** when a user updates their name on server 1? What if the **network between servers** fails and they make conflicting decisions? If one of three instances dies, how do you detect it, stop routing to it, and know when to route back? And the shared pieces behind the servers, above all the **database**, don’t multiply with them: five app servers send five times the queries to the same Postgres. Every question has answers, but they are **complex**, with **trade-offs**. This is **distributed systems** territory.
+
+Here is the key insight: **distributed systems don’t eliminate problems; they transform one set of problems into another.** Sometimes the new set is easier to live with; sometimes the original was. Your job is to choose which problems you would rather have. We continue in the [next chapter](/backend/scaling-part-2/).
+
+## Going deeper: Load Testing
+
+Don’t wait for Black Friday to discover your limits. **Load-testing** tools such as **k6**, **Locust**, **Gatling** or **wrk** generate realistic traffic against a staging environment while you watch latency percentiles, error rates and utilization. Ramp the load up gradually to find the **knee** of the utilization curve, where latency starts to explode. Test **spikes** as well as steady load, because traffic is bursty. And test the slow, important paths (checkout, sign-up), not just the cheap ones.
+
+```js title="load-test.js (k6)"
+import http from 'k6/http';
+import { check } from 'k6';
+
+export const options = {
+  stages: [
+    { duration: '2m', target: 50 },     // ramp up to 50 virtual users
+    { duration: '5m', target: 200 },    // keep climbing: where is the knee?
+    { duration: '2m', target: 0 },      // ramp down
+  ],
+  thresholds: {
+    http_req_duration: ['p(95)<300', 'p(99)<800'],  // fail the run if the tail gets too slow
+    http_req_failed: ['rate<0.01'],                 // or if more than 1% of requests fail
+  },
+};
+
+export default function () {
+  const res = http.get('https://staging.example.com/products/5');
+  check(res, { 'status is 200': (r) => r.status === 200 });
+}
+```
+
+Run it with `k6 run load-test.js`. Thresholds written in percentiles, not averages, turn a load test into a pass or fail check you can run before every big launch.
+
+## Looking Back
+
+- Measure with **percentiles** (P50, P90, P95, P99, and P99.9 at scale), never averages, and track **throughput** alongside latency.
+- **Little’s Law**: in flight = throughput × latency. When a dependency slows down, in-flight work multiplies.
+- Latency grows **explosively** as utilization nears 100%: S ÷ (1 − ρ) for one simple server. Keep **headroom** (run at 60–80%), because traffic is **bursty**.
+- Every request spends **CPU, connections, memory and downstream quota**; the smallest budget is your capacity.
+- **Never guess; measure**: timing logs, **profilers and flame graphs** for CPU-bound work, **distributed tracing** for I/O-bound work.
+- Database wins: fix **N+1**, index carefully (composite, covering; **EXPLAIN ANALYZE**), and **pool connections**, externally with **PgBouncer** when scaling out.
+- Caching: choose **invalidation** (TTL or events), **placement** (local, distributed, tiered), a **pattern**, and watch the **hit rate**.
+- **Vertical** scaling is simple but limited; **horizontal** scaling is unlimited in theory but brings **distributed-systems complexity**.
+
+<KeyPoints title="Remember">
+
+- An average can be slower than 99% of requests and still hide the worst 1%: read **P99**, and **P99.9** at scale.
+- **In flight = throughput × latency.** Use it to size pools, threads and memory, and to see why slow dependencies cause outages.
+- At 80% utilization a request takes about **five times** its own work time; at 95%, about **twenty**. Keep headroom.
+- Capacity is the **smallest budget**: CPU seconds, connections, memory, downstream limits.
+- **Profile** for CPU, **trace** for waiting. In a flame graph, width is samples, not time.
+- N+1 becomes **two queries**; slow filters get an **index** (foreign keys aren’t indexed for you); many instances share **one pooler**.
+- Scale **up** until it hurts, then **out**, knowing that the database doesn’t multiply with your servers.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Latency | Time for one request, from start to finish. |
+| Percentile (P99) | The latency 99% of requests stay under. |
+| Throughput | Requests handled per unit of time (RPS). |
+| Utilization | The share of capacity in use. |
+| Headroom | Spare capacity kept for spikes. |
+| Little’s Law | Requests in flight = throughput × average latency. |
+| M/M/1 queue | The simplest queueing model: one server, random arrivals, random work times. |
+| Bottleneck | The component limiting overall performance. |
+| Sampling profiler | A tool that records the call stack many times a second to see where CPU time goes. |
+| Flame graph | Stacks drawn bottom-up, with width proportional to the share of samples. |
+| Trace | The timeline of one request across components, as spans. |
+| N+1 problem | One query for a list plus one query per item. |
+| Composite / covering index | An index on several columns / one containing all needed columns. |
+| Connection pool | A set of open database connections that requests borrow and return. |
+| PgBouncer | An external connection pooler for Postgres. |
+| Vertical / horizontal scaling | A bigger machine / more machines. |
+
+## Check Your Understanding
+
+<MCQ q="Using the M/M/1 numbers in this chapter, a server at 50% utilization has an average latency of 20 ms. Traffic grows until it runs at 90%. What is the average latency now, roughly?" options={["36 ms: latency grows in proportion to load", "100 ms", "20 ms: the work per request didn’t change", "It is impossible to say"]} answer={1}>
+
+Time in the system is S ÷ (1 − ρ). With S = 10 ms: 10 ÷ 0.5 = 20 ms at 50%, and 10 ÷ 0.1 = 100 ms at 90%. The work didn’t change; the queue did.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why are averages misleading for latency? Use the 1% example.">
+
+In the example, 99% of requests take 30–50 ms and 1% take 5 seconds; the average of about 90 ms is slower than almost everyone and far faster than the unlucky 1%. At a million requests a day, that is 10,000 five-second waits hidden behind a healthy-looking number.
+
+</Question>
+
+<Question q="What do P50, P90 and P99 mean, and why focus on P95 and P99?">
+
+50%, 90% and 99% of requests are at least this fast. The slow tail holds the most complex work and often the most valuable users, such as people paying.
+
+</Question>
+
+<Question q="In the example, P99 was only 50 ms even though 1% of requests took 5 seconds. Why?">
+
+With exactly 1% slow, the slow requests sit just beyond the 99th percentile. You need P99.9 or the maximum to see them.
+
+</Question>
+
+<Question q="State Little’s Law, and use it to explain why a slow dependency can cause an outage.">
+
+In flight = throughput × latency. If latency rises eightfold at the same throughput, eight times as many requests are in flight, holding eight times the connections, threads and memory, until pools and queues run out.
+
+</Question>
+
+<Question q="Explain the ice-cream shop. What does it teach about utilization?">
+
+The server’s speed never changes; your wait grows with the queue. Higher utilization means longer queues and much longer waits, growing like 1 ÷ (1 − utilization).
+
+</Question>
+
+<Question q="Why run at 60–80% utilization rather than close to 100%?">
+
+Latency explodes near 100%, and bursty traffic needs headroom to absorb spikes; above 100% the queue grows without limit.
+
+</Question>
+
+<Question q="Each request uses 25 ms of CPU. How many requests per second can an 8-core server handle, and what would you plan for?">
+
+One core: 1,000 ÷ 25 = 40 per second; eight cores: 320. Planning for about 70% utilization: around 220.
+
+</Question>
+
+<Question q="What was really slowing down the product API in the story?">
+
+A synchronous call to a remote logging service, about 500 ms. The database took 10 ms.
+
+</Question>
+
+<Question q="How do you read a flame graph, and what does its x-axis mean?">
+
+Bottom-up: callers below, callees on top; width is the share of samples a function was on the stack. The x-axis is not time, and the left-to-right order means nothing. Look for wide bars, especially wide tops.
+
+</Question>
+
+<Question q="When are profilers less useful, and what helps instead?">
+
+For I/O-bound work, which is mostly waiting and uses little CPU. Distributed tracing shows where the time goes.
+
+</Question>
+
+<Question q="Explain N+1 and how to fix it, both in ORMs and in SQL.">
+
+Fetching a list, then one query per item. Fix it with bulk loading: select_related/prefetch_related, includes, selectinload, relation loading, or JOINs and WHERE id = ANY(…).
+
+</Question>
+
+<Question q="What are the two costs of indexes, when should you add one, and which columns are not indexed automatically in Postgres?">
+
+Space, and slower writes. Add obvious ones up front; add others when monitoring shows a slow query needs them. Foreign key columns are not indexed automatically.
+
+</Question>
+
+<Question q="Why can internal pools break under horizontal scaling, and what is the fix?">
+
+Each instance opens its own pool, and together they exceed the database’s limit, especially when autoscaling adds instances. Use a shared external pooler such as PgBouncer.
+
+</Question>
+
+<Question q="Give three limits of vertical scaling and three costs of horizontal scaling.">
+
+Vertical: a hardware ceiling, a single point of failure, no geographic distribution. Horizontal: load balancing, keeping state in sync, detecting and routing around failures (and a database that doesn’t scale with the app servers).
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Brendan Gregg: Flame Graphs](https://www.brendangregg.com/flamegraphs.html): by the inventor of flame graphs, with how to read them and how to make them on every platform.
+- [PostgreSQL: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html): the official guide to reading query plans.
+- [Use The Index, Luke](https://use-the-index-luke.com/): a free book on SQL indexing for developers; the best explanation of composite indexes I know.
+- [PgBouncer: features and pooling modes](https://www.pgbouncer.org/features.html): what works in session, transaction and statement pooling.
+- [Grafana k6 documentation](https://grafana.com/docs/k6/latest/): load testing with scripts, stages and thresholds.
+- [Little’s law](https://en.wikipedia.org/wiki/Little%27s_law): the statement, the intuition and the proof sketch.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Language | Latency, percentiles, throughput, utilization. |
+| Little’s Law | In flight = throughput × latency; slow dependencies multiply in-flight work. |
+| Behaviour | Latency explodes near full utilization (S ÷ (1 − ρ)); keep headroom for bursts. |
+| Capacity | Each request spends CPU, connections, memory and quota; the smallest budget wins. |
+| Method | Find the bottleneck by measuring: timings, profiles and flame graphs, traces. |
+| Database | N+1, indexes, EXPLAIN ANALYZE, connection pooling and PgBouncer. |
+| Caching | Invalidation, placement, patterns, hit rate. |
+| Scaling | Up: simple but limited. Out: unlimited but complex. Load-test to find the knee. |

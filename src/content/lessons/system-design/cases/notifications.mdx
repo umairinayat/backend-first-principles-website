@@ -1,0 +1,558 @@
+---
+title: "Notification System"
+kind: case
+number: 9
+level: medium
+module: cases-medium
+summary: "Send a billion push, email and SMS messages a day without losing or doubling them: intent-based API, preferences, per-channel queues, deduplication, frequency caps, retries with jitter and provider failures."
+---
+
+Every product eventually needs to tell users something: your order shipped, here is your login code, someone replied. A notification system turns those business events into messages on the right channel, at the right time, exactly once as far as the user can tell. It is a good interview case because nothing in it is exotic, yet every part can fail: providers throttle and go down, producers retry, campaigns arrive in floods, and one bug can text a million people twice.
+
+<Outcomes>
+
+- Size a notification pipeline from a daily volume, including campaign bursts.
+- Design an intent-based API where product teams say *what happened*, not *how to deliver it*.
+- Separate channels and priorities so a slow provider or a campaign never delays a login code.
+- Implement deduplication, frequency caps and retries with exponential backoff and jitter.
+- Handle invalid device tokens, bounces, quiet hours and provider outages.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Send by **push** (APNs, FCM), **email** and **SMS**, from templates in the user's language.
+- Respect per-user preferences: opt-outs per category and channel, quiet hours.
+- Transactional sends (order updates, login codes) and bulk campaigns, now or scheduled.
+- Track each notification's status: queued, sent, delivered, failed, suppressed.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **No lost notifications** once the API has accepted them.
+- **No visible duplicates**: a retried event must not notify twice.
+- Login codes arrive within seconds, even during a campaign.
+- Absorb bursts of 5 to 10 times the average, within each provider's rate limits.
+
+</div>
+</Columns>
+
+Out of scope: the in-app notification inbox UI, the provider internals (we treat APNs, FCM, an email service and an SMS gateway as external APIs), and deciding *whom* to target in a campaign (a segmentation system hands us a list).
+
+## 2. Estimates
+
+All of these are assumptions for a large consumer app. Start from one number, **1 billion notifications a day**.
+
+```text title="Back of the envelope"
+Average     1 B ÷ 86,400 s                          ≈ 11,600 /s
+Peak        5–10 × average                          ≈ 60,000–115,000 /s
+Channels    85% push, 12% email, 3% SMS             = 850 M push, 120 M email, 30 M SMS a day
+Campaign    50 M users within 15 minutes            ≈ 55,000 /s on top of normal traffic
+Log         1 B × 500 bytes                         ≈ 500 GB a day; 30 days ≈ 15 TB
+Dedupe      1 B keys a day × 80 bytes in Redis      ≈ 80 GB for a 24-hour window
+```
+
+What this tells us:
+
+1. **One campaign doubles the load.** 55,000 sends a second from a single campaign is as much as the normal peak. Campaigns need their own queues and a throttle, or they will starve transactional messages.
+2. **Every step is a fan-out of small, independent jobs.** Nothing needs strong coordination between notifications, so queues and stateless workers scale this linearly.
+3. **SMS is the smallest channel and the most expensive one.** 30 M a day is little load, but each message costs real money, so duplicates and runaway retries are a budget problem as well as a user annoyance.
+
+## 3. API
+
+Product services send an **intent**: which user, which event, which template, with what data. They do not pick channels or device tokens; the notification system knows the user's preferences and devices.
+
+```wire http label="POST https://notify.internal/v1/notifications" dir="service → notification API" title="Sending by intent"
+POST /v1/notifications HTTP/1.1  # One notification for one user
+Host: notify.internal  # An internal service
+Authorization: Bearer svc_orders…  # Which service is calling (for quotas and audit)
+Idempotency-Key: order-881.shipped  # The event's ID: a retry must not notify twice
+Content-Type: application/json  # How to read the body
+Content-Length: 100  # ^
+  # Empty line: headers end
+{"userId":42,"template":"order_shipped","category":"orders","data":{"orderId":"881","eta":"Friday"}}  # Exactly 100 bytes
+```
+
+```wire http label="Response" dir="notification API → service" title="202 Accepted: stored and queued, not yet delivered"
+HTTP/1.1 202 Accepted  # Accepted for processing; delivery happens later
+Location: /v1/notifications/ntf_01JF3Q8Z2K9X  # Poll here, or listen for status events
+Content-Type: application/json  # How to read the body
+Content-Length: 43  # ^
+  # Empty line: headers end
+{"id":"ntf_01JF3Q8Z2K9X","status":"queued"}  # Exactly 43 bytes
+```
+
+`202` is the honest status: the request is durable, but delivery depends on a provider and may take seconds or, with quiet hours, until morning. A retry with the same `Idempotency-Key` returns the same `id` without sending again.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/notifications` | Send one, by intent | `202` | `400` bad data, `404` unknown template, `409` key reused with a different body, `429` |
+| `POST /v1/campaigns` | Send to a segment, optional `sendAt` | `202` | `400`, `403` not allowed to send marketing |
+| `GET /v1/notifications/{id}` | Status of one notification | `200` | `404` |
+| `PUT /v1/users/{id}/preferences` | Opt in or out per category and channel | `200` | `400` |
+| `POST /v1/devices` | Register a push token | `201` | `400` |
+| `POST /v1/webhooks/{provider}` | Delivery receipts and bounces | `204` | `401` bad signature |
+
+## 4. Data model
+
+Two very different kinds of data. Preferences, devices and templates are small, relational and read on every send, so they live in Postgres behind a cache. The notification log is huge, append-mostly and read by user or by ID, so it lives in a wide-column store.
+
+```sql title="schema.sql (Postgres, cached)"
+CREATE TABLE preferences (
+  user_id   bigint,
+  category  text,                -- 'security', 'orders', 'social', 'marketing'
+  channel   text,                -- 'push', 'email', 'sms'
+  enabled   boolean NOT NULL,
+  PRIMARY KEY (user_id, category, channel)   -- one read gets all of a user's rules
+);
+CREATE TABLE contact (
+  user_id     bigint PRIMARY KEY,
+  email       text,
+  phone_e164  text,              -- '+923001234567'
+  locale      text NOT NULL,     -- picks the template translation
+  time_zone   text NOT NULL,     -- 'Asia/Karachi': quiet hours are local
+  quiet_start time, quiet_end time
+);
+CREATE TABLE devices (
+  token     text PRIMARY KEY,    -- APNs or FCM registration token
+  user_id   bigint NOT NULL,
+  platform  text NOT NULL,       -- 'ios' | 'android' | 'web'
+  last_seen timestamptz NOT NULL
+);
+CREATE INDEX devices_by_user ON devices (user_id);
+```
+
+```sql title="notification_log.cql (Cassandra-style)"
+CREATE TABLE notifications (
+  user_id     bigint,
+  dedupe_key  text,              -- 'order-881.shipped:push'
+  id          text,
+  category    text,
+  channel     text,
+  status      text,              -- queued | sent | delivered | failed | suppressed
+  attempts    int,
+  provider_id text,              -- the provider's message ID, to match webhooks
+  updated_at  timestamp,
+  PRIMARY KEY ((user_id), dedupe_key)   -- a user's notifications live in one partition
+) WITH default_time_to_live = 2592000;  -- 30 days
+
+-- Webhooks arrive with the provider's ID only, so keep a lookup the other way.
+CREATE TABLE by_provider_id (provider_id text PRIMARY KEY, user_id bigint, dedupe_key text);
+```
+
+Partitioning the log by `user_id` serves the two questions anyone asks of it: "what did we send this user?" (support, the inbox) and "did we already send this event to this user?" (deduplication). A campaign touches many partitions evenly, so there is no hot spot.
+
+## 5. Architecture
+
+```arch title="Notification system: intake, per-channel queues, workers, providers"
+direction down
+svc: Product services [service] (orders, auth, social)
+api: Notification API × N [server] (validate, dedupe)
+dedupe: Dedupe keys [cache] (Redis, 24 h)
+prefs: Preferences [db] (+ templates, devices)
+q: Queues [queue] (per channel × priority)
+w: Channel workers [worker] (rate limit, retry)
+log: Notification log [db] (Cassandra)
+prov: APNs, FCM, email, SMS [external]
+svc -> api: event + key {main}
+api -> dedupe: SET NX
+api -> prefs: rules, template
+api ~> q: jobs {main}
+q ~> w {main}
+w -> prov: send {main}
+api -> log: queued
+w -> log: sent, failed
+```
+
+The API does the cheap, synchronous part: check the key, load preferences, render the template, write a `queued` row, enqueue one job per channel, answer `202`. Workers do the slow part: talk to providers, under each provider's rate limit, with retries, and record `sent` or `failed`. Delivery receipts, bounces and complaints arrive later through provider webhooks and update the same log rows. Each channel (and each priority within it) has its own queue and its own worker pool, so an email outage or a ten-million-user campaign cannot block a login code sent by SMS.
+
+<Viz kind="flow" spec={{"nodes":[["svc","Product services",70,190,"svc"],["api","Notification API",270,190,"svc"],["pref","Preferences + templates",270,330,"db"],["qp","Push queue",480,70,"queue"],["qe","Email queue",480,190,"queue"],["qs","SMS queue",480,310,"queue"],["wp","Push workers → APNs/FCM",700,70,"ext"],["we","Email workers → SES",700,190,"ext"],["ws","SMS workers → Twilio",700,310,"ext"]],"scenarios":[{"name":"Send","steps":[["svc","api","order.shipped for user 42","Services send intent, not channel details."],["api","pref","preferences, template","Check opt-outs, quiet hours and render the template."],["api","qp","push job","Each channel has its own queue so a slow channel cannot block others.","async"],["api","qe","email job","","async"],["qp","wp","deliver","Workers call providers with rate limiting and retries.","ok"],["qe","we","deliver","","ok"],["we","api","status callbacks","Delivery and bounce webhooks update the log.","async"]]}]}} />
+
+### One push, with a retry
+
+```sequence title="A push notification survives a provider error"
+P: Orders [service]
+N: Notify API [server]
+W: Push worker [worker]
+A: APNs [external]
+P -> N: POST /v1/notifications
+note over N: new key, opted in, render
+N --> P: 202 Accepted {ok}
+N ~> W: push job
+W -> A: POST /3/device/{token}
+A --> W: 503 Unavailable {err}
+note over W: wait 0–500 ms (jitter)
+W -> A: POST /3/device/{token}
+A --> W: 200 OK, apns-id {ok}
+W ~> N: status: sent
+```
+
+The orders service is done after the `202`. If APNs is unavailable for a while, the job keeps retrying with growing delays, and the orders service never notices.
+
+## 6. Deduplication, caps and retries
+
+This is where the design earns its "no lost, no duplicates" promise. Three mechanisms, in order:
+
+1. **Deduplicate at intake.** The key is the producer's event ID plus the user and channel. `SET key 1 NX PX 86400000` in Redis succeeds only for the first request; a retry within a day finds the key and gets the original answer. The durable record is the log row keyed by the same `dedupe_key`.
+2. **Cap per user.** Even legitimate messages become spam in bulk. A frequency cap, for example at most two marketing pushes per user per day, is a counter per user per window (`INCR` plus `EXPIRE`). Transactional messages skip it.
+3. **Retry only what can succeed.** A `503` or `429` is bad luck: retry with exponential backoff and **full jitter** (a random delay up to the backoff ceiling), so a thousand workers do not retry in lockstep. A `400` is a bug: retrying it only multiplies the error. A dead device token is permanent: delete it.
+
+<Compare left="Retry at the producer" right="Retry inside the notification system">
+<div>
+
+The orders service calls the provider directly, or calls us and retries on any error.
+
+- Every producer reimplements backoff, caps and token cleanup, slightly differently.
+- A retry from outside can create a second notification unless every producer sends the same idempotency key.
+- A provider outage becomes an outage of every producer.
+
+</div>
+<div>
+
+Producers get `202` as soon as the request is durable; our workers own every retry.
+
+- One retry policy, tuned once, with jitter, caps and a dead-letter queue.
+- Retries reuse the stored job, so they cannot create a second notification.
+- Producers are isolated from provider outages.
+
+</div>
+</Compare>
+
+The intake and delivery logic, with in-memory stand-ins for Redis and the provider:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="notify.js"
+const DEDUPE_TTL_MS = 24 * 3600_000;   // remember event keys for a day
+const BASE_MS = 500, CAP_MS = 60_000, MAX_ATTEMPTS = 6;
+
+// Stand-in for Redis: SET key 1 NX PX ttl
+const seen = new Map();
+function firstTime(key, now) {
+  const expires = seen.get(key);
+  if (expires !== undefined && expires > now) return false;
+  seen.set(key, now + DEDUPE_TTL_MS);
+  return true;
+}
+
+// Frequency cap: at most `limit` marketing messages per user per window (INCR + EXPIRE in Redis)
+const counts = new Map();
+function underCap(userId, now, limit = 2, windowMs = 24 * 3600_000) {
+  const key = `${userId}:${Math.floor(now / windowMs)}`;
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+  return counts.get(key) <= limit;
+}
+
+// Exponential backoff with full jitter: uniform in [0, min(cap, base × 2^attempt))
+const backoff = (attempt, rand) => Math.floor(rand() * Math.min(CAP_MS, BASE_MS * 2 ** attempt));
+
+async function deliver(msg, provider, { sleep, rand, dropToken }) {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const res = await provider.send(msg);
+    if (res.ok) return `sent after ${attempt + 1} attempt(s)`;
+    if (res.unregistered) { await dropToken(msg.token); return 'token removed'; }
+    if (!res.retryable) return `failed: ${res.status}`;      // 400: a bug, not bad luck
+    await sleep(res.retryAfterMs ?? backoff(attempt, rand)); // honour Retry-After if given
+  }
+  return 'dead-lettered';
+}
+
+export async function handle(evt, deps) {
+  if (!firstTime(`${evt.eventId}:${evt.userId}:${evt.channel}`, deps.now())) return 'duplicate';
+  if (!deps.prefs(evt.userId).includes(evt.channel)) return 'opted out';
+  if (evt.kind === 'marketing' && !underCap(evt.userId, deps.now())) return 'capped';
+  return deliver({ token: evt.token, body: evt.body }, deps.provider, deps);
+}
+
+// With a provider that fails twice with 503, and rand fixed at 0.5:
+// handle(order)                -> 'sent after 3 attempt(s)', having slept 250 then 500 ms
+// handle(order) again          -> 'duplicate'
+// handle(order on 'sms')       -> 'opted out'
+// three marketing events       -> sent, sent, 'capped'
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="notify.py"
+import math
+
+DEDUPE_TTL_MS = 24 * 3600_000   # remember event keys for a day
+BASE_MS, CAP_MS, MAX_ATTEMPTS = 500, 60_000, 6
+
+seen: dict[str, int] = {}        # stand-in for Redis: SET key 1 NX PX ttl
+def first_time(key: str, now: int) -> bool:
+    expires = seen.get(key)
+    if expires is not None and expires > now:
+        return False
+    seen[key] = now + DEDUPE_TTL_MS
+    return True
+
+counts: dict[str, int] = {}      # INCR + EXPIRE in Redis
+def under_cap(user_id: int, now: int, limit: int = 2, window_ms: int = 24 * 3600_000) -> bool:
+    key = f"{user_id}:{now // window_ms}"
+    counts[key] = counts.get(key, 0) + 1
+    return counts[key] <= limit
+
+def backoff(attempt: int, rand) -> int:
+    """Exponential backoff with full jitter: uniform in [0, min(cap, base * 2^attempt))."""
+    return math.floor(rand() * min(CAP_MS, BASE_MS * 2 ** attempt))
+
+def deliver(msg: dict, provider, deps) -> str:
+    for attempt in range(MAX_ATTEMPTS):
+        res = provider(msg)
+        if res.get("ok"):
+            return f"sent after {attempt + 1} attempt(s)"
+        if res.get("unregistered"):
+            deps["drop_token"](msg["token"])
+            return "token removed"
+        if not res.get("retryable"):
+            return f"failed: {res['status']}"          # 400: a bug, not bad luck
+        deps["sleep"](res.get("retry_after_ms") or backoff(attempt, deps["rand"]))
+    return "dead-lettered"
+
+def handle(evt: dict, deps) -> str:
+    if not first_time(f"{evt['event_id']}:{evt['user_id']}:{evt['channel']}", deps["now"]()):
+        return "duplicate"
+    if evt["channel"] not in deps["prefs"](evt["user_id"]):
+        return "opted out"
+    if evt["kind"] == "marketing" and not under_cap(evt["user_id"], deps["now"]()):
+        return "capped"
+    return deliver({"token": evt["token"], "body": evt.get("body")}, deps["provider"], deps)
+
+# With a provider that fails twice with 503, and rand fixed at 0.5:
+# handle(order, deps)          -> 'sent after 3 attempt(s)', having slept [250, 500] ms
+# handle(order, deps) again    -> 'duplicate'
+# handle(order on 'sms')       -> 'opted out'
+# three marketing events       -> sent, sent, 'capped'
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="notify.go"
+package notify
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"time"
+)
+
+const (
+	dedupeTTL   = 24 * time.Hour
+	base        = 500 * time.Millisecond
+	maxBackoff  = 60 * time.Second
+	maxAttempts = 6
+)
+
+type Event struct {
+	EventID, Channel, Kind, Token string
+	UserID                        int64
+}
+
+type Result struct {
+	OK, Retryable, Unregistered bool
+	Status                      int
+	RetryAfter                  time.Duration
+}
+
+type Deps struct {
+	Now       func() time.Time
+	Rand      func() float64 // in [0, 1)
+	Sleep     func(time.Duration)
+	DropToken func(token string)
+	Prefs     func(userID int64) []string
+	Send      func(token string) Result
+}
+
+var (
+	seen   = map[string]time.Time{} // stand-in for Redis: SET key 1 NX PX ttl
+	counts = map[string]int{}       // stand-in for INCR + EXPIRE
+)
+
+func firstTime(key string, now time.Time) bool {
+	if exp, ok := seen[key]; ok && exp.After(now) {
+		return false
+	}
+	seen[key] = now.Add(dedupeTTL)
+	return true
+}
+
+func underCap(userID int64, now time.Time, limit int, window time.Duration) bool {
+	key := fmt.Sprintf("%d:%d", userID, now.UnixMilli()/window.Milliseconds())
+	counts[key]++
+	return counts[key] <= limit
+}
+
+// backoff is exponential with full jitter: uniform in [0, min(cap, base × 2^attempt)).
+func backoff(attempt int, rand func() float64) time.Duration {
+	ceiling := math.Min(float64(maxBackoff), float64(base)*math.Pow(2, float64(attempt)))
+	return time.Duration(rand() * ceiling)
+}
+
+func deliver(token string, d Deps) string {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		res := d.Send(token)
+		switch {
+		case res.OK:
+			return fmt.Sprintf("sent after %d attempt(s)", attempt+1)
+		case res.Unregistered:
+			d.DropToken(token)
+			return "token removed"
+		case !res.Retryable:
+			return fmt.Sprintf("failed: %d", res.Status) // 400: a bug, not bad luck
+		case res.RetryAfter > 0:
+			d.Sleep(res.RetryAfter) // honour Retry-After if given
+		default:
+			d.Sleep(backoff(attempt, d.Rand))
+		}
+	}
+	return "dead-lettered"
+}
+
+func Handle(e Event, d Deps) string {
+	if !firstTime(fmt.Sprintf("%s:%d:%s", e.EventID, e.UserID, e.Channel), d.Now()) {
+		return "duplicate"
+	}
+	if !slices.Contains(d.Prefs(e.UserID), e.Channel) {
+		return "opted out"
+	}
+	if e.Kind == "marketing" && !underCap(e.UserID, d.Now(), 2, 24*time.Hour) {
+		return "capped"
+	}
+	return deliver(e.Token, d)
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="warning" title="Exactly once is not on offer">
+
+If the provider accepts a message and the worker crashes before recording `sent`, the job is retried and the user may get it twice. No protocol between two systems can rule this out. Make the rare duplicate harmless instead: APNs merges notifications that share an `apns-collapse-id`, FCM has `collapse_key`, and a login code that arrives twice is still the same code.
+
+</Callout>
+
+## 7. Deep dives
+
+### Getting events in without losing them
+
+The orders service must not lose "order shipped" between committing the order and calling us. Write the event to an **outbox** table in the same database transaction as the order change, and let a relay publish it (see [transactional outbox](/system-design/messaging/#transactional-outbox-and-cdc)). The event's ID becomes our `Idempotency-Key`, so the relay can retry freely.
+
+### Priorities and isolation
+
+Give each channel a high-priority queue (login codes, security alerts, order updates) and a low-priority one (digests, marketing), each with its own workers. Campaign jobs are released into the low-priority queue at a fixed rate, so a 50-million-user campaign takes its fifteen minutes and never touches the high-priority path.
+
+### Provider rate limits and outages
+
+Each provider account has a throughput limit, so each worker pool shares a token bucket per provider (see the [rate limiter](/system-design/cases/rate-limiter-service/) case). A `429` with `Retry-After` is honoured exactly. For email and SMS, keep a second provider configured: when a circuit breaker opens on the first, workers switch. Push has no second provider (only Apple delivers to iPhones), so push jobs simply wait in the queue.
+
+### Invalid tokens, bounces and complaints
+
+Feedback must flow back, or the system degrades. APNs answers `410` with reason `Unregistered` for a token that is no longer valid; FCM returns `UNREGISTERED`. Delete those tokens at once. Email hard bounces and spam complaints arrive by webhook: add the address to a suppression list and stop sending. Ignoring these hurts deliverability for every other user.
+
+### Quiet hours and scheduling
+
+Quiet hours are local, so store the user's time zone and compute the next allowed send time for non-urgent categories. Instead of sleeping in a worker, write the job to a delay queue or a [job scheduler](/system-design/cases/job-scheduler/) with that time. Campaigns with `sendAt` work the same way, expanded into per-user jobs in batches of a thousand as the time arrives.
+
+### The traffic you cause
+
+A push to 50 million users makes many of them open the app within minutes. Spread large campaigns over time partly to protect your own API, not only the providers.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A provider is down for an hour | Jobs for that channel pile up | Backoff with jitter, circuit breaker, failover provider for email and SMS; alert on queue age |
+| Workers retry in lockstep | A retry storm keeps the provider down | Full jitter, a cap on delay, a dead-letter queue after N attempts |
+| A producer sends the same event twice | Duplicate notification | Idempotency key per event, user and channel; log keyed by the same value |
+| Redis dedupe cluster lost | Duplicates possible inside the window | Fall back to the log's conditional insert for transactional sends; accept rare duplicates for low priority |
+| A broken template ships | Every render or send returns `400` | Non-retryable, so no storm; validate and preview templates before publishing; alert on error rate |
+| Campaign floods the system | Login codes delayed | Separate high-priority queues and workers; release campaign jobs at a fixed rate |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Lead with the shape: "an intent API that answers `202`, preferences and templates at intake, then one queue per channel and priority with workers that own retries." Then be precise about the guarantees: at-least-once delivery from a durable log, duplicates suppressed with an idempotency key, retries only for retryable errors, with exponential backoff and jitter, and the honest admission that exactly-once to a phone is impossible. Mention invalid tokens and bounces without being asked; interviewers look for the feedback loop.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="The push provider starts returning 503 for many requests. Which retry policy is safest?" options={["Retry immediately, up to 10 times", "Exponential backoff with random jitter, capped, then a dead-letter queue", "Retry every second until it works", "Never retry; mark the notification failed"]} answer={1}>
+
+Immediate or fixed-interval retries from thousands of workers arrive in waves and keep an overloaded provider down. Exponential backoff spreads retries over time, jitter breaks up the waves, the cap bounds the wait, and the dead-letter queue keeps a permanently failing job from retrying forever. Never retrying would lose messages that a later attempt would have delivered.
+
+</MCQ>
+
+<MCQ q="The orders service times out and retries POST /v1/notifications with the same Idempotency-Key. The first request had succeeded. What should the API do?" options={["Accept it and send a second notification", "Return the original result (same id) without sending again", "Return 500 so the caller stops", "Return 409 Conflict"]} answer={1}>
+
+The key exists so retries are safe: the API finds it, sees the same request, and returns the original `202` with the same `id`. `409` is right only when the same key arrives with a *different* body, which signals a bug in the caller.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does each channel get its own queue and workers?">
+
+Isolation. Providers fail independently: an email outage or SMS throttling must not hold up push. Separate queues also let each pool scale with its own depth and respect its own provider's rate limit, and separate priorities keep a campaign from delaying a login code.
+
+</Question>
+
+<Question q="APNs answers 410 with reason Unregistered. What do you do?">
+
+Delete the device token and do not retry. The app was uninstalled or the token rotated; retrying wastes capacity, and Apple expects senders to stop using invalid tokens. The user's other devices are unaffected.
+
+</Question>
+
+<Question q="A campaign must reach 50 million users in 15 minutes. What send rate does that need, and how do you keep it safe?">
+
+50 M ÷ 900 s ≈ 55,000 per second, as much as the normal peak. Expand the audience in batches into a low-priority queue, release jobs at a fixed rate under each provider's limit, apply frequency caps, and keep transactional traffic on its own queues.
+
+</Question>
+
+<Question q="A worker sends a push, the provider accepts it, and the worker crashes before writing &quot;sent&quot;. What happens?">
+
+The job is redelivered and sent again: at-least-once delivery means a rare duplicate here. Reduce the harm with collapse identifiers (`apns-collapse-id`, FCM `collapse_key`) so the device shows one notification, and make messages safe to repeat.
+
+</Question>
+
+<Question q="Why is a 400 from the provider not retried?">
+
+It means the request itself is wrong (bad payload, invalid phone number, template bug). Sending the same request again will fail the same way, and doing it with retries multiplies load and cost. Record it as failed and alert.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Producers send intent; the notification system owns channels, preferences, templates and devices.
+- Answer `202` once the request is durable; workers own every retry.
+- Deduplicate with a key made of event, user and channel; cap marketing per user.
+- Retry only retryable errors, with exponential backoff, full jitter, a cap and a dead-letter queue.
+- One queue per channel and priority, so a campaign or an outage never delays a login code.
+- Close the loop: delete dead tokens, suppress bounced addresses, honour quiet hours in local time.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Apple: Sending notification requests to APNs](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns): the HTTP/2 API, including `apns-collapse-id`.
+- [Apple: Handling notification responses from APNs](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns): status codes such as `410` and what to do with each.
+- [Firebase Cloud Messaging: error codes](https://firebase.google.com/docs/reference/fcm/rest/v1/ErrorCode): `UNREGISTERED`, `QUOTA_EXCEEDED` and the rest.
+- [AWS Architecture Blog: Exponential backoff and jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/): why full jitter beats plain backoff.
+- [Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html): publishing events without losing them.
+
+</Reading>

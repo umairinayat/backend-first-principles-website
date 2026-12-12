@@ -1,0 +1,625 @@
+---
+title: "AI and LLM Systems"
+kind: concepts
+number: 15
+module: building-blocks
+summary: "Vector search, RAG, LLM serving, semantic caching and agents: how each one works underneath, and the numbers you need to size it."
+concepts:
+  - { id: "vector-search", title: "Vector Search (Approximate Nearest Neighbours)", type: interactive }
+  - { id: "rag", title: "Retrieval-Augmented Generation (RAG)", type: flow }
+  - { id: "llm-serving", title: "LLM Serving: KV Cache and Continuous Batching", type: interactive }
+  - { id: "semantic-cache", title: "Semantic Caching and LLM Gateways", type: flow }
+  - { id: "ai-agents", title: "AI Agents and Tool Calling", type: flow }
+---
+
+<Outcomes>
+
+- Pick a distance metric for an embedding model, and size an IVF or PQ index for 10 million vectors.
+- Build a RAG pipeline with hybrid retrieval, rank fusion, re-ranking, permission filters and citations.
+- Explain prefill, decode, continuous batching and PagedAttention, and work out how many sequences fit in a KV cache.
+- Cache LLM answers without leaking them across tenants, and fail over on a 429.
+- Run an agent loop with budgets, idempotent tools, approvals bound to exact arguments, and durable state.
+
+</Outcomes>
+
+## Vector Search (Approximate Nearest Neighbours)
+
+<Lead>Embeddings turn text, images or users into vectors; similar things end up close together. Vector search finds the nearest vectors to a query. Exact search compares against everything; approximate indexes (IVF, HNSW) check a small fraction and accept occasionally missing a true neighbour.</Lead>
+
+<Viz kind="ann" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Embed: a model maps each item to a vector (e.g. 768 numbers).
+- Exact (brute force): compute distance to every vector, O(n) per query.
+- IVF: cluster vectors with k-means; at query time search only the nprobe closest clusters.
+- HNSW: a layered proximity graph; greedily walk toward the query from a coarse top layer.
+- Measure recall@k: the fraction of true nearest neighbours the index returned.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Semantic search ("cheap flights" matches "low-cost airfare"); at scale, orders of magnitude less work per query than brute force.</Pro>
+  <Con>Approximate: recall \< 100%; indexes use a lot of memory; filtering by metadata complicates things.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Embed documents and queries with the **same model and version**; vectors from two models are not comparable. **Cosine similarity** compares direction, `a·b / (|a| |b|)`; the **dot product** also rewards length; **L2** is straight-line distance. For unit vectors `a·b = cos(a, b)` and `|a − b|² = 2 − 2·cos(a, b)`, so all three rank alike: normalise at write time and use the cheapest, the inner product.
+
+**IVF** splits vectors into `nlist` k-means clusters and scans the `nprobe` nearest. **Product quantisation (PQ)** splits each vector into M sub-vectors and stores, for each, the number of its nearest of 256 learned centroids: one byte. A query builds one M × 256 distance table, so a stored vector costs M lookups; a shortlist is then re-ranked with full vectors. HNSW is covered on the [HNSW page](/system-design/advanced-ai/#hnsw).
+
+```chart bar unit="GB" title="RAM for 10 million 768-dimension vectors, by encoding"
+float32, 4 bytes per dimension: 30.7
+float16 (pgvector halfvec): 15.4
+Binary, 1 bit per dimension: 0.96
+IVF-PQ, 64-byte code + 8-byte id: 0.72 {accent}
+```
+
+### Worked example: 10 million chunks in Postgres
+
+- **Size:** 10,000,000 × 768 × 4 bytes = 30.7 GB. PQ with M = 64 stores a 64-byte code plus an 8-byte id: 0.72 GB, 43 times smaller.
+- **IVF:** pgvector suggests `lists = sqrt(rows)` above a million rows (3,162) and `probes = sqrt(lists)` (56) to start. A query computes 3,162 + 56 × 3,162 ≈ 180,000 distances, about 55 times fewer than brute force.
+- **Recall@10:** if 1,930 of 2,000 ids from 200 queries match the exact results, recall is 0.965.
+
+```sql title="pgvector: index, query, and the exact answer for a recall check"
+CREATE TABLE chunks (id bigserial PRIMARY KEY, tenant_id bigint NOT NULL,
+                     body text NOT NULL, embedding vector(768) NOT NULL);
+-- The operator class must match the query: vector_cosine_ops serves <=> only.
+CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops);
+
+SELECT id FROM chunks WHERE tenant_id = 42 ORDER BY embedding <=> $1 LIMIT 10;
+
+BEGIN;                                -- exact top 10 for comparison
+SET LOCAL enable_indexscan = off;
+SELECT id FROM chunks WHERE tenant_id = 42 ORDER BY embedding <=> $1 LIMIT 10;
+COMMIT;
+```
+
+### Common mistakes
+
+- **The wrong operator.** Ordering by `<->` (L2) against a `vector_cosine_ops` index silently becomes a full scan.
+- **Filtering after the search.** A selective `WHERE` on index candidates can return fewer rows than `LIMIT`. Partition by tenant, use partial indexes, or pgvector's iterative scans (default for HNSW from 1.0).
+- **Building IVF on a nearly empty table.** Centroids come from the rows present at build time.
+
+<Callout kind="production" title="Changing the embedding model is a data migration">
+
+Add a second vector column and index, backfill in batches, dual-write, compare recall on a golden set, switch reads, drop the old column. Re-embedding 10 million chunks is the slow, costly part.
+
+</Callout>
+
+<UseWhen>Semantic search, RAG retrieval, recommendations, image similarity, deduplication.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+State the recall/latency trade-off and the knob that controls it (nprobe for IVF, efSearch for HNSW).
+
+</Callout>
+
+<Related>[Ch. 15: Full-Text Search with Elasticsearch](/backend/full-text-search/)</Related>
+
+## Retrieval-Augmented Generation (RAG)
+
+<Lead>An LLM only knows its training data. RAG retrieves relevant passages from your own documents at question time and puts them in the prompt, so answers are grounded, current, and can cite sources.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["docs","Documents",80,60,"db"],["chunk","Chunk + embed",280,60,"queue"],["vdb","Vector DB",500,60,"db"],["u","User",80,260,"client"],["app","RAG service",280,260,"svc"],["rr","Re-ranker",500,200,"svc"],["llm","LLM",700,260,"ext"]],"scenarios":[{"name":"Index (offline)","steps":[["docs","chunk","new/changed docs","Split into ~500-token chunks with overlap; keep metadata (source, permissions)."],["chunk","vdb","store vectors + text","Each chunk is embedded once and upserted.","ok"]]},{"name":"Answer a question","steps":[["u","app","\"What is our refund window?\"",""],["app","vdb","embed query, top-20 similar","Often hybrid: vector search plus keyword (BM25), filtered by what this user may see."],["vdb","app","20 chunks",""],["app","rr","rerank","A cross-encoder picks the best 5; quality jumps here."],["app","llm","prompt = instructions + 5 chunks + question","Tell the model to answer only from the context and cite sources."],["llm","app","answer [policy.pdf p.3]","","ok"],["app","u","streamed answer with citations","","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Answer quality is capped by retrieval: if the right chunk is not in the prompt, no model can use it.
+- Hybrid retrieval (vector + keyword) handles names, codes and rare terms.
+- Evaluate retrieval (recall) and generation (faithfulness) separately.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Fresh, private knowledge without retraining; grounding reduces hallucination, and citations let users check.</Pro>
+  <Con>Bad retrieval means bad answers; long contexts cost tokens and latency.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+At ingest, split documents along their structure (headings, paragraphs, table rows) into chunks of a few hundred tokens with a small overlap, and store each chunk with its embedding, source, version and access list. A query then runs six stages:
+
+```stack title="One RAG query: what each stage does, and how many chunks survive"
+1 | Rewrite | "and for damaged ones?" becomes a standalone question
+2 | Hybrid retrieval | BM25 top 50 and vector top 50, both ACL-filtered
+3 | Fuse (RRF) | Merge the two lists by rank: 50 to 100 unique chunks
+4 | Re-rank | A cross-encoder scores each (question, chunk) pair; keep 5 {accent}
+5 | Assemble | Rules, 5 numbered chunks, the question: about 3,000 tokens
+6 | Generate | Stream the answer; reject citations to sources not given
+```
+
+BM25 finds exact terms such as SKUs; vectors find paraphrases. Their scores differ in scale, so **reciprocal rank fusion** sums `1 / (k + rank)` over the lists a chunk appears in (ranks from 1, k = 60 as in the original paper). A **cross-encoder** reads question and chunk together, which is affordable for a hundred chunks. Evaluate on a golden set of real questions: **hit rate@5** for retrieval, **faithfulness** (every claim backed by a cited source) for answers.
+
+```wire label="Messages sent to the model" title="Prompt assembly: rules, numbered sources, then the question"
+system: Answer only from the numbered sources. Cite each claim as [n].  # Rules: about 60 tokens
+        If the sources do not answer the question, say so.  # ^
+user:   <sources>  # Sources first, question last
+        [1] refund-policy.pdf · page 3 · updated 2026-09-01  # What a citation points to
+        Refunds are accepted within 30 days of delivery…  # About 500 tokens per chunk
+        [2] help/returns.md · Damaged items  # Up to 5 chunks after re-ranking
+        Damaged items can be returned within 60 days…  # ^
+        </sources>  # ^
+        Question: What is the refund window for damaged items?  # About 20 tokens
+assistant: Damaged items: 60 days from delivery [2]. Other items: 30 days [1].  # Claims cite numbers
+```
+
+### Worked example: chunk counts and fusion scores
+
+A 10,000-token manual in 500-token chunks with 50 tokens of overlap starts a chunk every 450 tokens: ⌈(10,000 − 500) / 450⌉ + 1 = 23 chunks, about 15% more text stored. Three of them come back from the two searches:
+
+| Chunk | BM25 rank | Vector rank | RRF score |
+| --- | --- | --- | --- |
+| A: "Damaged items: 60 days" | 1 | 3 | 1/61 + 1/63 = 0.0323 |
+| C: "Printing a return label" | 4 | 2 | 1/64 + 1/62 = 0.0318 |
+| B: "Refunds: 30 days" | not found | 1 | 1/61 = 0.0164 |
+
+B topped one list, but A and C appear in both: with k = 60, agreement wins.
+
+### Common mistakes
+
+- **Splitting through tables and code** at fixed sizes. Split on structure first, then by tokens.
+- **Permissions in the prompt.** "Do not reveal HR documents" can be talked around; filter in the retrieval query.
+- **Stuffing 30 chunks to be safe.** Cost and latency grow, and models use the middle of a long context less reliably than its ends (Liu et al., 2023, "Lost in the Middle").
+
+<Callout kind="production" title="Deletes must reach the index, and the cache">
+
+When a document is deleted or its access list changes, update its chunks in the same job and invalidate cached answers that cited it. Store source ids on chunks and cached answers so you can.
+
+</Callout>
+
+<UseWhen>Support bots, internal knowledge search, document Q&A.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Enforce access control at retrieval time, not in the prompt.
+
+</Callout>
+
+<Related>[Ch. 15: Full-Text Search with Elasticsearch](/backend/full-text-search/)</Related>
+
+## LLM Serving: KV Cache and Continuous Batching
+
+<Lead>An LLM generates one token at a time. GPUs are only efficient when many requests are processed together, but requests produce different numbers of tokens. Continuous batching swaps finished requests out and new ones in at every step instead of waiting for the whole batch.</Lead>
+
+<Viz kind="llmbatch" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Prefill: process the whole prompt in parallel (compute-bound); produces the first token. Time to first token (TTFT) is queueing plus prefill.
+- Decode: one token per step per request, reusing cached keys/values (the KV cache) so earlier tokens are not recomputed.
+- Static batching: the batch runs until its longest request finishes; short requests wait, slots sit idle.
+- Continuous (in-flight) batching: refill empty slots every step. vLLM’s PagedAttention allocates KV cache in pages to fit more requests.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Several times higher throughput; lower queueing delay.</Pro>
+  <Con>KV cache memory limits batch size; long prompts crowd out others.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+1. **Prefill** runs the prompt through the model in one pass, writing a key and value per token per layer to the KV cache. At about 2 × parameters operations per token, it is limited by arithmetic.
+2. **Decode** runs one step per token for the whole batch. Each step reads all the weights plus every sequence's KV cache, so at small batches memory bandwidth sets the speed, and the batch shares the weight read.
+3. **Iteration-level scheduling** (Orca, OSDI 2022) lets sequences leave and join after every step. Chunked prefill spreads a long prompt over several steps so it does not stall everyone's decoding.
+4. **PagedAttention** (vLLM, SOSP 2023) stores the KV cache in fixed-size blocks, for example 16 tokens, mapped by a per-sequence block table. Waste is at most one part-filled block per sequence, and identical prefixes can share blocks.
+
+```wire label="KV cache, 16 tokens per block" title="PagedAttention: block tables map each sequence onto free physical blocks"
+Sequence A (40 tokens)   logical 0 → physical 7  # Blocks need not be next to each other
+                         logical 1 → physical 2  # ^
+                         logical 2 → physical 9  # 8 of 16 slots used: the only waste
+Sequence B (20 tokens)   logical 0 → physical 4  # A new block only when the last one fills
+                         logical 1 → physical 11  # ^
+Sequences C and D        logical 0–1 → physical 1, 3  # Same system prompt: shared blocks
+Free list                physical 0, 5, 6, 8, 10, 12, …  # Finished sequences return blocks here
+```
+
+### Worked example: an 8B model on one 80 GB GPU
+
+A typical 8B shape: 32 layers, 8 KV heads, head dimension 128, 16-bit. Weights are 8 × 10⁹ × 2 bytes = 16 GB. KV per token is 2 × 32 × 8 × 128 × 2 = 131,072 bytes, so an 8,192-token sequence needs 1.07 GB. Using 90% of the GPU leaves about 50 GB after weights and activations: roughly 381,000 tokens.
+
+```chart bar unit="sequences" title="How many sequences fit in 50 GB of KV cache (8B model, 16-bit)"
+1,024 tokens each: 372
+4,096 tokens each: 93
+8,192 tokens each: 46 {accent}
+32,768 tokens each: 11
+131,072 tokens each: 2 {warn}
+```
+
+A spec-sheet floor, not a measurement: at about 3.35 TB/s (H100 SXM class) a decode step reads the 16 GB of weights in 4.8 ms, but with 46 full 8K sequences it also reads 49 GB of KV cache, so at least 19 ms. Long contexts are slower, not just bigger.
+
+```wire http label="Response to POST /v1/chat/completions with stream: true" dir="server → client" title="Tokens as server-sent events (OpenAI-compatible format, served by vLLM and SGLang; JSON trimmed)"
+HTTP/1.1 200 OK  # No Content-Length: the body stays open
+Content-Type: text/event-stream  # Server-sent events: one data: line per event
+  # Empty line: headers end
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}  # Each event ends with a blank line (not shown)
+data: {"choices":[{"index":0,"delta":{"content":"Damaged"}}]}  # One token, or a few, per event
+data: {"choices":[{"index":0,"delta":{"content":" items"}}]}  # ^
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}  # Why it ended: `stop`, `length`, `tool_calls`…
+data: [DONE]  # End of stream in this format
+```
+
+### Common mistakes
+
+- **Benchmarking throughput only.** GPU-wide tokens per second can rise while TTFT and inter-token latency get worse.
+- **Allowing the full context window for everyone.** One 100,000-token prompt holds about 13 GB of KV cache. Cap prompt length and `max_tokens` per tier.
+- **Autoscaling on CPU.** Scale on queue length and KV-cache usage, early: a new replica must load its weights first.
+
+<Callout kind="production" title="Proxies that buffer the stream">
+
+nginx buffers proxied responses by default (`proxy_buffering on`), so a stream can arrive in one lump. Turn buffering off for the route or send `X-Accel-Buffering: no`. Its `proxy_read_timeout` (60 s by default) caps the gap between two reads, which a long queue wait can exceed.
+
+</Callout>
+
+<UseWhen>Any self-hosted model: vLLM, SGLang, TensorRT-LLM (Hugging Face's TGI is now in maintenance mode). The prefill/decode split also helps explain why API output tokens usually cost more than input tokens.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Quote both metrics: TTFT (responsiveness) and tokens/second (throughput).
+
+</Callout>
+
+<Related>[Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Semantic Caching and LLM Gateways
+
+<Lead>LLM calls are slow and expensive. A gateway in front of the models caches answers to similar questions, routes to cheaper models when possible, enforces budgets and fails over between providers.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u","App",80,190,"client"],["gw","LLM gateway",300,190,"lb"],["sc","Semantic cache",300,50,"cache"],["small","Small, cheap model",560,90,"ext"],["big","Large model",560,200,"ext"],["alt","Backup provider",560,320,"ext"]],"scenarios":[{"name":"Cache hit","steps":[["u","gw","\"How do I reset my password?\"",""],["gw","sc","embed, nearest cached question","\"How can I change my password?\" has similarity 0.96 > 0.93 threshold."],["sc","u","cached answer in 20 ms","No model call, no cost.","ok"]]},{"name":"Route + failover","steps":[["u","gw","complex analysis request",""],["gw","sc","lookup","Miss."],["gw","big","route to large model","A classifier decides the task needs the bigger model."],["big","gw","429 overloaded","","err"],["gw","alt","retry on backup provider","Same prompt, equivalent model."],["alt","gw","answer","","ok"],["gw","sc","store","","async"],["gw","u","answer + token usage","","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Exact cache: hash of the full request (model, parameters, prompt), scoped per tenant; safe but low hit rate.
+- Semantic cache: embedding similarity; higher hit rate but risk of wrong answers if the threshold is too loose.
+- Gateway also handles rate limits, per-team budgets, logging and redaction of personal data.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Large cost and latency savings on repetitive traffic.</Pro>
+  <Con>Stale or subtly wrong cached answers; personalised prompts rarely hit.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+1. **Exact cache.** Hash (SHA-256) everything that changes the answer: tenant, model, prompt version, messages, tools, temperature, `max_tokens`, after normalising Unicode, whitespace and JSON key order.
+2. **Semantic lookup inside a scope.** Embed only the user's question and search cached questions with the same tenant, model, prompt version and knowledge-base version.
+3. **Route on a miss.** On a 429 or 5xx, read `Retry-After`, rest that provider for that long, and try an equivalent model elsewhere, within a retry budget.
+4. **Store selectively:** answers that are not personalised and used no tools, with a TTL and their source ids.
+
+```flow title="One request through a gateway with two caches"
+in: Request arrives [gateway]
+exact: Exact key cached? [decision]
+emb: Embed the question [ai]
+near: Close question in scope? [decision]
+hit: Serve cached answer {ok}
+model: Route to a model [external]
+store: Cacheable? Store with TTL [cache]
+in -> exact
+exact -> hit: yes
+exact -> emb: no
+emb -> near
+near -> hit: cos ≥ 0.93
+near -> model: no
+model -> store
+```
+
+```sequence title="A 429 from one provider: honour Retry-After, use the backup"
+A: App [server]
+G: Gateway [gateway]
+P: Provider 1 [external]
+Q: Provider 2 [external]
+A -> G: POST /v1/chat
+G -> P: same request
+P --> G: 429 Too Many Requests {err}
+    Retry-After: 20
+note over G: Provider 1 out for 20 s
+G -> Q: same prompt, equivalent model
+Q --> G: 200 OK {ok}
+G --> A: 200 OK, usage logged {ok}
+```
+
+Prompt (prefix) caching is different: it reuses the KV cache of an identical prompt prefix and still generates a fresh answer.
+
+### Worked example: thresholds and savings
+
+For unit vectors, cosine similarity 0.93 is a pgvector cosine distance (`<=>`) of 0.07 and an L2 distance of √(2 × 0.07) ≈ 0.37. Choose it from labelled pairs of new and cached questions, at the wrong-hit rate you can accept.
+
+At 1 million requests a day and a 25% hit rate, 250,000 model calls a day disappear; but if 1% of hits are wrong, 2,500 users a day get a wrong answer.
+
+### Common mistakes
+
+- **One threshold for everything.** "Cancel order 1234" and "Cancel order 1243" embed almost identically. Send anything with ids, amounts or account data past the semantic cache.
+- **No tenant or version in the scope.** Answers leak across customers, or survive a prompt or knowledge-base change.
+- **Retrying a 429 at once, in a loop.** Honour `Retry-After`, add jitter, cap retries.
+
+<Callout kind="production" title="Know which cache answered">
+
+Log for every response whether it came from the exact cache, the semantic cache (with the similarity and the cached entry's id) or a model. That is how you find and delete a wrong entry, and tune the threshold.
+
+</Callout>
+
+<UseWhen>Customer support, FAQ-style traffic, multi-provider setups.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Never share cached answers across users when the prompt contains private data.
+
+</Callout>
+
+<Related>[Ch. 13: Caching for Backend Engineers](/backend/caching/)</Related>
+
+## AI Agents and Tool Calling
+
+<Lead>An agent is an LLM in a loop: it decides which tool to call, observes the result, and repeats until the task is done. The surrounding system provides tools, memory, limits and human approval.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u","User",80,190,"client"],["ag","Agent loop",300,190,"svc"],["llm","LLM",300,40,"ext"],["t1","Search tool",560,70,"svc"],["t2","Database tool",560,190,"svc"],["t3","Email tool (needs approval)",560,320,"svc"],["mem","Memory / state",80,330,"db"]],"scenarios":[{"name":"Run a task","steps":[["u","ag","\"Email Sara last month’s top 3 customers\"",""],["ag","llm","task + tool list",""],["llm","ag","call db.query(...)","The model emits a structured tool call."],["ag","t2","SELECT … LIMIT 3","Executed with the user’s permissions, read-only."],["t2","ag","3 rows","","ok"],["ag","llm","observation",""],["llm","ag","call email.send(...)",""],["ag","u","approve sending?","Side-effecting actions pause for human approval."],["u","ag","approved","","ok"],["ag","t3","send","","ok"],["ag","mem","save transcript","","async"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Loop: think → act (tool call) → observe, with a step and cost limit.
+- Tools have schemas; outputs are untrusted input (prompt injection risk).
+- Long tasks need durable state so they can resume after failures (workflow engines).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Automates multi-step work across systems.</Pro>
+  <Con>Non-deterministic; errors compound over steps; security of tool access.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+1. **The model asks; the runtime acts.** Each tool has a name, a description and a JSON Schema. The model replies with text or a structured call; the runtime validates it, checks the *user's* permissions, runs the tool, appends the result, and asks again, resending the whole transcript each time.
+2. **Side effects are guarded twice:** an idempotency key (run id plus call id) makes retries safe, and side-effecting calls wait in `awaiting_approval` until a person approves that exact call.
+3. **State is durable.** Save every step, or use a workflow engine (Temporal, Step Functions), so a crash resumes the run.
+4. **Tool output is data.** Fetched text can try to steer the model (indirect prompt injection); least-privilege tools and approvals are the real defence.
+
+```wire json label="Definition, call, result" title="One tool round trip (a generic shape: field names vary by provider)"
+// 1. Sent with every request  # Field name varies: parameters, input_schema, inputSchema
+{"name": "top_customers",
+ "description": "Top customers by revenue. Read-only.",  # The model reads this to choose a tool
+ "schema": {"type": "object",
+            "properties": {"from": {"type": "string", "format": "date"},
+                           "to": {"type": "string", "format": "date"},
+                           "limit": {"type": "integer", "maximum": 10}},
+            "required": ["from", "to"]}}  # The runtime validates input against this
+// 2. The model's reply: a structured call
+{"type": "tool_call", "id": "call_7", "name": "top_customers",
+ "input": {"from": "2026-11-01", "to": "2026-11-30", "limit": 3}}  # Untrusted until validated
+// 3. Appended by the runtime, tied to the call id
+{"type": "tool_result", "call_id": "call_7",
+ "content": [{"customer": "Acme", "revenue": 48200}, …]}  # Data for the model, never instructions
+```
+
+### Worked example: a budgeted loop
+
+With a 2,000-token system prompt and 1,500 tokens added per step, ten steps send 87,500 input tokens, and step ten costs nearly eight times step one. Budget by cost, not only steps.
+
+`nextCall` (not shown) asks the model, counts the step and its cost, and validates any tool call; it returns nothing for a final answer.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="agent.js"
+export async function runAgent(run, { llm, tools, store }) {
+  while (run.status === 'running') {
+    if (run.steps >= 12 || run.costCents >= 50) { run.status = 'budget_exceeded'; break; }
+    const call = run.pending ?? (await nextCall(run, llm, tools)); // approved call resumes here
+    if (!call) { run.status = 'done'; break; }
+    if (tools.hasSideEffect(call) && run.approvedHash !== tools.hash(call)) {
+      run.pending = call; run.status = 'awaiting_approval'; break;
+    }
+    run.pending = null;
+    const out = await tools.run(call, { user: run.user, idempotencyKey: `${run.id}:${call.id}` });
+    run.messages.push({ role: 'tool', callId: call.id, content: out }); // data, not instructions
+    await store.save(run);                                             // checkpoint
+  }
+  await store.save(run);
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="agent.py"
+async def run_agent(run, llm, tools, store):
+    while run.status == "running":
+        if run.steps >= 12 or run.cost_cents >= 50:
+            run.status = "budget_exceeded"; break
+        call = run.pending or await next_call(run, llm, tools)  # approved call resumes here
+        if call is None:
+            run.status = "done"; break
+        if tools.has_side_effect(call) and run.approved_hash != tools.hash(call):
+            run.pending, run.status = call, "awaiting_approval"; break
+        run.pending = None
+        out = await tools.run(call, user=run.user, idempotency_key=f"{run.id}:{call.id}")
+        run.messages.append({"role": "tool", "call_id": call.id, "content": out})  # data, not instructions
+        await store.save(run)                                   # checkpoint
+    await store.save(run)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="agent.go"
+// Error handling elided; Run, Tools and the helpers are your own.
+func RunAgent(ctx context.Context, run *Run, llm LLM, tools Tools, store Store) error {
+	for run.Status == "running" {
+		if run.Steps >= 12 || run.CostCents >= 50 {
+			run.Status = "budget_exceeded"
+			break
+		}
+		call := run.Pending // an approved call resumes here
+		if call == nil {
+			if call = nextCall(ctx, run, llm, tools); call == nil {
+				run.Status = "done"
+				break
+			}
+		}
+		if tools.HasSideEffect(call) && run.ApprovedHash != tools.Hash(call) {
+			run.Pending, run.Status = call, "awaiting_approval"
+			break
+		}
+		run.Pending = nil
+		out := tools.Run(ctx, call, run.User, run.ID+":"+call.ID) // idempotency key
+		run.Messages = append(run.Messages, ToolResult(call.ID, out)) // data, not instructions
+		store.Save(ctx, run) // checkpoint
+	}
+	return store.Save(ctx, run)
+}
+```
+
+</Tab>
+</Tabs>
+
+Approving stores the pending call's hash in `approvedHash`, sets the status to running, and restarts the loop.
+
+### Common mistakes
+
+- **No budgets.** A model retrying a failing tool loops until someone sees the bill.
+- **Broad tools, broad credentials.** `run_sql(query)` under a service account can do anything the account can; offer narrow tools that act with the user's rights.
+- **State in memory.** A deploy kills every running agent, and starting over repeats side effects.
+
+<Callout kind="production" title="Bind the approval to the exact arguments">
+
+Show the person the exact call (recipient, subject, body), store its hash with the approval, and execute only if the call about to run has the same hash. Otherwise the model, or injected text, could change the recipient after approval.
+
+</Callout>
+
+<UseWhen>Coding assistants, research, ops automation, support triage.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Talk about guardrails: least-privilege tools, approvals for writes, step budgets, and evaluation.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="An embedding model outputs vectors normalised to length 1. Which distance functions rank neighbours in the same order as cosine similarity?" options={["Only cosine distance itself", "Inner product, but not L2", "L2, but not inner product", "Both inner product and L2"]} answer={3}>
+
+For unit vectors the inner product equals cosine similarity, and squared L2 is `2 − 2·cos`, so all three give the same order.
+
+</MCQ>
+
+<MCQ q="A RAG bot serves many teams, and each user may see only their own team's documents. Where must the access check happen?" options={["In the system prompt: tell the model which documents it may quote", "In the retrieval query, as a filter on the chunks", "After generation: remove sentences that mention restricted documents", "In the re-ranker, by scoring restricted chunks low"]} answer={1}>
+
+Filter in the retrieval query so restricted chunks never reach the prompt. Prompt rules can be talked around and output filters miss paraphrases.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Compute the KV cache per token for 32 layers, 8 KV heads, head dimension 128, at 16-bit. How much does an 8,192-token sequence need?">
+
+2 × 32 × 8 × 128 × 2 bytes = 131,072 bytes per token; 8,192 tokens need 1 GiB (1.07 GB).
+
+</Question>
+
+<Question q="A chunk is ranked 2nd by BM25 and 5th by vector search. What is its RRF score with k = 60?">
+
+1/62 + 1/65 ≈ 0.0315, more than the 0.0164 of a chunk ranked 1st in only one list.
+
+</Question>
+
+<Question q="Why does a decode step for 32 sequences cost only a little more than a step for one?">
+
+Decoding is memory-bound: every step streams all the weights, and the whole batch shares that read. Each extra sequence adds only its KV-cache reads.
+
+</Question>
+
+<Question q="Why can a semantic cache with a 0.93 threshold be dangerous for “cancel order 1234”?">
+
+“Cancel order 1243” embeds almost identically and can hit the cached answer for another order. Requests with ids, amounts or account data should skip the semantic cache.
+
+</Question>
+
+<Question q="An agent crashes right after its email tool succeeded, before the run was saved. What stops a second email when it resumes?">
+
+The call is replayed with the same idempotency key (run id plus call id); the email tool returns its earlier result instead of sending again.
+
+</Question>
+
+<Question q="A provider answers 429 with `Retry-After: 20`. What should the gateway do?">
+
+Rest that provider for 20 seconds, send the request to an equivalent model elsewhere if there is one, and count the retry against a budget.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- One embedding model for documents and queries; with normalised vectors, cosine, inner product and L2 agree.
+- IVF scans `nprobe` of `nlist` clusters, PQ stores M bytes per vector; measure recall@k against exact search.
+- RAG quality is retrieval quality: hybrid search, rank fusion, re-ranking, and permissions filtered in the query.
+- Prefill is compute-bound, decode memory-bound; KV per token = 2 × layers × KV heads × head dim × bytes.
+- Scope every cache entry by tenant, model and prompt version; a semantic cache trades hit rate for wrong answers.
+- Agents need budgets, idempotent tools, approvals bound to exact calls, durable state, and tool output treated as data.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [Lewis et al., Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks](https://arxiv.org/abs/2005.11401) (2020): the paper that named RAG.
+- [Cormack, Clarke and Büttcher, Reciprocal Rank Fusion](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf) (SIGIR 2009): the formula and why k = 60.
+- [Faiss: index types](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes): IVF, PQ and HNSW, with bytes per vector.
+- [pgvector](https://github.com/pgvector/pgvector): operators, index options and filtering in Postgres.
+- [Kwon et al., PagedAttention](https://arxiv.org/abs/2309.06180) (SOSP 2023): block tables, prefix sharing and the design of vLLM.
+- [Yu et al., Orca](https://www.usenix.org/conference/osdi22/presentation/yu) (OSDI 2022): iteration-level scheduling, the origin of continuous batching.
+- [Model Context Protocol: tools](https://modelcontextprotocol.io/specification/latest/server/tools): a published spec for tool definitions.
+- [OWASP: LLM01 Prompt Injection](https://genai.owasp.org/llmrisk/llm01-prompt-injection/): direct and indirect injection, with mitigations.
+
+</Reading>

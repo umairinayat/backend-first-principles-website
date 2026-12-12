@@ -1,0 +1,113 @@
+title: "System Design"
+titleEm: "Visualized"
+order: 2
+status: published
+level: "Intermediate to advanced"
+tagline: "136 building blocks and 62 case studies, each with an animated flow or an interactive simulation."
+description: "Press Play, change the settings, break things, and watch what happens. Load balancers, consistent hashing, rate limiters, Raft elections, Kafka partitions, sagas and more, then 62 real systems designed end to end."
+accent: "#2F5D62"
+icon: "network"
+modules:
+  - slug: start
+    title: "Start here"
+    summary: "The life of a request and the interview framework"
+    lessons:
+      - interview-framework
+  - slug: building-blocks
+    title: "Building blocks"
+    summary: "136 concepts in 20 parts"
+    lessons:
+      - fundamentals
+      - edge
+      - data
+      - messaging
+      - distributed
+      - reliability
+      - architecture
+      - networking
+      - security-identity
+      - advanced-storage
+      - advanced-distributed
+      - advanced-data-patterns
+      - advanced-resilience
+      - practical
+      - ai-systems
+      - transactions-ops
+      - advanced-ai
+      - advanced-architecture
+      - databases-at-scale
+      - networking-edge
+  - slug: cases-easy
+    title: "Case studies: Easy"
+    summary: "Classic warm-up designs"
+    lessons:
+      - cases/url-shortener
+      - cases/scaling-to-millions
+      - cases/leaderboard
+      - cases/pastebin
+      - cases/rate-limiter-service
+      - cases/price-alert
+  - slug: cases-medium
+    title: "Case studies: Medium"
+    summary: "Real products, real trade-offs"
+    lessons:
+      - cases/chat
+      - cases/news-feed
+      - cases/notifications
+      - cases/autocomplete
+      - cases/web-crawler
+      - cases/job-scheduler
+      - cases/proximity-service
+      - cases/auth-system
+      - cases/instagram
+      - cases/reddit
+      - cases/tinder
+      - cases/spotify
+      - cases/food-delivery
+      - cases/ecommerce
+      - cases/distributed-cache
+      - cases/distributed-lock
+      - cases/metrics-logging
+      - cases/cicd-deploy
+      - cases/social-graph
+      - cases/top-k
+      - cases/hotel-reservation
+      - cases/live-comments
+      - cases/ab-testing
+      - cases/rag-assistant
+      - cases/support-agent
+      - cases/calendar
+  - slug: cases-hard
+    title: "Case studies: Hard"
+    summary: "Planet-scale systems"
+    lessons:
+      - cases/video-streaming
+      - cases/ride-sharing
+      - cases/payments
+      - cases/distributed-kv-store
+      - cases/collaborative-editor
+      - cases/ticket-booking
+      - cases/file-sync
+      - cases/distributed-message-queue
+      - cases/digital-wallet
+      - cases/flight-booking
+      - cases/object-storage
+      - cases/search-engine
+      - cases/google-maps
+      - cases/video-conferencing
+      - cases/tiktok
+      - cases/airbnb
+      - cases/online-judge
+      - cases/ad-click-aggregator
+      - cases/llm-chat
+      - cases/stock-exchange
+      - cases/email-service
+      - cases/llm-platform
+      - cases/coding-assistant
+      - cases/image-generation
+      - cases/vector-database
+      - cases/discord
+      - cases/shopify
+      - cases/multiplayer-game
+      - cases/twitter-search
+      - cases/fraud-detection

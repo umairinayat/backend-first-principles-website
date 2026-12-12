@@ -1,0 +1,764 @@
+---
+title: "Full-Text Search"
+subtitle: "with Elasticsearch"
+kind: chapter
+number: 15
+module: apis-and-data
+summary: "In which a search box that worked fine for 5,000 products collapses at millions, and we discover why: how inverted indexes make search fast, how analysis turns text into terms, how BM25 really scores relevance, how to query Elasticsearch from an API, how Elasticsearch compares with Postgres in a live race, and how to keep a search index in sync with the database."
+epigraph:
+  quote: "Instead of searching documents for terms, record where every term appears."
+  cite: "the idea behind the inverted index"
+legacyId: 15
+---
+
+<Outcomes>
+
+- Explain why `ILIKE '%term%'` gets slower as data grows, and why it can’t rank results.
+- Build an inverted index by hand, and say what tokenising, lower-casing, stop words and stemming do to text.
+- Describe BM25’s three ingredients accurately, and what field boosts add on top of them.
+- Write a fuzzy, boosted Elasticsearch query, and serve it from an API in Node.js, Python or Go.
+- Choose between Postgres full-text search and Elasticsearch for a given job.
+- Keep a search index in sync with the primary database, and rebuild it without downtime.
+
+</Outcomes>
+
+## A Story from 2005
+
+Imagine you are an engineer at a fast-growing e-commerce company in the dot-com era. The company sells about **5,000 products**, and you are asked to build the search API. You write the query any of us would write against a relational database:
+
+```sql title="The obvious search query"
+SELECT * FROM products
+WHERE name ILIKE '%laptop%'
+   OR description ILIKE '%laptop%';
+```
+
+The `%` signs match any characters before and after the keyword. It works beautifully: about **50 milliseconds**.
+
+Then the company **explodes**. You now have **millions of products**, and that same query takes **30 seconds**. Customers are frustrated, and so are your managers. Ask Postgres what it is doing, and it tells you plainly:
+
+```text frame="terminal" title="psql"
+app=# EXPLAIN (COSTS OFF) SELECT * FROM products
+app-#   WHERE name ILIKE '%laptop%' OR description ILIKE '%laptop%';
+                                  QUERY PLAN
+------------------------------------------------------------------------------
+ Seq Scan on products
+   Filter: ((name ~~* '%laptop%'::text) OR (description ~~* '%laptop%'::text))
+(2 rows)
+```
+
+A **sequential scan** reads every row in the table, and `~~*` is Postgres’s internal name for `ILIKE`. An ordinary B-tree index can’t help: it is sorted by the **beginning** of each value, and `'%laptop%'` may start anywhere. So the cost grows with the size of the table, row for row. And new requirements arrive:
+
+1. It must be **faster**.
+2. It must be **smarter**, based on **relevance**: searching "laptop" should show a **MacBook Pro** before a **laptop bag**.
+3. It must **tolerate typos**: during a sale, rushed customers type "laptpo," and they should still see laptops.
+
+Those three requirements are exactly why search engines like **Elasticsearch** exist.
+
+## The Librarian with a Fatal Flaw
+
+Think of Postgres as a **librarian** who knows where every single book is, but has a **fatal flaw**. Ask for books about "machine learning," and this librarian checks **every book on every shelf, one by one**. *Harry Potter and the Philosopher’s Stone*? No. *A Game of Thrones*? No. *Introduction to Machine Learning*? Yes. With ten million books, or a billion, that takes hours, or days.
+
+Worse, this librarian has **no idea of relevance**. A book titled *Introduction to Machine Learning* and a book that mentions machine learning once on its last page are handed back in **any order**. The irrelevant one might come first, and the best result might sit at position 1,000, or 10,000.
+
+`ILIKE '%…%'` is exactly this librarian: it **scans every row**, examines every text field, and **matches character by character**. Thorough, but **painfully slow** and **blind to relevance**.
+
+## Why Big Companies Needed Better
+
+Around 2005 came an **explosion of information**. **Google** was indexing billions of pages, **Amazon** cataloguing millions of products, **LinkedIn** indexing millions of profiles. They **couldn’t wait 30 seconds**; users would simply leave. Today even **two seconds** of search delay is huge. Search must answer in **milliseconds**, because latency directly costs **conversions** and users.
+
+The solution didn’t appear overnight. It came out of **decades of information-retrieval research**, going back to the **1960s**. For most of us it arrived packaged as **Apache Lucene**, an open-source search library that Doug Cutting first released in 1999, and the search servers built on top of it: **Solr** and, from 2010, **Elasticsearch**.
+
+## The Inverted Index
+
+The key idea is to **flip the problem**. Instead of searching through documents to find terms, when a book first arrives, you record **every word** in it and **where each word appears**.
+
+| Term | Appears in |
+| --- | --- |
+| machine | *Introduction to Machine Learning* (pages 1, 15, 23); *The Machine Age* (pages 5, 89); *Coffee Machine Manual* (page 1) |
+| learning | *Introduction to Machine Learning* (pages 1, 16, 24); *Learning to Cook* (2 places); *Deep Learning Fundamentals* (3 places) |
+
+(In reality those words appear hundreds of times in such books; I have simplified the numbers.) Now the librarian looks up the **term** and immediately gets the **documents**. The search is **inverted**: term to documents, instead of documents to terms.
+
+<Compare left="ILIKE: read everything, every time" right="Inverted index: look up the term">
+<div>
+
+```stack title="ILIKE '%laptop%' reads every row"
+row 1 | read every character
+row 2 | read every character
+row 3 | read every character
+… | …
+row 5,000,000 | read every character {warn}
+```
+
+</div>
+<div>
+
+```stack title="An inverted index answers from one entry"
+laptop | docs 4, 9, 17, 23 {accent}
+bag | docs 9, 31
+macbook | docs 4, 23
+charger | docs 17, 40
+```
+
+</div>
+</Compare>
+
+The list of documents for one term is called a **posting list**, and it is kept **sorted** by document ID, which makes multi-word queries cheap. "macbook laptop" means: walk the lists for *macbook* (4, 23) and *laptop* (4, 9, 17, 23) side by side and keep the IDs in both: documents 4 and 23. No document is ever read in full. Real indexes also store how often each term appears in each document, which scoring needs, and its **positions**, so that a phrase query like `"machine learning"` can check that the two words are next to each other.
+
+The price is paid **at write time**: every document must be broken into terms and added to the index when it is stored, and the index takes disk space of its own. For a search box, that trade is almost always worth it: you write a product once and search for it millions of times.
+
+The core technology that implements inverted indexes underneath **Elasticsearch**, and many other full-text search tools, is **Apache Lucene**. And Elasticsearch isn’t the only option: modern **Postgres supports full-text search** too, with its own inverted index, as we will see.
+
+## Analysis: Turning Text into Terms
+
+Which "words" go into the index? Not the raw text. Before a `text` field is indexed, Elasticsearch runs it through an **analyzer**, and it runs your search query through the same one, so that both sides speak the same language.
+
+```flow title="How the english analyzer turns text into terms"
+raw: Raw text (Running the LAPTOPS, fast!)
+tok: Tokenizer (Running · the · LAPTOPS · fast)
+low: Lower-case filter (running · the · laptops · fast)
+stop: Stop-word filter (running · laptops · fast)
+stem: Stemmer (run · laptop · fast)
+idx: Inverted index [search] (run · laptop · fast → this document)
+raw -> tok {main}
+tok -> low {main}
+low -> stop {main}
+stop -> stem {main}
+stem -> idx {main}
+```
+
+**Tokenising** splits text into words and drops punctuation; **lower-casing** makes "LAPTOPS" match "laptops"; **stop words** such as "the" can be dropped; **stemming** reduces words to a root, so "running" matches "run" and "laptops" matches "laptop". You can watch an analyzer work with the `_analyze` API:
+
+```json title="POST /_analyze"
+{ "analyzer": "english", "text": "Running the LAPTOPS, fast!" }
+```
+
+```wire json label="200 OK" dir="Elasticsearch → client" title="The terms that get indexed (trimmed)"
+{
+  "tokens": [
+    { "token": "run", "start_offset": 0, "end_offset": 7, "position": 0 },  # "Running", stemmed
+    { "token": "laptop", "start_offset": 12, "end_offset": 19, "position": 2 },  # Position 1 was "the": removed
+    { "token": "fast", "start_offset": 21, "end_offset": 25, "position": 3 }  # Offsets point back into the original text
+  ]
+}
+```
+
+The offsets are how search results can **highlight** the matching words in the original text, and the positions are what phrase queries check.
+
+<Callout kind="warning" title="The default analyzer does not stem">
+
+If you don’t choose an analyzer, Elasticsearch uses the **standard** analyzer: it tokenises and lower-cases, but it keeps stop words and does **not stem**. With it, a search for "laptop" does **not** find "laptops." That is a common surprise in a first project. Set a language analyzer such as `english` on the fields that hold prose, in the mapping, before you index any data: changing a field’s analyzer later means reindexing.
+
+</Callout>
+
+<MCQ q="A `text` field mapped with the default standard analyzer contains the word &quot;Laptops&quot;. Which search term finds it?" options={["laptop", "LAPTOPS", "Both", "Neither"]} answer={1}>
+
+The standard analyzer lower-cases but does not stem, so the indexed term is `laptops`. The query "LAPTOPS" is lower-cased to `laptops` and matches; "laptop" is a different term. With the `english` analyzer, both would match.
+
+</MCQ>
+
+## Relevance Scoring
+
+The inverted index doesn’t just make search fast. It makes **relevance** possible, because it already knows, for every term, which documents contain it and how often. In our example: *Introduction to Machine Learning* has "machine" in its **title**, which counts for a lot, and mentions it often, so it **ranks first**. *The Machine Age* has it in the title but less often: **second**. *Coffee Machine Manual* has it in the title but rarely: **third**.
+
+Elasticsearch scores relevance with an algorithm called **BM25** ("Best Matching", from the Okapi research system of the 1990s), its default since version 5. For each term in your query, and each field it searches, BM25 combines three ingredients:
+
+| Ingredient | Meaning |
+| --- | --- |
+| Term frequency | How often the term appears in this field of this document. More is better, but with **diminishing returns**: the tenth mention adds far less than the second. A parameter called `k1` (1.2 by default) sets how quickly it saturates. |
+| Inverse document frequency | How **rare** the term is across all documents. In an electronics shop, "laptop" appears everywhere and tells you little; "thunderbolt" is rare and tells you a lot. |
+| Field length | A match in a **short** field counts more than the same match in a long one, relative to the **average** length of that field. A parameter called `b` (0.75 by default) sets how much. |
+
+Written out, for one query term *t* and one document *D*:
+
+```text title="BM25 for one term (a query's score is the sum over its terms)"
+score(t, D) = IDF(t) × tf × (k1 + 1) / (tf + k1 × (1 − b + b × fieldLength / avgFieldLength))
+
+IDF(t)      = ln(1 + (N − n + 0.5) / (n + 0.5))
+
+tf: times t appears in the field   N: documents in total   n: documents containing t
+```
+
+(Lucene drops the constant `(k1 + 1)` factor, which scales every score equally and so never changes the order.) The saturation is the part that makes BM25 better than simply counting words. A product description that repeats "laptop laptop laptop" twenty times to game the search barely beats one that says it twice:
+
+```chart line x="times the term appears in the field" title="Term frequency: raw count versus BM25's weight (k1 = 1.2, average-length field)"
+x: 1 2 3 4 5 6 7 8 9 10
+Raw count: 1 2 3 4 5 6 7 8 9 10 {err}
+BM25 term weight: 1 1.38 1.57 1.69 1.77 1.83 1.88 1.91 1.94 1.96
+```
+
+However often a term appears, BM25’s weight for it never passes `k1 + 1`, which is 2.2 here.
+
+**Field boosting** is not part of BM25 itself. BM25 scores each field on its own; your **query** then combines the fields, and a boost such as `name^3` multiplies the name field’s score by three. A match in the **title** then matters more than in the **description**, which matters more than in the body. You **configure** these weights per query.
+
+In Elasticsearch, a single record is called a **document**, a JSON document, much like in MongoDB. You query it with the **Elasticsearch DSL**, a **JSON-based** query language with many parameters.
+
+<Callout kind="note" title="The MacBook and the laptop bag, honestly">
+
+Remember requirement 2: "laptop" should show the MacBook Pro before the laptop bag. Text relevance alone won’t reliably do that. Both names contain "laptop", and **Laptop bag** is the shorter name, so BM25’s field-length factor can easily rank the bag **higher**. Real product search mixes text relevance with **business signals**: a boost when the category is "laptops", a boost for popular or well-reviewed products. In Elasticsearch you add them with a `bool` query’s `should` clauses or a `function_score` query.
+
+```json title="Text relevance plus a category boost"
+{
+  "query": {
+    "bool": {
+      "must": {
+        "multi_match": { "query": "laptop", "fields": ["name^3", "description"] }
+      },
+      "should": {
+        "term": { "category": { "value": "laptops", "boost": 2 } }
+      }
+    }
+  }
+}
+```
+
+</Callout>
+
+<Callout kind="tip" title="My advice on the theory">
+
+Understanding the internals, how the index is built and how scoring works, is great if you are curious. But unless you are writing a search library or an Elasticsearch alternative, it won’t help you much day to day. **Treat it as a tool**: know *when* to use it, read the docs, implement, and move on. The Elasticsearch documentation is an excellent place to go further.
+
+</Callout>
+
+## Typos and Type-Ahead
+
+Full-text engines also power **type-ahead** interfaces, the suggestions that appear as you type on Google or Amazon. Try typing "what is **treading** today" into Google, with the typo, and it still suggests "what is **trending** today." Google’s system is its own, and far more elaborate, but the basic tools are available to you too.
+
+**Typo tolerance** comes from **fuzzy** queries, which accept terms within a small **edit distance** of the query term: the number of single-letter insertions, deletions, substitutions, or swaps of two neighbouring letters needed to turn one word into the other. "laptpo" is **one** swap away from "laptop". With `"fuzziness": "AUTO"`, Elasticsearch allows no edits for terms of one or two characters, one edit for three to five, and two edits for longer terms, so short words don’t match half the dictionary.
+
+```json title="GET /products/_search: a fuzzy search, with the name boosted three times"
+{
+  "query": {
+    "multi_match": {
+      "query": "laptpo",
+      "fields": ["name^3", "description"],
+      "fuzziness": "AUTO"
+    }
+  }
+}
+```
+
+`name^3` is **field boosting** in action: a match in the name counts three times as much as one in the description.
+
+**Type-ahead** is a different problem: matching **prefixes** fast while someone is still typing "lap". Elasticsearch has a `search_as_you_type` field type and a `completion` suggester built for exactly this, so you don’t have to fall back to slow prefix wildcards.
+
+## Talking to Elasticsearch
+
+An Elasticsearch **index** is a collection of documents, roughly like a table. Before you put data in, define its **mapping**: the type of every field, and the analyzer for each text field.
+
+```json title="PUT /products"
+{
+  "mappings": {
+    "properties": {
+      "name":        { "type": "text", "analyzer": "english" },
+      "description": { "type": "text", "analyzer": "english" },
+      "category":    { "type": "keyword" },
+      "price":       { "type": "scaled_float", "scaling_factor": 100 },
+      "updated_at":  { "type": "date" }
+    }
+  }
+}
+```
+
+The choice between **text** and **keyword** matters. A **text** field is analysed into terms, so it supports full-text, relevance-ranked search. A **keyword** field is stored exactly as-is, so it supports **exact filters**, **sorting** and **aggregations** ("how many products per category?"). Use text for things people search with words; use keyword for statuses, IDs, tags and categories. Defining mappings **explicitly**, rather than letting Elasticsearch guess (it maps every new string to both a text field and a `.keyword` sub-field), is one of its standard best practices.
+
+Here is a search endpoint, `GET /search?q=…`, that runs the fuzzy, boosted query from the previous section, using the official Elasticsearch clients:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="search.js (Express 5 + @elastic/elasticsearch 8)"
+import express from 'express';
+import { Client } from '@elastic/elasticsearch';
+
+const es = new Client({
+  node: process.env.ELASTICSEARCH_URL,
+  auth: { apiKey: process.env.ELASTICSEARCH_API_KEY },
+});
+const app = express();
+
+app.get('/search', async (req, res) => {
+  const q = String(req.query.q ?? '').trim();
+  if (!q || q.length > 200) return res.status(400).json({ error: 'q is required (max 200 characters)' });
+
+  const result = await es.search({
+    index: 'products',
+    size: 20,
+    query: {
+      multi_match: { query: q, fields: ['name^3', 'description'], fuzziness: 'AUTO' },
+    },
+  });
+  res.json(result.hits.hits.map((h) => ({
+    id: h._id, score: h._score, name: h._source.name, price: h._source.price,
+  })));
+});
+
+app.listen(3000);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="search.py (FastAPI + elasticsearch 8, installed with the [async] extra)"
+import os
+from typing import Annotated
+
+from elasticsearch import AsyncElasticsearch
+from fastapi import FastAPI, Query
+
+app = FastAPI()
+es = AsyncElasticsearch(os.environ["ELASTICSEARCH_URL"], api_key=os.environ["ELASTICSEARCH_API_KEY"])
+
+
+@app.get("/search")
+async def search(q: Annotated[str, Query(min_length=1, max_length=200)]):
+    result = await es.search(
+        index="products",
+        size=20,
+        query={"multi_match": {"query": q, "fields": ["name^3", "description"], "fuzziness": "AUTO"}},
+    )
+    return [
+        {"id": h["_id"], "score": h["_score"], "name": h["_source"]["name"], "price": h["_source"]["price"]}
+        for h in result["hits"]["hits"]
+    ]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (net/http + go-elasticsearch v8)"
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"os"
+
+	"github.com/elastic/go-elasticsearch/v8"
+)
+
+type result struct {
+	ID    string  `json:"id"`
+	Score float64 `json:"score"`
+	Name  string  `json:"name"`
+	Price float64 `json:"price"`
+}
+
+func main() {
+	client, err := elasticsearch.NewClient(elasticsearch.Config{
+		Addresses: []string{os.Getenv("ELASTICSEARCH_URL")},
+		APIKey:    os.Getenv("ELASTICSEARCH_API_KEY"),
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /search", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		if q == "" || len(q) > 200 {
+			http.Error(w, "q is required (max 200 characters)", http.StatusBadRequest)
+			return
+		}
+		var body bytes.Buffer
+		json.NewEncoder(&body).Encode(map[string]any{
+			"size": 20,
+			"query": map[string]any{"multi_match": map[string]any{
+				"query": q, "fields": []string{"name^3", "description"}, "fuzziness": "AUTO",
+			}},
+		})
+		res, err := client.Search(
+			client.Search.WithContext(r.Context()),
+			client.Search.WithIndex("products"),
+			client.Search.WithBody(&body),
+		)
+		if err != nil {
+			http.Error(w, "search unavailable", http.StatusBadGateway)
+			return
+		}
+		defer res.Body.Close()
+		if res.IsError() {
+			http.Error(w, "search failed", http.StatusBadGateway)
+			return
+		}
+
+		var parsed struct {
+			Hits struct {
+				Hits []struct {
+					ID     string  `json:"_id"`
+					Score  float64 `json:"_score"`
+					Source result  `json:"_source"`
+				} `json:"hits"`
+			} `json:"hits"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&parsed); err != nil {
+			http.Error(w, "bad response from search", http.StatusBadGateway)
+			return
+		}
+		out := make([]result, 0, len(parsed.Hits.Hits))
+		for _, h := range parsed.Hits.Hits {
+			item := h.Source
+			item.ID, item.Score = h.ID, h.Score
+			out = append(out, item)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	})
+	http.ListenAndServe(":3000", mux)
+}
+```
+
+</Tab>
+</Tabs>
+
+And this is the shape of what Elasticsearch sends back to your API, best match first:
+
+```wire json label="200 OK" dir="Elasticsearch → API" title="A search response (trimmed; your scores will differ)"
+{
+  "took": 8,  # Milliseconds spent inside Elasticsearch
+  "timed_out": false,
+  "hits": {
+    "total": { "value": 2, "relation": "eq" },  # How many documents matched
+    "max_score": 4.21,
+    "hits": [
+      { "_id": "17", "_score": 4.21, "_source": { "name": "Laptop stand", "price": 39 } },  # Best match first
+      { "_id": "4", "_score": 1.37, "_source": { "name": "MacBook Pro 14-inch laptop", "price": 1999 } }  # A longer name, a lower score
+    ]
+  }
+}
+```
+
+## The ELK Stack and Choosing a Tool
+
+**Elasticsearch, Logstash and Kibana**, the **ELK stack**, is a famous combination for **log management**: searching through logs quickly, deriving statistics, and visualising data.
+
+How do you choose? If your company **already runs Elasticsearch**, say for ELK, use it for full-text search as well. If not, **Postgres full-text search** is a perfectly valid option. You will also meet **OpenSearch**, a fork that AWS started in 2021 when Elastic changed Elasticsearch’s licence; the core ideas, and most everyday queries, are the same. And for a product catalogue or documentation search box, lighter engines such as **Meilisearch** and **Typesense** give you typo tolerance and type-ahead with very little setup.
+
+## The Race: Postgres vs Elasticsearch
+
+Let’s see the difference for real. I built a prototype in **Next.js** (chosen because AI tools generate good Next.js prototypes quickly), backed by **Neon** (a serverless cloud Postgres) and **Elastic Cloud**, both in the **US-West** region so distance doesn’t skew the results. The Postgres table `reviews` has an `id`, a `review` (text) and a `sentiment` (positive or negative). The data is a CSV of **50,000 reviews**.
+
+### The populate script
+
+1. Read `DATABASE_URL`, the Elasticsearch address and its **API key** from the environment, and stop with an error if any is missing.
+2. Initialise the **Neon** and **Elasticsearch** clients, and read the CSV file.
+3. **Postgres**: create the table if it doesn’t exist, reset the IDs, skip records missing either field, and insert in **batches of 1,000** (Neon limits huge single inserts).
+4. **Elasticsearch**: delete the `reviews` index if it exists, create it with **mappings** (`review` as **text**, which is analysed rather than matched literally; `sentiment` as **keyword**, an exact match), then **bulk insert** all 50,000 documents.
+
+A quick check: Elastic Cloud shows 50,000 documents, and `SELECT COUNT(*) FROM reviews` returns 50,000.
+
+### The search route
+
+The API reads the search term and returns **400** if it is invalid. It opens a **stream**, so whichever result is ready first goes to the frontend immediately. On the Postgres side, it starts a timer and runs `SELECT … WHERE review ILIKE '%term%'`. On the Elasticsearch side, it runs a query-string search on the `reviews` index with the term lower-cased and wrapped in wildcards. Both are set up to match the **same criteria**, so the comparison is purely about **speed**.
+
+```chart bar unit="s" title="Search time on 50,000 reviews (my cloud demo, end to end)"
+laptop · Elasticsearch: 1 {ok}
+laptop · Postgres: 3.5 {warn}
+8k hits · Elasticsearch: 0.5 {ok}
+8k hits · Postgres: 7.5 {err}
+```
+
+For "laptop," Elasticsearch answered in about **one second** and Postgres in **three to four**. For a term with about **8,000 matches**: Elasticsearch about **500 milliseconds**, Postgres about **7.5 seconds**. Same number of results, dramatically different times. And that is only 50,000 rows; the gap widens as data grows.
+
+<Callout kind="note" title="Reading these numbers">
+
+Two honest notes on this race. The timings are **end to end**, from my Next.js server to two cloud services, so they include network round trips and transferring thousands of results, not only the engines’ own work. And I made Elasticsearch play by Postgres’s rules: a wildcard query like `*laptop*` is one of the slowest things you can ask Elasticsearch to do, and it gives every match the **same score**, so no relevance at all. A real search would use a `match` query on an analysed field, which is faster still, and ranked.
+
+</Callout>
+
+My takeaway: for **search or type-ahead** features, use **full-text search**, whether Postgres’s or Elasticsearch. Elasticsearch is something to have **in your arsenal**, but you **don’t need to master it**; the docs and examples cover most needs, and you can dig deeper when you need to optimise. **Databases**, on the other hand, are something you **absolutely must master**, because they touch about **99% of your codebase**.
+
+## Keeping the Index in Sync
+
+With Elasticsearch, Postgres usually remains the **source of truth**, and the search index is a **copy** built for searching. So every create, update and delete has to reach the index too. This is where most search projects actually get hard.
+
+The tempting approach is to update the index right after writing to the database, in the same request. It is simple, and it works until the first failure:
+
+```sequence title="Writing to both in the request: one failure, and they disagree"
+A: API server [server]
+D: Postgres [db]
+E: Elasticsearch [search]
+A -> D: UPDATE products SET price = 45 WHERE id = 42
+D --> A: UPDATE 1 {ok}
+A -x E: PUT /products/_doc/42 (times out) {err}
+note over D,E: Postgres says 45; search still says 49 {err}
+```
+
+There is no transaction across two systems, so a crash, a timeout or a deploy between the two writes leaves them out of sync, silently, until someone notices a wrong price in the results. The reliable approaches all make the index **follow** the database instead:
+
+| Approach | How it works | Good for |
+| --- | --- | --- |
+| Write both in the request | Write Postgres, then the index | Prototypes only: any failure in between leaves them out of sync |
+| A background job | Enqueue "reindex product 42" after each write, ideally through an outbox, with retries ([Chapter 14](/backend/task-queues/)) | Most applications |
+| Change data capture | Stream changes from the database’s own log to an indexer | Many writers, high volume, changes made outside your app |
+| Periodic rebuild | Reindex everything on a schedule | Small or slowly changing data |
+
+**Change data capture** (CDC) reads the database’s **write-ahead log** (the WAL), the record Postgres keeps of every change for crash recovery and replication. A tool such as **Debezium** turns it into a stream of change events, usually through **Kafka**, and an indexer applies them to Elasticsearch. Every change is captured, even one made by a migration script or a database console, and your application code doesn’t have to remember anything.
+
+```arch title="Change data capture: the database’s own log feeds the index"
+direction down
+app: API server [server] (writes only to Postgres)
+pg: Postgres [db] (the source of truth)
+cdc: Debezium [stream] (reads the WAL)
+kafka: Kafka [stream] (product change events)
+idx: Indexer [worker] (upserts and deletes)
+es: Elasticsearch [search] (products index)
+app -> pg: INSERT / UPDATE / DELETE
+pg ~> cdc: logical decoding
+cdc ~> kafka
+kafka ~> idx
+idx -> es: bulk requests
+```
+
+Whichever way changes travel, a few rules keep the index correct:
+
+- **Index the current state, not the change.** When "product 42 changed" arrives, re-read product 42 from Postgres and index the whole document (or delete it, if it is gone). A retried or duplicated event then does no harm.
+- **Don’t let an old update overwrite a newer one.** Events can arrive out of order. Give every row a version (a counter, or `updated_at` in milliseconds) and index with external versioning: `PUT /products/_doc/42?version=17&version_type=external`. Elasticsearch rejects the write with a conflict if it already holds version 17 or later.
+- **Expect about a second of delay.** Elasticsearch is **near real-time**: new documents become searchable at the next **refresh**, once a second by default. A user who saves a product and instantly searches for it may not see it yet. Design for that, or pass `?refresh=wait_for` on the few writes where it matters.
+- **Be able to rebuild everything.** Keep a script that reindexes the whole table, because sooner or later you will need it: a new analyzer, a new field, a corrupted index. Build the new index next to the old one, then switch an **alias** in a single atomic step, so searches never see a half-built index:
+
+```json title="POST /_aliases: point searches at the rebuilt index"
+{
+  "actions": [
+    { "remove": { "index": "products_v1", "alias": "products" } },
+    { "add":    { "index": "products_v2", "alias": "products" } }
+  ]
+}
+```
+
+Your application always queries `products`, the alias, and never needs to know which version sits behind it.
+
+<Ornament />
+
+## Going deeper: Postgres Full-Text Search
+
+If you don’t run Elasticsearch, Postgres can go a long way. It converts text into a `tsvector` (normalised terms with their positions), matches it against a `tsquery`, and can rank results. With a **GIN index**, it uses an inverted index of its own:
+
+```sql title="Full-text search inside Postgres"
+ALTER TABLE products ADD COLUMN search tsvector
+  GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', coalesce(name, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(description, '')), 'B')
+  ) STORED;
+
+CREATE INDEX products_search_idx ON products USING GIN (search);
+
+SELECT name, ts_rank(search, q) AS rank
+FROM products, websearch_to_tsquery('english', 'laptop -bag') AS q
+WHERE search @@ q
+ORDER BY rank DESC
+LIMIT 20;
+```
+
+The generated column keeps `search` up to date on every insert and update, automatically and inside the same transaction: no sync problem at all. `setweight` labels terms from the name as more important (A) than those from the description (B), which is Postgres’s version of field boosting, and `websearch_to_tsquery` understands the syntax people type into search boxes: quotes for phrases, `or`, and a minus sign to exclude. The `english` configuration does the same job as Elasticsearch’s analyzer:
+
+```text frame="terminal" title="psql"
+app=# SELECT to_tsvector('english', 'Running the LAPTOPS, fast!');
+         to_tsvector
+-----------------------------
+ 'fast':4 'laptop':3 'run':1
+(1 row)
+
+app=# SELECT websearch_to_tsquery('english', 'running laptops -bag');
+   websearch_to_tsquery
+---------------------------
+ 'run' & 'laptop' & !'bag'
+(1 row)
+```
+
+Notice the stemmed terms, the dropped "the", and the positions after each term.
+
+For typo tolerance, the `pg_trgm` extension adds **trigram** similarity: it compares words by the three-letter sequences they share, so close misspellings still score as similar. A trigram GIN index also lets `ILIKE '%laptop%'` use an index instead of a sequential scan, which is a cheap fix when all you need is faster substring matching:
+
+```sql title="Trigram indexes for similarity and fast ILIKE"
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX products_name_trgm_idx ON products USING GIN (name gin_trgm_ops);
+```
+
+Postgres full-text search is a great fit when your data already lives there and your search needs are moderate. Its ranking is simpler than BM25 (`ts_rank` looks at how often and where terms appear in each row, but not at how rare they are across the table). Elasticsearch shines with very large data, complex relevance tuning, aggregations, and log analytics.
+
+## Going deeper: One Search, Many Shards
+
+Elasticsearch splits every index into **shards**, each a complete Lucene index holding part of the documents, and spreads them across the machines of a cluster, with **replica** copies for safety and read throughput. That is how it scales to billions of documents: each shard searches only its own part. A search then runs in two phases:
+
+```sequence title="Query then fetch: how one search runs across shards"
+A: API server [server]
+C: Coordinating node [search]
+S1: Shard 1 [search]
+S2: Shard 2 [search]
+A -> C: GET /products/_search
+== Query phase ==
+C -> S1: your top 20 for "laptop"?
+C -> S2: your top 20 for "laptop"?
+S1 --> C: 20 doc IDs and scores
+S2 --> C: 20 doc IDs and scores
+note over C: Merges 40 candidates into the best 20
+== Fetch phase ==
+C -> S1: fetch docs 4, 23, …
+C -> S2: fetch docs 9, 17, …
+S1 --> C: those documents
+S2 --> C: those documents
+C --> A: 200 OK, 20 hits {ok}
+```
+
+One consequence explains a classic puzzle. Each shard computes BM25’s document frequencies from **its own** documents. With millions of documents that evens out, but in a small test index, the same document can score differently depending on which shard it landed in. If that bothers you while testing, use a single shard, or the `dfs_query_then_fetch` search type, which first collects global term statistics at the cost of an extra round trip.
+
+## Looking Back
+
+We started with a query that read every row and couldn’t rank anything, and ended with an index that answers from posting lists, scores with BM25, forgives typos, and follows the database through a queue or the WAL. Most of the work in real search projects is in the last part: the mapping, the analyzers, and keeping the copy honest.
+
+<KeyPoints title="Remember">
+
+- `ILIKE '%term%'` is a **full scan** with **no relevance**: fine at 5,000 rows, painful at millions.
+- An **inverted index** maps terms to sorted **posting lists** of documents; **Apache Lucene** powers it inside Elasticsearch.
+- **Analysis** (tokenise, lower-case, stop words, stem) decides what a "term" is, and runs on documents and queries alike. The default analyzer doesn’t stem.
+- **BM25** combines saturating **term frequency**, **inverse document frequency** and **field length**; field **boosts** are applied on top by the query. Business signals often matter as much as text.
+- **Fuzzy** queries tolerate typos by edit distance; type-ahead needs prefix-friendly fields.
+- Postgres stays the **source of truth**. Make the index follow it with a queue or **CDC**, index current state with versions, and rebuild behind an **alias**.
+- Use Elasticsearch if it is already in your stack (for example, ELK) or your search needs are large; otherwise consider **Postgres full-text search**.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Full-text search | Searching natural-language text by meaning-bearing terms, with ranking. |
+| Inverted index | A map from each term to the documents (and positions) containing it. |
+| Posting list | The sorted list of documents in which one term appears. |
+| Apache Lucene | The search library underneath Elasticsearch. |
+| Document | One JSON record in Elasticsearch. |
+| Index (Elasticsearch) | A collection of documents, like a table. |
+| Mapping | The declared type of each field (text, keyword…) and its analyzer. |
+| Analyzer | The pipeline that tokenises and normalises text. |
+| Tokenizer | The step that splits text into individual terms. |
+| Stop words | Very common words, such as "the", that an analyzer may drop. |
+| Stemming | Reducing words to a root form, so "running" matches "run". |
+| BM25 | The relevance-scoring algorithm Elasticsearch uses by default. |
+| IDF | Inverse document frequency: how rare a term is across all documents. |
+| Field boosting | Weighting matches in some fields more than others. |
+| Fuzzy search | Matching terms within a small edit distance, for typos. |
+| Shard | One of the pieces an index is split into; each is a complete Lucene index. |
+| Refresh | The step that makes newly indexed documents searchable (every second by default). |
+| Alias | A stable name that points to one or more indexes and can be switched atomically. |
+| Change data capture | Streaming a database’s changes from its log to other systems. |
+| Trigram | A three-character sequence; Postgres’s `pg_trgm` compares words by the trigrams they share. |
+| ELK stack | Elasticsearch, Logstash and Kibana, for logs. |
+
+## Check Your Understanding
+
+<MCQ q="Which of these is NOT part of the BM25 formula itself?" options={["Term-frequency saturation", "Inverse document frequency", "Normalisation by field length", "A boost that makes the title count three times more"]} answer={3}>
+
+BM25 scores each field from term frequency, inverse document frequency and field length. Boosts such as `name^3` are applied by the query when it combines the fields’ scores.
+
+</MCQ>
+
+<MCQ q="Your API saves a product to Postgres and then indexes it in Elasticsearch in the same request. The Elasticsearch call times out. What is the state of the system?" options={["Both are rolled back, because the request failed", "Postgres has the new data and search has the old data, until something reindexes the product", "Elasticsearch retries automatically, so it catches up within a second", "Postgres waits for Elasticsearch, so neither has changed"]} answer={1}>
+
+There is no transaction spanning both systems. The database write already committed, and the index never got the update. That is why indexing should follow the database through a retried background job or change data capture.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why did the ILIKE query go from 50 ms to 30 seconds?">
+
+It does a sequential scan, reading every row and matching text character by character, so its cost grows with the data: from 5,000 products to millions. A B-tree index can’t help, because the pattern can start anywhere in the value.
+
+</Question>
+
+<Question q="What three requirements arrived as the company grew?">
+
+Faster results, relevance-based ranking, and typo tolerance.
+
+</Question>
+
+<Question q="What is the librarian’s fatal flaw, and what is the second problem?">
+
+It checks every book one by one; and it has no sense of relevance, so the best result can appear anywhere.
+
+</Question>
+
+<Question q="Explain the inverted index in one sentence, and how it answers a two-word query.">
+
+Instead of searching documents for terms, it records for each term which documents contain it. For two words, it walks both sorted posting lists together and keeps the documents that appear in both.
+
+</Question>
+
+<Question q="What does the english analyzer do to &quot;Running the LAPTOPS, fast!&quot;, and why must the query go through the same analyzer?">
+
+It tokenises, lower-cases, drops the stop word "the" and stems, producing `run`, `laptop` and `fast`. The query must be analysed the same way, or "laptops" in a query would never match the indexed term `laptop`.
+
+</Question>
+
+<Question q="What are BM25’s three ingredients, and where does field boosting fit?">
+
+Term frequency with saturation, inverse document frequency, and field length relative to the average. Field boosting isn’t part of BM25: the query multiplies a field’s BM25 score by its boost when combining fields.
+
+</Question>
+
+<Question q="How many edits is &quot;laptpo&quot; from &quot;laptop&quot;, and what does fuzziness AUTO allow?">
+
+One: swapping two neighbouring letters counts as a single edit. AUTO allows no edits for terms of one or two characters, one for three to five, and two for longer terms.
+
+</Question>
+
+<Question q="When would you choose Elasticsearch over Postgres full-text search?">
+
+When it is already in your stack (for example, for ELK), or for very large data, advanced relevance tuning and aggregations; otherwise Postgres full-text search is a valid choice.
+
+</Question>
+
+<Question q="What were the demo’s timings, and why should you read them with care?">
+
+"laptop": about 1 s versus 3–4 s. A term with about 8,000 matches: about 500 ms versus about 7.5 s. They are end-to-end times including the network and the transfer of results, and the Elasticsearch side used slow, unscored wildcard queries.
+
+</Question>
+
+<Question q="Why map sentiment as keyword and review as text?">
+
+Sentiment is an exact value to filter and aggregate on; reviews are prose to be analysed and searched.
+
+</Question>
+
+<Question q="Name two reliable ways to keep a search index in sync with Postgres, and two rules for the indexer.">
+
+A retried background job after each write (ideally through an outbox), or change data capture from the WAL. The indexer should index the current state of the row rather than the change, and use versions so an old update can’t overwrite a newer one.
+
+</Question>
+
+<Question q="How do you rebuild an index without users ever searching a half-built one?">
+
+Build a new index next to the old one, then switch the alias the application queries from the old index to the new one in a single atomic `_aliases` request.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Elasticsearch: Text analysis](https://www.elastic.co/docs/manage-data/data-store/text-analysis): analyzers, tokenizers and token filters, with examples.
+- [Elasticsearch: Similarity settings](https://www.elastic.co/docs/reference/elasticsearch/index-settings/similarity): BM25 and its `k1` and `b` parameters.
+- [PostgreSQL: Full Text Search](https://www.postgresql.org/docs/current/textsearch.html): `tsvector`, `tsquery`, ranking, dictionaries and indexes.
+- [PostgreSQL: pg_trgm](https://www.postgresql.org/docs/current/pgtrgm.html): trigram similarity and indexes for `LIKE` and `ILIKE`.
+- [Apache Lucene](https://lucene.apache.org/): the library under Elasticsearch, Solr and OpenSearch.
+- [Debezium](https://debezium.io/): change data capture from Postgres and other databases.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Problem | ILIKE scans everything, ignores relevance, and can’t handle typos. |
+| Idea | The inverted index: term → sorted posting list of documents; Lucene underneath. |
+| Analysis | Tokenise, lower-case, stop words, stem; the default analyzer doesn’t stem. |
+| Relevance | BM25: saturating term frequency, inverse document frequency, field length; boosts on top. |
+| Extras | Fuzzy matching by edit distance, type-ahead fields, ELK for logs. |
+| Elasticsearch | Explicit mappings, text vs keyword, multi_match with boosts and fuzziness; shards, query then fetch. |
+| Demo | 50,000 reviews: Elasticsearch about 0.5–1 s vs Postgres ILIKE 3.5–7.5 s, end to end. |
+| Sync | Postgres is the truth; queue or CDC, current state with versions, rebuild behind an alias. |
+| Advice | Use full-text search for search features; master databases, use Elasticsearch as a tool. |

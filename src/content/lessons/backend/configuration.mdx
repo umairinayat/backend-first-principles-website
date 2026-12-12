@@ -1,0 +1,515 @@
+---
+title: "Production-Grade"
+subtitle: "Configuration Management"
+navTitle: "Configuration Management"
+kind: chapter
+number: 17
+module: production-readiness
+summary: "In which we discover that configuration is far more than passwords and API keys, sort it into types, decide where each kind should live and which source wins, tune it per environment without touching code, keep secrets out of Git, images and logs, and refuse to start a server whose configuration is wrong, with working loaders in Node.js, Python and Go."
+epigraph:
+  quote: "If you take one thing from this chapter: always validate your configs."
+  cite: "from this chapter"
+legacyId: 17
+---
+
+<Outcomes>
+
+- Sort configuration into types, and decide where each kind should live and who may see it.
+- Explain precedence: how defaults, files, environment variables and flags combine, and which one wins.
+- Load, validate and freeze configuration once at startup, and refuse to start when it is wrong.
+- Keep secrets out of code, images, logs and Git, and know the weak spots of environment variables.
+- Tune the same code for development, staging and production without changing a line of it.
+
+</Outcomes>
+
+## Configuration Is the DNA of Your App
+
+**Configuration management** is the systematic approach to **organising, storing, accessing and maintaining all the settings** of your backend. I like to think of configuration as the **DNA of your application**: it decides how the very same code behaves in different environments.
+
+Most people think configuration means **database passwords and URLs**, a **JWT secret**, and **API keys** for services like email delivery. That is like saying a car is just its engine. The engine matters, but you miss about **90%** of the rest. Configuration also decides how the app **starts up**, how it **connects** to other services, how it **behaves** in each environment, **what it logs, whether, and where**, where it sends **performance and business metrics**, and **which features** are turned on for this deployment, and **for which users**.
+
+## An E-Commerce Example
+
+Here is a slice of the configuration of an online shop’s backend:
+
+- **Database connection**: host, port, username, password, timeouts.
+- **Payment processor keys**, for example for **Stripe**.
+- **Feature flags**: a **new checkout flow**, switched between old and new, and enabled for **some users** only.
+- **Performance tuning**: the **connection pool size**.
+- **Security settings**: the **session timeout**.
+- **Business rules**: the **maximum order amount** per user.
+
+Notice how different these are. Some are **sensitive secrets** whose leak would cause real damage; others aren’t secret at all, but **control behaviour**. Some change **often**; others **once a quarter**. Some are **identical** across development, staging and production; others **must differ**.
+
+## Configuration Chaos
+
+A modern backend is one part of a **distributed system**: several services, databases, caches like **Redis**, **message queues**, third-party integrations, authentication, email. Every integration point needs configuration: how to **connect**, how to **handle failures**, how to **perform well**, how to **stay secure** in each environment.
+
+Without a systematic approach, you get **configuration chaos**: **hard-coded values scattered** through the codebase, **inconsistent behaviour** between environments, **security holes** from exposed secrets, and **nightmare debugging**, because you can’t reproduce an issue or tell which setting broke production.
+
+And the stakes are higher on the backend. A misconfigured **frontend** might show the wrong dialog or redirect to the wrong page. A misconfigured **backend** can **expose customer data**, **process payments incorrectly**, or **take the whole platform down**. Backends also run in very different places (cloud providers, on-premises servers, containers, **serverless and edge functions**), each with its own needs.
+
+## Types of Configuration
+
+Not all configuration is equal. Its type determines **where it is stored**, **how it is protected**, **how it is accessed**, and **which environments** may see it.
+
+| Type | Examples |
+| --- | --- |
+| Application settings | **Log level** (debug in development, info in production), **port**, **connection pool size**, **timeouts** |
+| Database | Host, port, username, password, database name, combined into a **connection URL**; query timeouts |
+| External services | API keys for email (Resend, Mailchimp), payments (Stripe), auth (Clerk) |
+| Feature flags | Turn features on and off dynamically; **A/B tests**; enable for a **segment**, such as US users only |
+| Infrastructure / DevOps | Deployment and platform settings: replicas, memory limits, regions |
+| Security | JWT secret, session secret, allowed CORS origins |
+| Performance tuning | For example, Go runtime variables such as `GOMAXPROCS` (how many threads run Go code at once) and `GOMEMLIMIT` (a soft memory limit) |
+| Business rules | Limits and rules you want to change in one central place |
+
+The **timeout** example is worth remembering. Say the load balancer in front of your servers gives up on any response that takes longer than **60 seconds**, but an AI image-generation endpoint (returning a base64 image) takes about **80 seconds**. The load balancer drops the request and the user gets **504 Gateway Timeout**. A single number in your configuration broke a feature. (The fix is configuration too, plus a better design: raise the limit for that route, or better, make the endpoint start a job and let the client poll for the result.)
+
+## Where Configuration Lives
+
+### Environment variables
+
+The most common approach, supported in every language. An environment variable is a named value that the operating system hands to a **process** when it starts; the process, and any child it starts, can read it. Locally you keep a **.env** file, and a library like **dotenv** reads it and copies its values into the **process’s environment** (`process.env` in Node.js) when the app starts, instead of you typing `export` by hand. Node.js 20.6 and later can do this without a library: `node --env-file=.env server.js`. In deployments (containers, **Kubernetes**), the pipeline or platform **fetches the values** from a secrets service and places them in the environment, and the app reads them when it starts.
+
+Two habits from day one. Add `.env` to `.gitignore`, so it never reaches the repository. And commit a **`.env.example`** instead: every variable the app needs, with **fake or empty values** and a comment, so a new teammate knows what to fill in. Storing configuration in the environment is also one of the factors of the [Twelve-Factor App](/backend/twelve-factor-app/), which we will meet later.
+
+### Files
+
+**JSON** works, but it allows **no comments**, which is a real drawback. **YAML** is more popular, precisely because you can **comment** settings and share knowledge with your team. **TOML** is a newer, widely used standard. Open-source projects use files heavily: **Authelia**, an authentication server written in Go, has a `configuration.yml` covering its server, log level, storage, notifications, identity, regulation and sessions; **Apache Answer** keeps fixed application settings such as its port, a local **SQLite** database and **Swagger UI** options in configuration files.
+
+Here is what that looks like for our shop, with the comments a team would leave for each other shown in the margin:
+
+```wire label="config.yaml" title="A configuration file, annotated"
+server:
+  port: 8080  # Overridden by PORT in every deployed environment
+  readHeaderTimeout: 10s  # Slow clients can’t hold a connection forever
+  requestTimeout: 30s  # Must stay below the load balancer’s 60 s
+database:  # Connection details only: the password comes from the environment
+  host: localhost
+  poolMax: 10  # 2 in staging, 50 in production
+  statementTimeout: 5s
+features:
+  newCheckout: false  # A release flag: delete it once fully rolled out
+orders:
+  maxAmountEur: 5000  # A business rule, kept out of the code
+```
+
+### Key–value stores
+
+Cloud-native tools such as **Consul** and **etcd**: lightweight, simpler than deep hierarchies, and behaving much like environment variables. They add one thing environment variables can’t do: a running service can **watch** a key and react when it changes, without a restart.
+
+### Secrets and configuration managers
+
+**HashiCorp Vault**, **AWS Parameter Store** (and AWS Secrets Manager), **Azure Key Vault**, **Google Secret Manager**. With distributed deployments, Kubernetes, autoscaling, and sometimes several clouds, centralising configuration in a tool like Vault, with its ready-made integrations, makes sense for **high-traffic production** systems.
+
+### Hybrid strategies: who wins?
+
+Real systems combine sources: defaults in code, a shared file, a file per environment, environment variables, sometimes a flag for a one-off run. A loader builds the **runtime settings** by **layering** them, and the most important design decision is **precedence**: when two sources set the same key, which one wins?
+
+The widely used convention is: **the more specific and the later it is set, the higher it ranks.** A default written by a developer months ago loses to the file for this environment, which loses to the variable set for this deployment, which loses to the flag typed for this one run.
+
+```stack title="Precedence: a higher row overrides everything below it"
+1 | Command-line flags | --port=9000 for a one-off run {accent}
+2 | Environment variables | PORT=8081, set per deployment
+3 | Environment file | config.production.yaml
+4 | Base file | config.yaml, shared by every environment
+5 | Defaults in code | port = 8080, safe for local work {muted}
+```
+
+Libraries implement exactly this. Go’s **Viper**, for example, documents its order as: explicit calls in code, then flags, then environment variables, then config files, then remote key–value stores, then defaults. Python’s **pydantic-settings** ranks real environment variables above values from a `.env` file, and both above the defaults in your class.
+
+Where do **secrets** fit? Usually they arrive through layer 2, or as files mounted into the container: the platform fetches them from the secrets manager and hands them to the process. Your code just reads an environment variable or a file; it never needs credentials for the secrets manager itself.
+
+Whatever order you choose, **write it down** and make the loader **log where each value came from** (the source, never the value of a secret). "Why is production using port 8081?" becomes a one-line answer.
+
+<MCQ q="`config.yaml` sets `port: 8080`, the deployment sets `PORT=9000`, and someone runs the app with `--port=7000`. Using the precedence above, which port does the app listen on?" options={["8080: files are the source of truth", "9000: the environment always wins", "7000: the flag is the most specific source", "It refuses to start because the sources disagree"]} answer={2}>
+
+Each layer overrides the ones below it: the default is overridden by the file, the file by the environment, and the environment by the flag. Sources disagreeing is normal; that is what layering is for.
+
+</MCQ>
+
+## One Codebase, Many Environments
+
+Why do environments need different values at all? Because each has **different priorities**:
+
+| Environment | Priority |
+| --- | --- |
+| Development (localhost) | **Developer productivity** and **debugging** |
+| Test (e.g. GitHub Actions running tests) | **Automated validation** and **quality assurance** |
+| Staging (a hosted mirror of production) | Behave **as close to production as possible**, to catch issues early, while **keeping cloud costs down** |
+| Production | **Reliability, security, performance** |
+
+The **application code stays the same**; only the configuration changes its behaviour. With centralised configuration, you **never touch code** to change behaviour, unlike hard-coded values. Build **one artifact** (one container image) and promote that same image from staging to production with different configuration; if you rebuild per environment, staging no longer tests what production will run.
+
+Take the database **pool size**. In **development**, a maximum of **10** is fine on a powerful laptop. In **production**, **50**, for a large user base and traffic spikes. In **staging**, **2**: staging mirrors production functionally, but an identical system would cost just as much, and only developers and testers use it. Accept a little delay and **save the money**.
+
+## Keeping Secrets Secret
+
+1. **Never hard-code secrets**: the production database URL, Clerk keys, email and payment keys. Not in code, not in a committed config file, and not baked into a container image, where anyone who can pull the image can read them.
+2. **Prefer a cloud secrets manager** (Vault, AWS Parameter Store, Azure Key Vault, Google Secret Manager). It is always a good idea to **over-engineer security**. They keep secrets **encrypted at rest** and **in transit**, and access is controlled by **identity**: the pod’s service account or the server’s cloud role is allowed to read exactly the secrets it needs, and every read is **audited**. No password for the password store is lying around in a file.
+3. **Least privilege.** **Frontend developers** see only frontend settings (the backend API URL, frontend integration keys). **Backend engineers** see databases, Redis, Elasticsearch and so on. **DevOps** has access to cloud machines, such as **EC2** instances. The same goes for services: the billing service has no business reading the search cluster’s credentials.
+4. **Rotate** API keys, secrets and JWT secrets **periodically**, to limit the damage of a leak. Design for it: an app that reads its secrets only at startup needs a rolling restart to pick up a new one, so make that routine, and support **two valid keys at once** during the switch (for example, accept JWTs signed with the old or the new secret for a while).
+5. **Catch leaks before they ship.** Turn on **secret scanning** in your Git host and a pre-commit hook such as **gitleaks**. If a secret does reach a repository, **rotate it immediately**: deleting the commit doesn’t help, because it lives on in clones, forks and caches.
+
+```arch title="Secrets flow from the manager to the process, never through Git"
+direction down
+dev: Developer [user]
+repo: Git repository [code] (code + .env.example)
+ci: CI/CD pipeline [worker] (builds one image)
+sm: Secrets manager [vault] (encrypted, audited)
+app: Running app [container] (env vars or files)
+dev -> repo: push
+repo -> ci: build
+ci -> app: deploy
+sm => app: injected at start
+```
+
+<Callout kind="warning" title="The weak spots of environment variables">
+
+Environment variables are convenient, not secret. Anything running as the same user (or as root) can read a process’s environment through `/proc/<pid>/environ` on Linux, child processes **inherit** all of it, `docker inspect` prints it, and crash reporters and debug pages love to dump it. For the most sensitive values, many teams mount secrets as **files** instead and read them at startup.
+
+And on Kubernetes, a `Secret` is only **base64-encoded**, which is an encoding, not encryption: anyone who can read the object can decode it in one command. Restrict who can read Secrets with RBAC, and turn on encryption at rest for the cluster’s data store, or sync secrets in from an external manager.
+
+</Callout>
+
+## Rule Number One: Validate
+
+Here is what usually happens: a team loads environment variables and reads `process.env.SOMETHING` wherever it is needed, with **no validation at all**.
+
+**Always validate all configuration when it is loaded**: at startup, right after a deployment, **whatever the source**: environment variables, AWS Parameter Store, `config.yaml`. Use a proper validation library: **Zod** in TypeScript, **pydantic-settings** in Python, **go-playground/validator** (or a few lines of plain code) in Go. Decide which values are **mandatory** and which **optional**, and give optional ones **defaults** in code.
+
+I learned this the hard way. A missing mandatory variable can make production **break, or behave strangely**, and it is **hard to spot**. So, if you take one thing from this chapter: **always validate your configs, no matter where they come from.**
+
+```flow title="Fail fast: validate before serving a single request"
+start: Process starts [terminal]
+load: Load and merge sources (defaults, files, env, secrets)
+valid: Every setting valid? [decision]
+serve: Open pools, start listening {ok}
+exit: Print what is wrong, exit 1 {err}
+roll: Rollout stops, old version keeps serving {muted}
+start -> load {main}
+load -> valid {main}
+valid -> serve: yes {main}
+valid -> exit: no
+exit -> roll
+```
+
+A crash at deploy time beats a broken request at 3 a.m. With a rolling update or blue-green deployment, the new version never becomes ready, the rollout halts, and the old version keeps serving while you read the error.
+
+### A typed config module
+
+In practice, read the environment in **one place**, validate it, and export a typed, **frozen** object that the rest of the code imports. Nobody else touches `process.env` or `os.environ`. And report **every** problem at once, not just the first, so one failed deploy tells you everything that is wrong.
+
+<Tabs>
+<Tab label="Node.js">
+
+```ts title="config.ts (Zod 4): validated once, imported everywhere"
+import { z } from 'zod';
+
+const Schema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']),
+  PORT: z.coerce.number().int().min(1).max(65535).default(8080),
+  DATABASE_URL: z.url(),
+  DB_POOL_MAX: z.coerce.number().int().min(1).max(500).default(10),
+  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  STRIPE_SECRET_KEY: z.string().startsWith('sk_'),
+  NEW_CHECKOUT: z.stringbool().default(false),   // "true"/"false", "1"/"0", "yes"/"no"
+});
+
+const parsed = Schema.safeParse(process.env);
+if (!parsed.success) {
+  console.error('Invalid configuration:');
+  for (const issue of parsed.error.issues) {
+    console.error(`  - ${issue.path.join('.')}: ${issue.message}`);   // names, never values
+  }
+  process.exit(1);                                                   // refuse to start
+}
+
+export const config = Object.freeze(parsed.data);
+export type Config = typeof config;
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="config.py (pydantic-settings): validated once, imported everywhere"
+import sys
+from typing import Literal
+
+from pydantic import Field, PostgresDsn, SecretStr, ValidationError
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    # Real environment variables win over the .env file; both win over the defaults below.
+    model_config = SettingsConfigDict(env_file=".env", frozen=True)
+
+    app_env: Literal["development", "test", "production"]
+    port: int = Field(default=8080, ge=1, le=65535)
+    database_url: PostgresDsn
+    db_pool_max: int = Field(default=10, ge=1, le=500)
+    log_level: Literal["debug", "info", "warning", "error"] = "info"
+    stripe_secret_key: SecretStr       # repr and logs show '**********', not the key
+    new_checkout: bool = False         # "true"/"false", "1"/"0", "yes"/"no"
+
+
+def load() -> Settings:
+    try:
+        return Settings()
+    except ValidationError as e:
+        for err in e.errors(include_input=False):          # names, never values
+            field = ".".join(str(part) for part in err["loc"])
+            print(f"config error: {field}: {err['msg']}", file=sys.stderr)
+        sys.exit(1)                                         # refuse to start
+
+
+settings = load()
+```
+
+Read the secret with `settings.stripe_secret_key.get_secret_value()`, only at the one place that needs it.
+
+</Tab>
+<Tab label="Go">
+
+```go title="config/config.go (standard library only)"
+package config
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+)
+
+type Config struct {
+	Env         string
+	Port        int
+	DatabaseURL string
+	DBPoolMax   int
+	LogLevel    slog.Level
+	StripeKey   string
+}
+
+// Load reads the environment once, checks every setting, and reports every problem at once.
+func Load() (Config, error) {
+	var errs []error
+	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+
+	str := func(key, def string) string {
+		if v, ok := os.LookupEnv(key); ok {
+			return v
+		}
+		return def
+	}
+	required := func(key string) string {
+		v := os.Getenv(key)
+		if v == "" {
+			fail("%s is required", key)
+		}
+		return v
+	}
+	intIn := func(key, def string, lo, hi int) int {
+		n, err := strconv.Atoi(str(key, def))
+		if err != nil || n < lo || n > hi {
+			fail("%s must be an integer between %d and %d", key, lo, hi)
+		}
+		return n
+	}
+
+	c := Config{
+		Env:         required("APP_ENV"),
+		Port:        intIn("PORT", "8080", 1, 65535),
+		DatabaseURL: required("DATABASE_URL"),
+		DBPoolMax:   intIn("DB_POOL_MAX", "10", 1, 500),
+		StripeKey:   required("STRIPE_SECRET_KEY"),
+	}
+	switch c.Env {
+	case "", "development", "test", "production": // "" was already reported as missing
+	default:
+		fail("APP_ENV must be development, test or production")
+	}
+	if u, err := url.Parse(c.DatabaseURL); c.DatabaseURL != "" && (err != nil || u.Host == "") {
+		fail("DATABASE_URL must be a URL such as postgres://user@host:5432/db")
+	}
+	if c.StripeKey != "" && !strings.HasPrefix(c.StripeKey, "sk_") {
+		fail("STRIPE_SECRET_KEY must start with sk_")
+	}
+	if err := c.LogLevel.UnmarshalText([]byte(str("LOG_LEVEL", "info"))); err != nil {
+		fail("LOG_LEVEL must be debug, info, warn or error")
+	}
+	return c, errors.Join(errs...) // nil when there were no problems
+}
+```
+
+```go title="main.go"
+cfg, err := config.Load()
+if err != nil {
+	fmt.Fprintf(os.Stderr, "invalid configuration:\n%v\n", err)
+	os.Exit(1) // refuse to start
+}
+```
+
+</Tab>
+</Tabs>
+
+Here is the Go version refusing to start, with two settings missing and one out of range:
+
+```text frame="terminal" title="Starting with a broken configuration"
+$ APP_ENV=production DB_POOL_MAX=0 go run .
+invalid configuration:
+DATABASE_URL is required
+DB_POOL_MAX must be an integer between 1 and 500
+STRIPE_SECRET_KEY is required
+exit status 1
+```
+
+Notice the error messages print the **names** of the invalid settings, never their **values**: you don’t want secrets in your startup logs. And all three problems appear at once, so you fix them in one round instead of three.
+
+<Callout kind="warning" title="Every environment variable is a string">
+
+The operating system only knows strings, so `FEATURE_X=false` arrives as the text `"false"`. Naive conversion gets this badly wrong: in JavaScript `Boolean("false")` is `true`, because any non-empty string is truthy, and Zod’s `z.coerce.boolean()` does exactly that. Use a parser that understands the words, such as `z.stringbool()` in Zod 4 or a `bool` field in pydantic, or compare the text yourself. The same goes for numbers: `"10 "` with a trailing space, or `"1e3"`, may not mean what you think.
+
+</Callout>
+
+<MCQ q="A schema declares `NEW_CHECKOUT: z.coerce.boolean()`, and production sets `NEW_CHECKOUT=false`. What value does the app see?" options={["`false`", "`true`", "`undefined`", "Validation fails and the app refuses to start"]} answer={1}>
+
+`z.coerce.boolean()` calls JavaScript’s `Boolean()`, and `Boolean("false")` is `true`, because the string is not empty. The new checkout would be switched on in production. Use `z.stringbool()` instead.
+
+</MCQ>
+
+## Going deeper: Feature Flags Done Well
+
+Feature flags deserve care, because they are configuration that changes **while the app is running**. A few habits keep them healthy:
+
+- **Evaluate them in one place**, through a small function such as `isEnabled("new-checkout", user)`, so targeting rules (a percentage, a country, specific users) live together. The **OpenFeature** project defines a vendor-neutral API for exactly this, so you can switch flag providers without rewriting every call.
+- **Default to off and fail safe**: if the flag service is unreachable, fall back to the old, proven behaviour.
+- **Delete flags when you are done.** A flag that has been on for everyone for months is just dead code with a switch attached.
+- **Separate release flags from permanent settings.** A temporary rollout flag and a long-lived "max order amount" rule have different lifecycles.
+
+## Looking Back
+
+Configuration is where the same code becomes a development server, a staging copy or the production system that takes real payments. Treat it with the same care as code: one loader, one schema, clear precedence, secrets kept out of sight, and a hard stop when something is wrong.
+
+<KeyPoints title="Remember">
+
+- Configuration is much more than secrets: startup, connections, behaviour, logging, metrics, feature flags and business rules.
+- Avoid **configuration chaos** with a systematic, centralised approach; know the **types**, because each needs different storage and protection.
+- Store it in **environment variables**, **YAML/TOML files**, **key–value stores**, **secrets managers**, or a **layered hybrid**.
+- **Precedence**: flags over environment variables over environment files over base files over defaults. Write it down, and log where each value came from.
+- Change behaviour **per environment** without changing code, and promote **one image** through every environment.
+- **Never hard-code secrets**; use secrets managers, **least privilege**, **rotation** and **secret scanning**. Environment variables are convenient, not secret; Kubernetes Secrets are base64, not encrypted.
+- **Validate configuration at startup, report every problem at once, and refuse to start. Always.**
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Configuration | Settings that control how the same code behaves. |
+| Environment variable | A named string value the operating system passes to a process when it starts. |
+| .env file | A local file of environment variables, loaded by a library like dotenv or `node --env-file`. |
+| .env.example | A committed template listing every variable the app needs, with fake values. |
+| Precedence | The order that decides which source wins when several set the same key. |
+| Secrets manager | A service that stores and serves secrets securely (Vault, Parameter Store…). |
+| Feature flag | A setting that turns a feature on or off, possibly for some users only. |
+| Least privilege | Giving each person or system only the access it needs. |
+| Rotation | Replacing secrets periodically, or immediately after a leak. |
+| Secret scanning | Automatically searching commits for keys and passwords before or after they are pushed. |
+| Fail fast | Stopping immediately on a detectable problem instead of failing later. |
+
+## Check Your Understanding
+
+<Quiz>
+
+<Question q="What does &quot;configuration is more than secrets&quot; mean? Give four other things it controls.">
+
+Startup behaviour, connections to services, logging, metrics destinations, feature flags, business rules.
+
+</Question>
+
+<Question q="What are the symptoms of configuration chaos?">
+
+Hard-coded values everywhere, inconsistent environments, exposed secrets, and debugging you can’t reproduce.
+
+</Question>
+
+<Question q="How did a timeout setting cause a 504 in the chapter’s example?">
+
+The load balancer gave up after 60 seconds while image generation took about 80, so it dropped the request and answered 504 Gateway Timeout.
+
+</Question>
+
+<Question q="Why is YAML often preferred to JSON for configuration files?">
+
+YAML allows comments, so teams can document their settings.
+
+</Question>
+
+<Question q="Rank these sources from lowest to highest precedence: environment variables, defaults in code, command-line flags, the base config file.">
+
+Defaults in code, then the base config file, then environment variables, then command-line flags. The more specific and the later a value is set, the higher it ranks.
+
+</Question>
+
+<Question q="Why might staging use a pool size of 2 while production uses 50?">
+
+Staging only needs to behave like production for developers and testers; a smaller pool saves cloud costs.
+
+</Question>
+
+<Question q="List the security practices for configuration.">
+
+Never hard-code secrets (in code, committed files or images); use a secrets manager with identity-based, audited access; least privilege; rotate periodically; scan for leaked secrets and rotate immediately if one escapes.
+
+</Question>
+
+<Question q="Why are environment variables not a safe place to consider secrets &quot;hidden&quot;, and what is a Kubernetes Secret really?">
+
+Other processes of the same user can read them, child processes inherit them, and tools like `docker inspect` and crash reporters print them. A Kubernetes Secret is base64-encoded, not encrypted, unless the cluster enables encryption at rest.
+
+</Question>
+
+<Question q="What is rule number one, and why?">
+
+Always validate configuration at startup, whatever its source, because a missing or wrong value can break production in ways that are hard to spot.
+
+</Question>
+
+<Question q="Why should a config loader report every problem at once, and print names but not values?">
+
+So one failed deploy shows everything that needs fixing, instead of one problem per attempt. Names are enough to find the mistake; values may be secrets that would end up in logs.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [The Twelve-Factor App: Config](https://12factor.net/config): the short argument for keeping configuration in the environment.
+- [OWASP Secrets Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html): storage, rotation, access and detection of secrets.
+- [Kubernetes: Secrets](https://kubernetes.io/docs/concepts/configuration/secret/): how Secrets work, and what you must configure to keep them safe.
+- [Pydantic: Settings management](https://docs.pydantic.dev/latest/concepts/pydantic_settings/): typed settings from environment variables and `.env` files.
+- [Zod](https://zod.dev/): the schema library used in the Node.js loader.
+- [Node.js command-line options](https://nodejs.org/api/cli.html): including `--env-file`.
+- [OpenFeature](https://openfeature.dev/): a vendor-neutral standard for feature flags.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Definition | Organising, storing, accessing and maintaining all settings: the app’s DNA. |
+| Types | Application, database, external services, feature flags, infra, security, performance, business rules. |
+| Storage | Env vars, YAML/TOML, key–value stores, secrets managers, layered hybrids. |
+| Precedence | Flags > env vars > environment file > base file > defaults; log where each value came from. |
+| Environments | Same code and image, different values: dev, test, staging, production. |
+| Security | No hard-coded secrets; secrets managers; least privilege; rotation; secret scanning. |
+| Rule one | Validate all config at startup, report every problem, and refuse to start if it is wrong. |

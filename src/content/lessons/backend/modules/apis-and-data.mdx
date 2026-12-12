@@ -1,0 +1,186 @@
+---
+title: "API Design and Data"
+kind: module
+module: apis-and-data
+summary: "REST, Postgres, caching, queues and search"
+---
+
+## Overview
+
+Once a request reaches your code, most of the interesting work involves data. This module covers how to design APIs people enjoy using, how relational databases store and protect data, how caches make reads fast, how queues move slow work out of the request path, and how search engines answer questions databases struggle with.
+
+## How the chapters fit together
+
+Together, the five chapters describe one service and the data systems around it. The API is the front door; Postgres holds the truth; everything else is a copy or a helper built to make one kind of work faster.
+
+```arch title="One API and the data systems behind it, labelled by chapter"
+direction down
+client: Clients [browser] (web, mobile, partners)
+api: REST API [api] (Ch 11: resources, status codes)
+cache: Redis [cache] (Ch 13: cache-aside, TTL)
+db: Postgres [db] (Ch 12: the source of truth)
+queue: Task queue [queue] (Ch 14: retries, DLQ)
+worker: Workers [worker] (Ch 14: emails, indexing)
+search: Elasticsearch [search] (Ch 15: inverted index)
+client -> api {main}
+api -> cache
+api -> db {main}
+api ~> queue
+queue -> worker
+worker -> search
+api -> search
+```
+
+[Complete REST API Design](/backend/rest-api-design/) shapes the front door: resources, methods, status codes, pagination, filtering and errors. [Databases with Postgres](/backend/databases-postgres/) is where every fact is stored once, protected by constraints and transactions, and made fast with indexes. [Caching](/backend/caching/) keeps copies of hot reads in memory so the database is asked less often, and has to decide when those copies are stale. [Task Queues and Background Jobs](/backend/task-queues/) takes slow or unreliable work (emails, reports, re-indexing) out of the request, with retries and a dead-letter queue. [Full-Text Search with Elasticsearch](/backend/full-text-search/) builds a second copy of the data shaped for relevance-ranked search, usually kept in sync by exactly those background jobs.
+
+## What you will be able to do
+
+<Outcomes>
+
+- Design consistent REST resources, pagination, filtering, sorting and error formats.
+- Model data in Postgres with keys, constraints, indexes and transactions; read EXPLAIN output.
+- Choose a caching strategy (cache-aside, write-through) and an invalidation approach.
+- Move work to background jobs with retries, backoff, idempotency and dead-letter queues.
+- Explain inverted indexes and decide when Elasticsearch is worth its operational cost.
+
+</Outcomes>
+
+## Key concepts
+
+<Definitions>
+  <Term name="Resource">A noun exposed by the API, addressed by a URL.</Term>
+  <Term name="ACID">Atomicity, consistency, isolation, durability: what transactions guarantee.</Term>
+  <Term name="Index">An auxiliary structure (often a B-tree) that makes lookups fast and writes slower.</Term>
+  <Term name="Cache-aside">Read from cache; on a miss, read the database and populate the cache.</Term>
+  <Term name="TTL">How long a cached value lives before it expires.</Term>
+  <Term name="Dead-letter queue">Where jobs go after exhausting retries, for inspection.</Term>
+  <Term name="Inverted index">A map from each term to the documents containing it.</Term>
+</Definitions>
+
+## Cheat sheet
+
+| Need | Reach for |
+| --- | --- |
+| Exact lookups and relationships | Postgres with proper indexes |
+| Rules that must never be broken (unique email, positive price) | Database constraints: UNIQUE, CHECK, foreign keys |
+| Hot, repeated reads | Redis cache-aside with a TTL |
+| Slow or unreliable side effects | A queue (BullMQ, Sidekiq, Celery, River) with retries |
+| Relevance-ranked text search | Postgres full-text first; Elasticsearch/OpenSearch at scale |
+| Stable pagination on changing data | Cursor (keyset) pagination |
+| Safe retries of POST | Idempotency keys stored with the result |
+| Two writers changing the same row | A conditional UPDATE or `SELECT … FOR UPDATE` inside a transaction |
+
+## Hands-on project: A bookstore backend
+
+Extend your API skills into a data-heavy service.
+
+### Project architecture
+
+```arch title="The bookstore backend you will build"
+direction down
+client: curl or a frontend [browser]
+api: Bookstore API [server] (REST, cursor pagination)
+redis: Redis [cache] (GET /books/:id)
+pg: Postgres [db] (orders in one transaction)
+queue: Job queue [queue] (enqueued after commit)
+worker: Worker [worker] (backoff, then DLQ)
+mail: Email sandbox [email] (Mailpit or similar)
+es: Elasticsearch [search] (for comparison)
+client -> api {main}
+api -> redis
+api -> pg {main}
+api ~> queue
+queue -> worker
+worker -> mail
+api -> es
+pg --> es
+```
+
+### Steps
+
+<ProjectSteps id="backend-m3">
+  <Step>Schema: authors, books, customers, orders, order_items with foreign keys, unique constraints and check constraints. Write migrations.</Step>
+  <Step>REST endpoints with cursor pagination, filtering by author and price range, sorting, and a consistent error envelope.</Step>
+  <Step>Place an order inside one transaction: insert the order and items, and decrement stock with a conditional update (`UPDATE books SET stock = stock - $1 WHERE id = $2 AND stock >= $1`, checking the affected row count) or after `SELECT … FOR UPDATE`, so two concurrent orders cannot oversell.</Step>
+  <Step>Cache `GET /books/{id}` in Redis with cache-aside, and delete the key after an update commits.</Step>
+  <Step>Send the order confirmation email from a background job, enqueued only after the transaction commits, with exponential backoff and a dead-letter queue.</Step>
+  <Step>Add search over titles and descriptions with Postgres `tsvector`; then index the same data in Elasticsearch and compare relevance and latency.</Step>
+  <Step>Run `EXPLAIN (ANALYZE, BUFFERS)` on your three slowest queries; where a large table is read with a sequential scan that throws most rows away, add an index and confirm the time drops.</Step>
+</ProjectSteps>
+
+### Definition of done
+
+- Following `next_cursor` from `GET /books?limit=20` until it is empty returns every book exactly once, even if you insert books between requests.
+- Inserting a duplicate ISBN returns 409 Conflict, and the UNIQUE constraint (not only application code) is what catches it.
+- A book with a negative price is rejected, and a CHECK constraint would reject it even if the API forgot to.
+- Ten concurrent orders for the last copy of a book: exactly one returns 201, the others return 409, and stock never goes below 0.
+- The second `GET /books/1` is served from Redis (no SQL in the logs); after `PATCH /books/1`, the next GET returns the new title.
+- With the email sandbox stopped, the job retries with growing delays and ends in the dead-letter queue, while the order itself still returned 201.
+- `EXPLAIN (ANALYZE, BUFFERS)` for your author-and-price filter shows an Index Scan or Bitmap Index Scan on the index you added.
+- Searching for “running” finds a book whose title contains “run”, in both Postgres full-text search (the `english` configuration) and Elasticsearch (an `english` analyzer on the field; the default `standard` analyzer does not stem).
+
+## Practice exercises
+
+1. Design the JSON error format your API returns for validation errors, not-found and conflicts.
+2. Explain the N+1 query problem with an example and two ways to fix it.
+3. Describe what happens when two transactions update the same row at the same time under READ COMMITTED.
+4. Give three ways cached data can become stale, and how you would detect each.
+5. Why must background jobs be idempotent? Make a "charge customer" job idempotent.
+
+## Interview questions
+
+<QA q="Offset or cursor pagination?">
+
+Offset is simple and lets users jump to page 37, but the database still reads and discards every skipped row, so deep pages get slow, and rows inserted or deleted between requests make items repeat or disappear. Cursor (keyset) pagination filters on the last seen sort key (`WHERE (created_at, id) < ($1, $2)`), so it stays fast and stable on changing data, but it cannot jump to an arbitrary page.
+
+</QA>
+
+<QA q="When does an index hurt?">
+
+Every write must update it, it uses memory and disk, and low-selectivity indexes are often ignored by the planner.
+
+</QA>
+
+<QA q="How do you prevent a cache stampede?">
+
+Request coalescing (one rebuild per key), locks, early probabilistic refresh, and jittered TTLs.
+
+</QA>
+
+<QA q="At-least-once vs exactly-once processing?">
+
+Most queues deliver at least once: a worker can finish the work and crash before acknowledging it, and the broker will hand the job to someone else. Exactly-once delivery is not something a network can promise, so you get exactly-once effects instead, by making handlers idempotent: record a job or event ID with a unique constraint, or make the operation naturally repeatable.
+
+</QA>
+
+<QA q="What isolation level does Postgres use by default, and what can go wrong?">
+
+READ COMMITTED: each statement sees data committed before that statement began. Two transactions that both read a balance, compute a new value in application code and write it back can lose one update, and a value read twice in one transaction can change between reads. Fix read-modify-write cycles with an atomic `UPDATE … SET x = x - 1 WHERE …`, a `SELECT … FOR UPDATE` row lock, or REPEATABLE READ or SERIALIZABLE with a retry when Postgres reports a serialization failure (SQLSTATE 40001).
+
+</QA>
+
+<QA q="On an update, should you delete the cached value or overwrite it?">
+
+Usually delete it, after the database transaction commits, and let the next read repopulate it. It is simpler than rebuilding the cached value on every write, and it avoids a classic race: two writers that each overwrite the cache can finish in the opposite order to their database commits, leaving the older value cached. Deleting before the commit is worse, because a reader can repopulate the cache with the old row before your change lands. No scheme is entirely race-free (a reader that loaded the old row just before your commit can still write it back after your delete), so keep a TTL on every key as a safety net.
+
+</QA>
+
+<QA q="Why not just search with LIKE '%term%'?">
+
+A pattern that starts with a wildcard cannot use a normal B-tree index, so every search scans the whole table. It also knows nothing about words: no stemming (“run” vs “running”), no stop words, no ranking by relevance. Postgres full-text search (`tsvector` with a GIN index) fixes most of this; a trigram index (`pg_trgm`) helps with fuzzy matching; Elasticsearch adds richer relevance tuning at the cost of a second system to keep in sync.
+
+</QA>
+
+## Further reading
+
+<Reading>
+
+- [PostgreSQL documentation](https://www.postgresql.org/docs/current/) — postgresql.org
+- [PostgreSQL: Transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — postgresql.org
+- [PostgreSQL: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — postgresql.org
+- [PostgreSQL: Full text search](https://www.postgresql.org/docs/current/textsearch.html) — postgresql.org
+- [Use The Index, Luke](https://use-the-index-luke.com/) — use-the-index-luke.com
+- [Redis documentation](https://redis.io/docs/latest/) — redis.io
+- [Elasticsearch guide](https://www.elastic.co/guide/index.html) — elastic.co
+
+</Reading>

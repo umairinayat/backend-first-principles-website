@@ -1,0 +1,710 @@
+---
+title: "ChatGPT-style LLM Chat App"
+kind: case
+number: 51
+level: hard
+module: cases-hard
+summary: "Stream answers token by token over SSE, keep long conversations inside the context window, survive dropped connections, and squeeze the most out of scarce GPUs with batching and prefix caching."
+---
+
+A chat assistant looks like a chat app with a slow participant, and the slow participant is the whole problem: every reply takes seconds of scarce, expensive GPU time, and users watch the answer appear word by word, so any stall is visible. Accounts and history are easy. The interesting parts are streaming tokens over HTTP, fitting a long conversation into a fixed context window, keeping each GPU busy with many conversations at once, and making a reply survive a dropped connection.
+
+<Outcomes>
+
+- Size the GPU fleet and the number of open streams from daily users, messages and tokens per reply.
+- Design a streaming API with Server-Sent Events, byte-exact, including resume after a disconnect.
+- Fit a conversation into a context window with a token budget, without wrecking the prefix cache.
+- Explain prefill and decode, continuous batching, the KV cache and prefix-aware routing.
+- Name what breaks under load and how to degrade gracefully instead of timing out.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Send a message and see the reply stream in as it is generated; stop it at any time.
+- Conversation list and history; regenerate a reply or edit an earlier message.
+- Attach files to a message.
+- Tools: web search and code execution, called by the model.
+
+</div>
+<div>
+
+#### Non-functional
+
+- First token in **under 1 second** for a typical message.
+- Tokens arrive steadily, at reading speed or faster.
+- A reply survives a dropped connection.
+- GPUs are the bottleneck and the main cost: maximise tokens per GPU-second.
+- Fair usage across free and paid tiers.
+
+</div>
+</Columns>
+
+Out of scope: training and fine-tuning the model, retrieval over a company's private documents (see the [RAG assistant](/system-design/cases/rag-assistant/)), voice, and billing. The model is a black box that turns a prompt into a stream of tokens; we design everything around it.
+
+## 2. Estimates
+
+Every number here is an assumption (marked `*`) or follows from one. The point is the shape of the system, not the exact count.
+
+```text title="Back of the envelope (assumptions marked *)"
+Messages   100 M daily users* × 10 messages each*         = 1 B messages / day
+Rate       1 B ÷ 86,400 s                                ≈ 12,000 /s  (peak ×2 ≈ 23,000 /s)
+Output     500 tokens per reply*                          ≈ 5.8 M tokens /s generated
+Input      3,000 tokens of context per message*           ≈ 35 M prompt tokens /s (mostly cached)
+Streams    500 tokens ÷ 50 tokens/s per stream*           = 10 s per reply
+           12,000 /s × 10 s                               ≈ 120,000 open streams (peak ≈ 230,000)
+GPUs       one replica decodes ~2,000 tokens/s in total*
+           5.8 M ÷ 2,000                                  ≈ 2,900 replicas (peak ≈ 5,800)
+Storage    ~3 KB of text per message and reply*           ≈ 3 TB / day ≈ 1.1 PB / year
+```
+
+A replica is one copy of the model, spread over as many GPUs as it needs. The other number that matters is the **KV cache**: for every token it has seen, in every layer, the model keeps a key and a value vector so it never recomputes them. For a 70-billion-parameter model shaped like Llama 2 70B (80 layers, 8 key-value heads of 128 dimensions, 16-bit numbers), that is `2 × 80 × 8 × 128 × 2 bytes = 327,680 bytes`, about 320 KB **per token**:
+
+```chart bar unit="GB" title="KV cache one conversation holds in GPU memory (70B-class model, 16-bit)"
+1,000 tokens: 0.33
+4,000 tokens: 1.31
+32,000 tokens: 10.5 {warn}
+128,000 tokens: 41.9 {err}
+```
+
+Four conclusions shape the design:
+
+1. **The API tier is a connection problem, not a compute problem.** A quarter of a million open streams spread across stateless servers is ordinary.
+2. **GPUs are the whole bill and the whole capacity plan.** Anything that raises tokens per GPU-second (batching, caching, smaller models where they suffice) is worth engineering effort.
+3. **Memory, not arithmetic, limits concurrency.** Four 80 GB GPUs hold 320 GB; 16-bit weights for a 70B model take 140 GB, which leaves at most about 180 GB for KV cache: room for roughly 130 conversations at 4,000 tokens, or 17 at 32,000. Long contexts are expensive because they crowd other users out.
+4. **Storage is ordinary.** Conversations are text: about a petabyte a year, sharded by user.
+
+## 3. API
+
+Sending a message is a `POST` that answers with a **stream** instead of a JSON body:
+
+```wire http label="POST https://chat.example.com/v1/conversations/c_41/messages" dir="client → server" title="Sending a message"
+POST /v1/conversations/c_41/messages HTTP/1.1  # The new message belongs to a conversation
+Host: chat.example.com  # The API host
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Session token: who is asking, and on which tier
+Accept: text/event-stream  # Ask for a stream of events
+Content-Type: application/json  # How to read the body
+Content-Length: 91  # ^
+  # Empty line: headers end
+{"content":"Why does my Postgres query get slow when I add ORDER BY?","parentId":"msg_7c1"}  # Exactly 91 bytes
+```
+
+`parentId` says which reply this message follows. It matters because conversations branch: regenerating a reply or editing a message creates a sibling, and the parent pointer keeps every branch intact.
+
+```wire http label="Response headers" dir="server → client" title="The status line goes out before the first token exists"
+HTTP/1.1 200 OK  # Sent once quota and history checks pass
+Content-Type: text/event-stream  # Server-Sent Events
+Cache-Control: no-cache  # Never cache a live stream
+X-Accel-Buffering: no  # Tells an nginx proxy not to buffer the body
+Transfer-Encoding: chunked  # HTTP/1.1: no length known in advance (HTTP/2 sends DATA frames)
+```
+
+Because the `200` is already on the wire, an error that happens later (the model crashes, a tool times out) cannot change the status code. It has to be an event in the stream, which the client must handle.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/conversations` | Create a conversation | `201` | `400`, `429` |
+| `POST /v1/conversations/{id}/messages` | Send a message, stream the reply | `200` stream | `404`, `409` a reply is already streaming, `413` too long, `429` quota |
+| `GET /v1/messages/{id}/stream` | Resume a reply after a disconnect | `200` stream | `404`, `410` buffer expired (read the saved message) |
+| `POST /v1/messages/{id}/cancel` | Stop generating | `202` | `409` already finished |
+| `POST /v1/messages/{id}/regenerate` | A new sibling reply | `200` stream | `404`, `429` |
+| `GET /v1/conversations?cursor=` | List conversations, newest first | `200` | `401` |
+| `GET /v1/conversations/{id}/messages?leaf=` | Load one branch of a conversation | `200` | `404` |
+
+`429` means this user is over their quota and carries `Retry-After`. When the whole fleet is saturated the answer is `503` with `Retry-After`: the user did nothing wrong, and the client should say so.
+
+## 4. Data model
+
+Two access patterns dominate: "list my conversations, newest first" and "load this conversation's messages in order". Both start from a user, so the **user is the shard key**: every request touches exactly one shard, and no query ever joins across shards.
+
+```sql title="schema.sql (every table sharded by user_id)"
+CREATE TABLE conversations (
+  user_id      bigint      NOT NULL,           -- shard key
+  id           uuid        NOT NULL,
+  title        text,                           -- generated after the first exchange
+  model        text        NOT NULL,
+  current_leaf uuid,                           -- tip of the branch on screen
+  summary      text,                           -- condenses every turn up to summary_upto
+  summary_upto uuid,
+  updated_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, id)
+);
+CREATE INDEX conversations_recent ON conversations (user_id, updated_at DESC);
+
+CREATE TABLE messages (
+  user_id         bigint      NOT NULL,
+  conversation_id uuid        NOT NULL,
+  id              uuid        NOT NULL,        -- UUIDv7: sorts by creation time
+  parent_id       uuid,                        -- previous turn; siblings are regenerations or edits
+  role            text        NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+  content         text        NOT NULL DEFAULT '',
+  attachments     jsonb,                       -- object-storage keys of uploaded files
+  status          text        NOT NULL DEFAULT 'complete'
+                  CHECK (status IN ('streaming', 'complete', 'stopped', 'failed')),
+  tokens          int,                         -- counted once with the model's tokenizer
+  model           text,                        -- which model version wrote it
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, conversation_id, id)
+);
+```
+
+Loading a conversation is one range scan on the primary key prefix `(user_id, conversation_id)`, already in time order; the server then walks `parent_id` from `current_leaf` to the root, in memory, to get the branch on screen. Storing `tokens` on each message means the context builder (section 7) never re-tokenizes history.
+
+Two pieces of state live elsewhere on purpose. **Quotas** are Redis counters per user and time window: checked on every message, and losing a few seconds of counts is harmless. **The KV cache** lives in GPU memory on whichever replica last served the conversation; if it is gone, the replica rebuilds it from the prompt. It makes replies faster, never more correct.
+
+## 5. Architecture
+
+```arch title="LLM chat: the request path and the generation path"
+direction down
+user: Browser or app [browser]
+edge: Edge + load balancer [lb] (TLS, long-lived streams)
+api: Chat API × N [server] (stateless, holds the SSE)
+quota: Quotas [cache] (Redis)
+db: Conversations [db] (sharded by user)
+gen: Generation service [service] (queue, routing, tools)
+gpu: GPU replicas × N [ai] (continuous batching)
+buf: Reply buffer [cache] (Redis stream per reply)
+user => edge: POST …/messages
+edge -> api {main}
+api -> quota: 1. check
+api -> db: 2. history
+api -> gen: 3. start {main}
+gen -> gpu: batch slot {main}
+gen ~> buf: tokens
+buf ~> api: tail
+gen ~> db: final reply
+```
+
+The **Chat API** does the cheap per-request work: authentication, quotas, history, building the prompt, and holding the client's stream. The **generation service** (the inference router in the animation) owns each reply from start to finish: it queues the request, picks a GPU replica, runs tool calls, appends every token to the **reply buffer**, and saves the final message. Because the reply lives in the buffer rather than in one HTTP connection, a client can reconnect to any API server and pick up where it left off.
+
+Press Play to watch a message and a tool call (the animation sends tokens straight to the API; the sequence below adds the buffer):
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,190,"client"],["api","Chat API",260,190,"lb"],["db","Conversations DB",260,40,"db"],["rl","Rate limits / tiers",260,330,"cache"],["rt","Inference router",480,190,"svc"],["g1","GPU replica (vLLM)",700,100,"svc"],["g2","GPU replica",700,280,"svc"],["tool","Tools (search, code)",480,330,"ext"]],"scenarios":[{"name":"Send a message","steps":[["u","api","POST message",""],["api","rl","quota check","Tokens per minute by tier."],["api","db","load history","Recent turns plus a summary of older ones fit the context window."],["api","rt","generate",""],["rt","g1","route to replica with the prefix cached","Prefix-aware routing reuses the KV cache of this conversation, cutting prefill time."],["g1","api","tokens (stream)","Continuous batching shares the GPU with hundreds of other conversations."],["api","u","SSE: token… token…","The user reads while the model is still writing.","ok"],["api","db","save final message","","async"]]},{"name":"Tool call","steps":[["g2","rt","tool call: search(\"PSL schedule\")","The model asks for a tool."],["rt","tool","run search","Sandboxed, with timeouts."],["tool","rt","results",""],["rt","g2","continue with results",""],["g2","u","answer with sources","","ok"]]}]}} />
+
+### Sending a message, step by step
+
+```sequence title="The reply outlives the connection"
+B: Browser [browser]
+A: Chat API [server]
+G: Generation [ai] (GPU)
+R: Reply buffer [cache]
+B -> A: POST …/messages
+note over A: Quota, history, fit to budget
+A -> G: start(prompt)
+G --> A: messageId
+A --> B: 200 text/event-stream
+loop every token
+G ~> R: XADD seq, delta
+R ~> A: new entry
+A ~> B: data: {"delta":"…"}
+end
+B -x A: Wi-Fi drops
+G ~> R: tokens keep coming
+B -> A: GET …/stream
+    Last-Event-ID: 41
+A -> R: read after 41
+R --> A: entries 42 …
+A --> B: replay, then live {ok}
+```
+
+Two details make this work. Every token in the buffer has a sequence number, and that number is the SSE `id`, so the client always knows how far it got. And a disconnect does **not** cancel generation: the reply is bounded by `max_tokens` and saved when it finishes, and flaky mobile connections are the common case. Only an explicit Stop cancels, which frees the GPU slot at once.
+
+## 6. Streaming tokens
+
+### SSE or WebSockets?
+
+<Compare left="Server-Sent Events" right="WebSockets">
+<div>
+
+- An ordinary HTTP response with `Content-Type: text/event-stream`: works through proxies, CDNs and HTTP/2 multiplexing.
+- One direction, server to client, which is all a reply needs. The next message is an ordinary `POST`.
+- Built-in resume: each event has an `id`, and a reconnecting `EventSource` sends `Last-Event-ID`.
+- Text only, which is fine for tokens.
+
+</div>
+<div>
+
+- Bidirectional, which suits live voice or collaborative editing.
+- Needs `Upgrade` support at every hop, and long-lived sticky connections that are harder to load-balance and drain.
+- No per-request status codes or headers: auth, errors and resume are your own protocol.
+- More machinery for no gain when the client only listens.
+
+</div>
+</Compare>
+
+SSE is the usual choice for text chat. One catch: the browser's `EventSource` only sends a `GET` without custom headers, so the first request (a `POST` with a body and `Authorization`) uses `fetch` and parses the stream itself. The resume endpoint is a `GET`, so `EventSource` works there.
+
+### The format, byte for byte
+
+An SSE stream is UTF-8 text. Each event is a few `field: value` lines followed by **one blank line**. `data:` carries the payload, `id:` sets the ID the client reports on reconnect, `event:` names the event type (the default is `message`), and a line starting with a colon is a comment the client ignores.
+
+```wire label="The response body" title="The event stream (first and last events)"
+event: start  # A named event: tells the client the new message's ID
+data: {"messageId":"msg_8f2"}  # ^
+  # A blank line ends every event
+id: 1  # The client remembers the last id it received
+data: {"delta":"Without"}  # ^
+
+id: 2
+data: {"delta":" an index"}
+
+: keep-alive  # A comment: ignored by the client, but resets proxy idle timers
+
+id: 3
+data: {"delta":" on the sort key"}  # … and so on, one event per text fragment
+
+event: done  # The last event: why generation stopped, and the token count
+data: {"finishReason":"stop","outputTokens":412}  # ^
+```
+
+### The streaming handler
+
+The handler reads from the reply buffer, not from the model, so the same code serves a first request and a resume. `subscribe` below is a stand-in for reading the buffer (for example a Redis stream per reply): it replays entries after the given sequence number, then follows new ones.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="stream.js"
+import http from 'node:http';
+
+// One SSE event: optional event and id lines, one data line, then a blank line.
+// JSON.stringify never emits a raw newline, so one data line is always enough.
+export function sseFrame({ id, event, data }) {
+  return (event ? `event: ${event}\n` : '') + (id ? `id: ${id}\n` : '') + `data: ${JSON.stringify(data)}\n\n`;
+}
+
+// Stand-in for the reply buffer: replays tokens after afterId, then follows new ones.
+async function* subscribe(messageId, afterId) {
+  const words = ['Without', ' an index', ' on the sort key', ','];
+  for (let i = afterId; i < words.length; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    yield { id: i + 1, delta: words[i] };
+  }
+}
+
+http.createServer(async (req, res) => {
+  const after = Number(req.headers['last-event-id'] ?? 0); // sent by a reconnecting client
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
+  const ping = setInterval(() => res.write(': keep-alive\n\n'), 15_000); // beat idle timeouts
+  let gone = false;
+  res.on('close', () => { gone = true; clearInterval(ping); });
+
+  if (after === 0) res.write(sseFrame({ event: 'start', data: { messageId: 'msg_8f2' } }));
+  let n = after;
+  for await (const { id, delta } of subscribe('msg_8f2', after)) {
+    if (gone) return; // stop writing; generation carries on and the reply is saved
+    res.write(sseFrame({ id, data: { delta } }));
+    n = id;
+  }
+  clearInterval(ping);
+  res.end(sseFrame({ event: 'done', data: { finishReason: 'stop', outputTokens: n } }));
+}).listen(8080);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="stream.py"
+import json, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def sse_frame(data, id=None, event=None) -> bytes:
+    """One SSE event: optional event and id lines, one data line, then a blank line."""
+    head = (f"event: {event}\n" if event else "") + (f"id: {id}\n" if id else "")
+    return (head + f"data: {json.dumps(data, separators=(',', ':'))}\n\n").encode()
+
+def subscribe(message_id, after_id):
+    """Stand-in for the reply buffer: replays tokens after after_id, then follows new ones."""
+    words = ["Without", " an index", " on the sort key", ","]
+    for i in range(after_id, len(words)):
+        time.sleep(0.05)
+        yield i + 1, words[i]
+
+class Chat(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))  # the user's message
+        after = int(self.headers.get("Last-Event-ID", 0))  # sent by a reconnecting client
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()  # HTTP/1.0 here: the body ends when the connection closes
+        try:
+            if after == 0:
+                self.wfile.write(sse_frame({"messageId": "msg_8f2"}, event="start"))
+            n = after
+            for n, delta in subscribe("msg_8f2", after):
+                self.wfile.write(sse_frame({"delta": delta}, id=n))
+            self.wfile.write(sse_frame({"finishReason": "stop", "outputTokens": n}, event="done"))
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # client left: stop writing; generation carries on and the reply is saved
+
+    do_GET = do_POST  # GET …/stream resumes with Last-Event-ID
+
+ThreadingHTTPServer(("", 8080), Chat).serve_forever()
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="stream.go"
+package chat
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+type token struct {
+	ID    int
+	Delta string
+}
+
+// sseFrame writes one event: optional event and id lines, one data line, a blank line.
+func sseFrame(w io.Writer, id int, event string, data any) error {
+	b, err := json.Marshal(data) // JSON never contains a raw newline
+	if err != nil {
+		return err
+	}
+	if event != "" {
+		fmt.Fprintf(w, "event: %s\n", event)
+	}
+	if id > 0 {
+		fmt.Fprintf(w, "id: %d\n", id)
+	}
+	_, err = fmt.Fprintf(w, "data: %s\n\n", b)
+	return err
+}
+
+// subscribe is a stand-in for the reply buffer: it replays tokens after afterID,
+// follows new ones, and closes the channel when the reply is complete.
+func subscribe(messageID string, afterID int) <-chan token {
+	words := []string{"Without", " an index", " on the sort key", ","}
+	ch := make(chan token, len(words))
+	go func() {
+		defer close(ch)
+		for i := afterID; i < len(words); i++ {
+			time.Sleep(50 * time.Millisecond)
+			ch <- token{ID: i + 1, Delta: words[i]}
+		}
+	}()
+	return ch
+}
+
+func StreamReply(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	after, _ := strconv.Atoi(r.Header.Get("Last-Event-ID")) // 0 on a first request
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	if after == 0 {
+		sseFrame(w, 0, "start", map[string]string{"messageId": "msg_8f2"})
+	}
+	flusher.Flush()
+
+	ping := time.NewTicker(15 * time.Second) // beat proxies' idle timeouts
+	defer ping.Stop()
+	tokens := subscribe("msg_8f2", after)
+	n := after
+	for {
+		select {
+		case <-r.Context().Done():
+			return // client left: stop writing; generation carries on and the reply is saved
+		case <-ping.C:
+			fmt.Fprint(w, ": keep-alive\n\n")
+		case t, ok := <-tokens:
+			if !ok {
+				sseFrame(w, 0, "done", map[string]any{"finishReason": "stop", "outputTokens": n})
+				flusher.Flush()
+				return
+			}
+			n = t.ID
+			sseFrame(w, t.ID, "", map[string]string{"delta": t.Delta})
+		}
+		flusher.Flush()
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+Against the Node or Python server, `curl -N -X POST localhost:8080` prints the `start` event, four `id`/`data` events and `done`; adding `-H "Last-Event-ID: 2"` prints only events 3 and 4, then `done`. Three things in that code are easy to get wrong in production:
+
+- **Flush every event.** A proxy or framework that buffers the response turns a smooth stream into a few big bursts. Disable buffering at each hop (`X-Accel-Buffering: no` for nginx) and flush after each write.
+- **Send heartbeats.** Load balancers close connections that are idle for a while (the AWS Application Load Balancer default is 60 seconds). A long tool call or queue wait would trip that; a comment line every 15 seconds keeps the connection alive.
+- **Never block generation on a slow reader.** Tokens go into the buffer at model speed whatever the client does; a slow phone only reads further behind.
+
+## 7. Fitting the conversation into the context window
+
+A model sees a fixed number of tokens at once, its **context window**, which must hold the system prompt, the conversation so far, the new message **and** room for the reply. Long conversations overflow it. The standard answer: keep the newest turns verbatim and condense older ones into a running summary.
+
+```text title="Token budget for one request (illustrative)"
+Context window                     8,000
+− reply reserve (max_tokens)       1,000
+− system prompt                      500
+− summary of older turns             300
+− the new message                    200
+= room for verbatim history        6,000
+```
+
+The subtle part is **where to cut**. The naive approach drops just enough of the oldest turns to fit, on every message. But a **prefix cache** (section 8) reuses work only up to the first token that differs from what it saw last time, so shifting the start of the history by one turn per message forces the whole history to be recomputed every time. Instead, when history overflows, cut **deep**, to about 60% of the budget, and fold the dropped turns into the summary. The prompt then keeps the same prefix for the next several messages.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="context.js"
+// Every stored turn carries its token count, measured once with the model's tokenizer.
+// turns: oldest first, [{ id, tokens }]. The summary covers everything before turns[0].
+export function fitHistory({ window, maxOutput, system, summary, next, turns, low = 0.6 }) {
+  const budget = window - maxOutput - system - summary - next; // room left for history
+  if (budget <= 0) return { error: 'message too long for this model' };
+  let total = turns.reduce((sum, t) => sum + t.tokens, 0);
+  let cut = 0;
+  if (total > budget) {
+    // Cut deep, to low × budget rather than just under it: the prompt then starts with the
+    // same tokens for the next few messages, so the replica's prefix cache keeps hitting.
+    while (cut < turns.length && total > budget * low) total -= turns[cut++].tokens;
+  }
+  return { keep: turns.slice(cut).map((t) => t.id), summarise: turns.slice(0, cut).map((t) => t.id), historyTokens: total };
+}
+
+const turns = [1200, 900, 1500, 800, 1100, 1300].map((tokens, i) => ({ id: i + 1, tokens }));
+fitHistory({ window: 8000, maxOutput: 1000, system: 500, summary: 300, next: 200, turns });
+// { keep: [ 4, 5, 6 ], summarise: [ 1, 2, 3 ], historyTokens: 3200 }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="context.py"
+def fit_history(window, max_output, system, summary, next, turns, low=0.6):
+    """turns: oldest first, [(id, tokens)]. The summary covers everything before turns[0]."""
+    budget = window - max_output - system - summary - next  # room left for history
+    if budget <= 0:
+        raise ValueError("message too long for this model")
+    total = sum(tokens for _, tokens in turns)
+    cut = 0
+    if total > budget:
+        # Cut deep, to low × budget: the prompt keeps the same prefix for the next few messages.
+        while cut < len(turns) and total > budget * low:
+            total -= turns[cut][1]
+            cut += 1
+    keep = [i for i, _ in turns[cut:]]
+    summarise = [i for i, _ in turns[:cut]]
+    return keep, summarise, total
+
+turns = list(enumerate([1200, 900, 1500, 800, 1100, 1300], start=1))
+fit_history(8000, 1000, 500, 300, 200, turns)
+# ([4, 5, 6], [1, 2, 3], 3200)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="context.go"
+package chat
+
+import "errors"
+
+type Turn struct {
+	ID     int
+	Tokens int
+}
+
+type Limits struct {
+	Window, MaxOutput, System, Summary, Next int
+}
+
+// FitHistory keeps the newest turns that fit and returns the older ones for the summariser.
+// turns are oldest first; the summary covers everything before turns[0].
+func FitHistory(l Limits, turns []Turn, low float64) (keep, summarise []Turn, err error) {
+	budget := l.Window - l.MaxOutput - l.System - l.Summary - l.Next // room left for history
+	if budget <= 0 {
+		return nil, nil, errors.New("message too long for this model")
+	}
+	total := 0
+	for _, t := range turns {
+		total += t.Tokens
+	}
+	cut := 0
+	if total > budget {
+		// Cut deep, to low × budget: the prompt keeps the same prefix for the next few messages.
+		for cut < len(turns) && float64(total) > float64(budget)*low {
+			total -= turns[cut].Tokens
+			cut++
+		}
+	}
+	return turns[cut:], turns[:cut], nil
+}
+```
+
+</Tab>
+</Tabs>
+
+In the example, six turns total 6,800 tokens against a budget of 6,000. The naive cut drops only turn 1; the deep cut drops turns 1 to 3 and keeps 3,200 tokens, so the next message (say 900 more tokens) fits with the prefix unchanged.
+
+The dropped turns go to a background job that updates `summary` and `summary_upto` with a cheap model, off the reply path. Until it finishes, the request uses the old summary; the price is one turn of slightly thinner memory. Two refinements: treat a tool call and its result as one turn, because a model shown a result without the call that produced it gets confused; and if a single message cannot fit at all, answer `413` before spending any GPU time.
+
+## 8. Deep dives
+
+### Prefill, decode and continuous batching
+
+Generating a reply has two phases with very different costs:
+
+- **Prefill** reads the whole prompt in one pass, computing the KV cache for every prompt token in parallel. It is compute-bound and decides the time to first token.
+- **Decode** produces one token per step, and each step has to read all the model's weights from GPU memory. It is limited by memory bandwidth, so a GPU decoding one conversation is mostly idle arithmetic. Decoding 50 conversations in the same step costs not much more than decoding one.
+
+So the GPU must always be decoding a **batch**, and the question is how to form it.
+
+<Compare left="Static batching" right="Continuous batching">
+<div>
+
+- Collect N requests, run them together until **all** have finished.
+- A 20-token answer waits for a 2,000-token answer in the same batch; its slot sits idle.
+- New requests wait for the whole batch to drain: time to first token suffers.
+
+</div>
+<div>
+
+- The scheduler works **per decode step**: finished sequences leave and waiting ones join at any step.
+- No slot idles while there is work; throughput rises sharply under real, mixed-length traffic.
+- This iteration-level scheduling was introduced by the Orca paper and is standard in serving engines such as vLLM.
+
+</div>
+</Compare>
+
+Continuous batching makes memory the limit, as the estimates showed. **Paged KV cache** (PagedAttention, from the vLLM paper) stores each sequence's cache in fixed-size blocks, the way an operating system pages memory, instead of reserving space for the maximum length up front. Less memory is wasted, so more conversations fit in a batch. A long prompt is also prefilled in chunks interleaved with decode steps, so one user pasting a long document does not freeze everyone else's stream.
+
+### Prefix caching and prefix-aware routing
+
+Every message in a conversation repeats everything before it: the system prompt, the summary, the earlier turns. If the replica still holds the KV cache for that prefix, it only has to prefill the **new** tokens. For a 3,000-token prompt where 2,800 tokens are a cached prefix, prefill does roughly a fifteenth of the work.
+
+That only helps if the next message lands on the replica that holds the cache. The generation service routes by conversation: a consistent hash of the conversation ID picks a preferred replica, and the request goes elsewhere only when that replica is overloaded. A miss is always safe (the new replica prefills from scratch), which is why the cache can be evicted freely under memory pressure. Section 7's deep cut exists to make these hits possible.
+
+```timeline title="Time to first token: an illustrative budget" unit="ms"
+Auth + quota | 0-10 cpu
+Load history | 10-35 io "25"
+Queue for a batch slot | 35-235 wait "200: varies the most"
+Prefill (cache miss) | 235-535 cpu "3,000 tokens"
+Prefill (prefix cached) | 235-265 ok "200"
+First token to browser | 535-575 send "40"
+mark 1000 "1 s target" {warn}
+```
+
+Everything before the queue takes a few tens of milliseconds. The queue and the prefill are where the budget goes, and exactly what batching, prefix caching and admission control attack.
+
+### Tool calls
+
+When the model wants a tool, it emits a structured tool call instead of text. The generation service pauses the sequence, runs the tool in a sandbox with a timeout (a network-isolated container for code, a search backend for search), appends the result as a `tool` message, and resumes generation, which is one more prefill of the tool output. Meanwhile the stream carries an event such as `event: tool` so the interface can show "Searching…". Cap the number of tool rounds per reply so a confused model cannot loop forever on your GPUs.
+
+### Overload and fairness
+
+Demand for GPUs is spiky and capacity takes minutes to add (a 70B model's weights are 140 GB that a new replica must load), so overload is normal and needs a plan:
+
+- **Quotas per tier**, counted in tokens rather than messages, because one long message can cost as much as fifty short ones. The [LLM platform case](/system-design/cases/llm-platform/) covers token-based rate limiting in depth.
+- **A priority queue** in front of the replicas: paid requests ahead of free ones.
+- **Admission control**: estimate the queue wait from depth and throughput, and if it exceeds a few seconds, answer `503` straight away with a friendly "at capacity" message. Holding the request for 60 seconds and then timing out is worse for the user and wastes a connection.
+- **Degrade, then shed**: route free-tier traffic to a smaller, cheaper model before rejecting it.
+
+## 9. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Client connection drops mid-reply | User sees a frozen answer | Generation continues into the buffer; client resumes with `Last-Event-ID` |
+| GPU replica dies mid-reply | Token stream stops | Re-queue on another replica with the prompt **plus the partial reply** as context, so it continues; otherwise send `event: error` and mark the message `failed` |
+| A proxy buffers the response | Tokens arrive in large bursts | Disable buffering at each hop, flush per event |
+| Long tool call or queue wait | Idle connection closed by a load balancer | Comment heartbeats every 15 seconds |
+| Demand spike | Queue grows, time to first token explodes | Admission control, priority by tier, smaller model for free tier, scale on queue depth |
+| Reply buffer node lost | In-flight replies cannot be resumed | Replicated Redis; the client falls back to reading the saved message when it completes |
+| Very long conversation | Prompt exceeds the context window | Summarise and cut deep (section 7); `413` for a single oversized message |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start from the GPU, not the database: "Every reply costs seconds of GPU time, so the design is about keeping GPUs full and users unblocked." Size open streams and replicas from tokens per second, then explain why decode is memory-bound and why continuous batching and the KV cache follow. Interviewers listen for SSE with resumable IDs, generation decoupled from the HTTP connection, a token budget for the context window, and an overload plan that rejects early instead of timing out.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A user's Wi-Fi drops halfway through a long answer. Which design shows them the full answer when they reconnect, without generating it twice?" options={["Cancel generation when the connection closes; the user presses Regenerate", "Generation writes numbered tokens to a per-reply buffer; the client reconnects with Last-Event-ID and the server replays from there", "Use WebSockets, which do not disconnect", "Send nothing until the whole reply is ready"]} answer={1}>
+
+The reply lives in the buffer, not in the connection, and every token's sequence number doubles as its SSE `id`. A reconnecting client reports the last `id` it saw, and any API server can replay the rest and continue live. Cancelling on disconnect wastes the GPU work already done; WebSockets drop too; waiting for the whole reply throws away the main benefit of streaming.
+
+</MCQ>
+
+<MCQ q="When history overflows the context budget, why cut down to about 60% of the budget rather than just under it?" options={["The model answers more accurately with less history", "The prompt then starts with the same tokens for the next several messages, so the replica's prefix cache keeps hitting", "It reduces the database storage per conversation", "It makes the summary unnecessary"]} answer={1}>
+
+A prefix cache only helps when the prompt begins with exactly the tokens it has already processed. Trimming a little on every message changes the beginning of the prompt every time and turns every request into a full prefill. Cutting deep, rarely, keeps the prefix stable for several turns.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="From &quot;100 million daily users, 10 messages each, 500 output tokens per reply&quot;, how many streams are open at once and how many replicas do you need?">
+
+1 billion messages a day is about 12,000 per second. At 50 tokens per second, a 500-token reply streams for 10 seconds, so about 120,000 streams are open on average (230,000 at a 2× peak). 5.8 million output tokens per second at an assumed 2,000 tokens per second per replica is about 2,900 replicas on average, double that at peak.
+
+</Question>
+
+<Question q="Why does the KV cache, rather than arithmetic, usually limit how many conversations a replica can serve at once?">
+
+Decode reads the weights once per step regardless of batch size, so adding conversations to a batch is nearly free in compute. But each conversation pins its KV cache in GPU memory: about 320 KB per token for a 70B-class model, so 1.3 GB at 4,000 tokens. Once memory is full, the batch cannot grow.
+
+</Question>
+
+<Question q="The model crashes after the server has sent 200 and forty tokens. What does the client receive?">
+
+The status code cannot change any more, so the server sends an error event in the stream (for example `event: error` with a code) and marks the message as failed, or re-queues the generation on another replica with the partial reply as extra context so it continues. The client must handle error events, not just HTTP errors.
+
+</Question>
+
+<Question q="Why can the browser's EventSource not be used to send a message, and what do clients do instead?">
+
+EventSource only issues a GET and cannot set custom headers such as Authorization, while sending a message needs a POST with a JSON body. Clients call fetch and parse the event stream from the response body themselves. The resume endpoint is a GET, so EventSource can be used for that.
+
+</Question>
+
+<Question q="Why route a conversation's next message to the same replica, and what happens if that replica is gone?">
+
+That replica may still hold the KV cache for the conversation's prefix, so it only prefills the new tokens: a much shorter time to first token and less GPU work. If it is gone or overloaded, any other replica serves the request by prefilling from scratch. The cache is an optimisation, never a dependency.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Size the system in tokens per second: they give you GPUs, open streams and cost.
+- Stream with SSE; number every event so a client can resume with `Last-Event-ID`.
+- Decouple generation from the connection: tokens go into a buffer, disconnects do not cancel, Stop does.
+- Prefill is compute-bound, decode is memory-bound; continuous batching keeps the GPU full, and the KV cache limits the batch.
+- Fit history to a token budget, cut deep and summarise, so the prompt prefix stays cacheable.
+- Under overload, prioritise and reject early; never let requests time out in a queue.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [HTML Standard: Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html): the event stream format, `id`, `retry` and `Last-Event-ID`.
+- [MDN: Using server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events): the browser side, with examples.
+- [Orca: A Distributed Serving System for Transformer-Based Generative Models (OSDI 2022)](https://www.usenix.org/conference/osdi22/presentation/yu): iteration-level scheduling, the idea behind continuous batching.
+- [Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180): the vLLM paper on paging the KV cache.
+- [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/): an append-only log with IDs, a good fit for a resumable reply buffer.
+
+</Reading>

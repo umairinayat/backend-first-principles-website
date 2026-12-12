@@ -1,0 +1,581 @@
+---
+title: "Object Storage (Amazon S3)"
+kind: case
+number: 43
+level: hard
+module: cases-hard
+summary: "Keep a hundred billion objects safe on disks that fail every week: erasure coding versus replication, placement across zones, a strongly consistent metadata tier, multipart uploads, repair and garbage collection."
+---
+
+Object storage has the simplest API in this course, PUT a blob under a key and GET it back, on top of one of the hardest promises: **never lose a byte**, on hardware where disks die every week and whole data centres sometimes go dark. Underneath sit two separate systems. A metadata tier knows which objects exist and where their bytes live; it must be strongly consistent and must list keys in order. A data tier holds the bytes on many thousands of disks, encoded so that losing several of those disks at once loses nothing. Most of the interesting decisions sit where the two meet.
+
+<Outcomes>
+
+- Size the system from object count and size to raw capacity, drives, failures per week and metadata volume.
+- Compare replication and erasure coding on overhead, durability, repair traffic and read latency.
+- Place fragments across failure domains so that losing a whole zone loses no data.
+- Design a metadata tier that gives strong read-after-write consistency and ordered listing.
+- Handle multipart uploads, orphaned fragments and garbage collection.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Buckets; `PUT`, `GET`, `HEAD`, `DELETE` objects by key; `GET` with a byte `Range`.
+- List keys by prefix, in order, with a delimiter that groups "folders".
+- Multipart upload for large objects; optional versioning.
+- Access control per bucket and per key; pre-signed URLs that grant temporary access.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Durability** of 99.999999999% (eleven nines) per object per year, as a design target.
+- **Availability** of 99.99% for reads, even with a whole availability zone down.
+- **Strong read-after-write consistency**: after a `200` on PUT, every GET and LIST sees the new object.
+- Effectively unlimited objects and bytes, at a low cost per gigabyte.
+
+</div>
+</Columns>
+
+Out of scope: storage classes and archival tiers, cross-region replication, event notifications, querying inside objects, and the identity system that issues the keys we check.
+
+## 2. Estimates
+
+Two assumptions: **100 billion objects averaging 1 MB**, and **100,000 requests per second on average, 80% of them reads**. Drives are 20 TB and we fill them to 75%. A 1% annual drive failure rate is also an assumption, of the right order for large fleets.
+
+```text title="Back of the envelope"
+Logical data   100 B objects × 1 MB                       = 100 PB
+Raw capacity   3× replication                             = 300 PB  → 20,000 drives
+               erasure coding 8 data + 4 parity (1.5×)     = 150 PB  → 10,000 drives
+Failures       10,000 drives × 1% a year                  ≈ 100 a year: about 2 every week
+Repair         a dead drive held 15 TB of fragments
+               replication: copy 15 TB from survivors
+               RS(8,4): read 8 fragments per lost one     = 120 TB read to rebuild one drive
+Metadata       100 B objects × ~500 bytes                 = 50 TB, 150 TB with 3 replicas
+Requests       peak ×3 = 300,000 /s; 240,000 reads /s
+Egress         80,000 reads /s × 1 MB (if reads are whole) ≈ 80 GB/s ≈ 640 Gbit/s on average
+```
+
+Three conclusions shape everything else:
+
+1. **Erasure coding pays for itself.** Halving raw capacity at this size saves 150 PB, about ten thousand drives. Replication cannot be the main storage format.
+2. **Failure is routine.** Two dead drives a week, every week, means repair is a permanent background workload, not an incident. Its network traffic (120 TB per drive with erasure coding) must be budgeted.
+3. **Metadata is its own big system.** 50 TB of small, hot, constantly updated rows is far too much for one machine and must be partitioned, with every partition strongly consistent.
+
+## 3. API
+
+The API is HTTP, with the bucket in the host name and the key as the path. An upload carries an end-to-end checksum so corruption anywhere between the client's memory and our disks is caught before the object becomes visible:
+
+```wire http label="PUT https://photos.store.example/2026/cat.jpg" dir="client → front end" title="Uploading an object"
+PUT /2026/cat.jpg HTTP/1.1  # The key is the path; slashes are just characters
+Host: photos.store.example  # The bucket is in the host name
+Authorization: Signature keyId="ak_7Q…",sig="9f2c…"  # Request signed with the caller's secret key
+Content-Type: image/jpeg  # Stored and returned with the object
+Content-Length: 2097152  # ^
+X-Content-SHA256: 3a7bd3e2360a3d29eea436fcfb7e44c735d117c4…  # Checked before commit: no silent corruption
+If-None-Match: *  # Create only: 412 if the key already exists
+  # Empty line: headers end
+<2,097,152 bytes of JPEG>  # Exactly 2 MiB, not shown
+```
+
+Reads support ranges, so large downloads can resume and run in parallel. Here the client asked for the first MiB with `Range: bytes=0-1048575`:
+
+```wire http label="GET https://photos.store.example/2026/cat.jpg" dir="front end → client" title="206 Partial Content: one MiB of a two-MiB object"
+HTTP/1.1 206 Partial Content  # Only the requested range
+Content-Range: bytes 0-1048575/2097152  # Which bytes, out of how many
+Content-Length: 1048576  # ^
+ETag: "9b2cf535f27731c974343645a3985328"  # Same ETag as the whole object: ranges can be stitched safely
+Accept-Ranges: bytes  # Ranges are supported
+  # Empty line: headers end
+<1,048,576 bytes>  # Exactly 1 MiB
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `PUT /{key}` | Upload an object, up to 5 GiB in one request | `200` with `ETag` | `400` checksum mismatch, `403`, `412` precondition failed, `503` slow down |
+| `GET /{key}` | Download, optionally a `Range` | `200`, `206` | `304` not modified, `404`, `416` range not satisfiable |
+| `HEAD /{key}` | Size, type, ETag, without the body | `200` | `404` |
+| `DELETE /{key}` | Delete; in a versioned bucket, add a delete marker | `204` | `403` |
+| `GET /?prefix=&delimiter=/&start-after=` | List keys in order, up to 1,000 per page | `200` | `403` |
+| `POST /{key}?uploads` | Start a multipart upload | `200` with `uploadId` | `403` |
+| `PUT /{key}?partNumber=&uploadId=` | Upload one part (5 MiB to 5 GiB; the last may be smaller) | `200` with the part's `ETag` | `404` unknown upload |
+| `POST /{key}?uploadId=` | Complete: the ordered list of part numbers and ETags | `200` | `400` missing or mismatched part |
+
+The size limits match the ones S3 documents (5 GB per single PUT, parts of 5 MiB to 5 GiB, at most 10,000 parts). `503 Slow Down` is a deliberate signal: the client should back off while the metadata tier splits a hot range.
+
+A **pre-signed URL** carries its permission in the query string: a key ID, an expiry and an HMAC over the method, path and expiry made with the owner's secret. The front end recomputes it and checks the clock, so a browser can upload straight to storage without holding a credential.
+
+## 4. Data model
+
+The metadata tier is a sorted, range-partitioned, strongly consistent key-value store. Shown as SQL, its core tables are:
+
+```sql title="metadata.sql"
+CREATE TABLE buckets (
+  bucket      text   PRIMARY KEY,        -- globally unique name
+  owner_id    bigint NOT NULL,
+  versioning  text   NOT NULL DEFAULT 'off' CHECK (versioning IN ('off','enabled','suspended'))
+);
+
+-- One row per object version. Primary-key order IS listing order.
+CREATE TABLE objects (
+  bucket           text    NOT NULL,
+  key              text    NOT NULL,      -- up to 1,024 bytes of UTF-8
+  version_id       bigint  NOT NULL,      -- 2^63 − commit time in µs: the newest version sorts first
+  is_delete_marker boolean NOT NULL DEFAULT false,
+  size             bigint  NOT NULL,
+  etag             text    NOT NULL,
+  content_type     text,
+  created_at       timestamptz NOT NULL,
+  placement        jsonb   NOT NULL,      -- stripes → [{node, extent, offset, length, crc32c} × 12]
+  PRIMARY KEY (bucket, key, version_id)
+);
+
+-- Multipart uploads in progress. Parts are stored like objects but stay invisible.
+CREATE TABLE uploads (
+  upload_id   text PRIMARY KEY,
+  bucket      text NOT NULL,
+  key         text NOT NULL,
+  started_at  timestamptz NOT NULL
+);
+CREATE TABLE parts (
+  upload_id   text   NOT NULL REFERENCES uploads,
+  part_number int    NOT NULL CHECK (part_number BETWEEN 1 AND 10000),
+  size        bigint NOT NULL,
+  etag        text   NOT NULL,
+  placement   jsonb  NOT NULL,
+  PRIMARY KEY (upload_id, part_number)  -- re-uploading a part replaces it
+);
+
+-- Bytes no metadata points to any more. Reclaimed after a grace period.
+CREATE TABLE gc_queue (placement jsonb NOT NULL, due_at timestamptz NOT NULL);
+```
+
+Why these keys:
+
+- **Range partitioning on `(bucket, key)`.** LIST is a range scan in key order. Hash partitioning would spread one prefix across every shard and turn each listing into a scatter-gather. Ranges split when they grow too big or too hot, and merge when they cool.
+- **Inverted version IDs.** Storing `2^63 − time` puts the newest version of a key first, so "the current version" is the first row of a tiny range scan.
+- **Placement inside the row.** One metadata read tells the front end exactly which disks hold which fragments, so a GET needs no further lookups.
+
+Listing with a prefix is a bounded range scan. For the prefix `photos/2026/`, the upper bound is the same string with its last character incremented (`/` becomes `0`):
+
+```sql title="GET /?prefix=photos/2026/&start-after=photos/2026/cat.jpg"
+SELECT key, size, etag, created_at
+FROM (
+  SELECT DISTINCT ON (key) key, size, etag, created_at, is_delete_marker
+  FROM objects
+  WHERE bucket = 'photos'
+    AND key >= 'photos/2026/' AND key < 'photos/20260'   -- the prefix, as a range
+    AND key > 'photos/2026/cat.jpg'                       -- the previous page's last key
+  ORDER BY key, version_id                                -- newest version of each key first
+) latest
+WHERE NOT is_delete_marker
+ORDER BY key
+LIMIT 1000;
+```
+
+With `delimiter=/`, the front end collapses keys such as `photos/2026/dec/a.jpg` and `photos/2026/dec/b.jpg` into one "common prefix" `photos/2026/dec/`, which is how folders appear in a store that has none.
+
+On the **data nodes**, fragments are not files. Each disk holds large append-only **extent** files, and a fragment is a `(extent, offset, length)` range inside one. A billion tiny files would exhaust inodes and cost several disk seeks per read; appending to a few big files costs one seek. This is the idea behind Facebook's Haystack design.
+
+## 5. Architecture
+
+```arch title="Object storage: front ends, a metadata tier and a sea of disks"
+direction down
+c: Client [browser] (SDK, CLI, browser)
+lb: Load balancer [lb] (TLS)
+fe: Front end × N [server] (auth, encode, decode)
+meta: Metadata + placement [db] (range shards, Raft)
+group dn "Data nodes in three zones" [disk] {
+  a: Zone a [disk] (4 of 12)
+  b: Zone b [disk] (4 of 12)
+  z: Zone c [disk] (4 of 12)
+}
+bg: Repair, scrub, GC [worker] (background)
+c => lb: HTTPS
+lb -> fe {main}
+fe -> meta: lookup, commit
+fe -> a, b, z: fragments
+bg -> a, b, z: verify, rebuild
+bg -> meta: garbage
+```
+
+Front ends are stateless: they authenticate, encode, decode and stream bytes. Each metadata shard replicates its key range with a consensus protocol such as Raft, so it survives losing a replica and never answers with stale data. Data nodes only append fragments to extents, serve byte ranges and report disk health. Background workers rebuild lost fragments, re-read cold data to catch silent corruption, and reclaim space nothing points to.
+
+Press Play to watch a PUT, then a GET while a whole zone is down:
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",70,190,"client"],["fe","API front end",260,190,"lb"],["meta","Metadata service",470,60,"db"],["pl","Placement service",470,320,"svc"],["d1","Data nodes AZ-a",700,90,"db"],["d2","Data nodes AZ-b",700,200,"db"],["d3","Data nodes AZ-c",700,310,"db"]],"scenarios":[{"name":"PUT","steps":[["c","fe","PUT photos/cat.jpg","Authenticate and authorise (bucket policy, IAM)."],["fe","pl","where to store?","Choose healthy nodes spread across failure domains."],["fe","d1","fragments 1–4","Erasure-code into e.g. 8 data + 4 parity fragments; any 8 rebuild the object."],["fe","d2","fragments 5–8",""],["fe","d3","fragments 9–12",""],["fe","meta","commit key → locations","Only after enough fragments are durable is the key visible, giving read-after-write consistency."],["fe","c","200 ETag","","ok"]]},{"name":"GET with a failed AZ","steps":[["!","d2","down","An entire availability zone is offline."],["c","fe","GET photos/cat.jpg",""],["fe","meta","locations",""],["fe","d1","read fragments",""],["fe","d3","read fragments","Enough fragments remain to reconstruct the object."],["fe","c","object","Background repair re-creates lost fragments elsewhere.","ok"]]}]}} />
+
+### A PUT, step by step
+
+```sequence title="PUT: the bytes first, the metadata commit last"
+C: Client [browser]
+F: Front end [server]
+D: Data nodes [disk]
+M: Metadata [db]
+C -> F: PUT /2026/cat.jpg
+note over F: Auth, verify SHA-256, encode 8 + 4
+F -> M: placement for a new stripe
+M --> F: 12 disks in 3 zones
+par 12 fragment writes
+F -> D: fragment + CRC
+D --> F: on disk {ok}
+end
+F -> M: commit version
+M --> F: committed {ok}
+F --> C: 200 OK, ETag {ok}
+```
+
+The order is the whole consistency story. Fragments are written and acknowledged **before** the metadata commit, and the commit is a single transaction on the shard that owns the key. Until it happens the object does not exist for anyone; from the moment it happens, every GET and LIST reads the new row from the shard leader. That is strong read-after-write consistency, and it costs no more than reading metadata from the leader. If the front end dies halfway, the fragments are orphans: nothing points to them, and the garbage collector reclaims them later.
+
+## 6. Replication or erasure coding
+
+<Compare left="3× replication" right="Erasure coding, RS(8,4)">
+<div>
+
+- Three full copies: **3.0×** raw bytes, survives losing any 2.
+- A read touches one disk. Small objects are cheap.
+- Repair copies the lost data once from a surviving replica.
+- Simple, and fast to write.
+
+</div>
+<div>
+
+- Split into 8 data fragments, add 4 parity fragments: **1.5×** raw bytes, survives losing any 4.
+- A read touches 8 disks, so small objects pay 8 seeks and tail latency grows.
+- Repair reads 8 fragments to rebuild each lost one: **8× the repair traffic**.
+- Encoding costs CPU on every write.
+
+</div>
+</Compare>
+
+Half the bytes and better fault tolerance win at this scale, so large objects are erasure-coded. The idea fits in a few lines with the simplest erasure code: **XOR parity**. Split the data into `k` shards and add one shard that is the XOR of all of them. If any single shard is lost, the XOR of the survivors is exactly the missing one. Each fragment also carries a checksum, so a fragment that silently rotted counts as lost instead of poisoning the result.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="xor-parity.js"
+import { crc32 } from 'node:zlib';
+
+// Split data into k equal shards and add one XOR parity shard. Any ONE of the k + 1 may be lost.
+export function encode(data, k) {
+  const size = Math.ceil(data.length / k);
+  const shards = [];
+  for (let i = 0; i < k; i++) {
+    const s = Buffer.alloc(size);                         // zero-padded at the end
+    data.copy(s, 0, Math.min(i * size, data.length), Math.min((i + 1) * size, data.length));
+    shards.push(s);
+  }
+  const parity = Buffer.alloc(size);
+  for (const s of shards) for (let j = 0; j < size; j++) parity[j] ^= s[j];
+  return [...shards, parity].map((bytes) => ({ bytes, crc: crc32(bytes) }));
+}
+
+// fragments: k + 1 entries, in order. Lost ones are null; corrupt ones fail their checksum.
+export function decode(fragments, length) {
+  const good = fragments.map((f) => (f && crc32(f.bytes) === f.crc ? f.bytes : null));
+  const missing = good.flatMap((b, i) => (b ? [] : [i]));
+  if (missing.length > 1) throw new Error(`lost ${missing.length} fragments, can rebuild only 1`);
+  if (missing.length === 1) {
+    const rebuilt = Buffer.alloc(good.find(Boolean).length);
+    for (const b of good) if (b) for (let j = 0; j < b.length; j++) rebuilt[j] ^= b[j];
+    good[missing[0]] = rebuilt;                           // XOR of the survivors = the lost shard
+  }
+  return Buffer.concat(good.slice(0, -1)).subarray(0, length);   // drop parity and padding
+}
+
+const data = Buffer.from('The quick brown fox jumps over the lazy dog');   // 43 bytes
+const frags = encode(data, 4);         // 5 fragments of 11 bytes: 1.25× the original
+frags[2] = null;                       // a disk died
+decode(frags, 43).toString();          // 'The quick brown fox jumps over the lazy dog'
+frags[0].bytes[3] ^= 0xff;             // ...and another fragment rots silently
+decode(frags, 43);                     // Error: lost 2 fragments, can rebuild only 1
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="xor_parity.py"
+import zlib
+
+def encode(data: bytes, k: int) -> list[dict]:
+    """Split data into k equal shards plus one XOR parity shard. Any ONE may be lost."""
+    size = -(-len(data) // k)                                  # ceiling division
+    shards = [data[i * size:(i + 1) * size].ljust(size, b"\0") for i in range(k)]
+    parity = bytearray(size)
+    for s in shards:
+        for j, b in enumerate(s):
+            parity[j] ^= b
+    return [{"bytes": bytearray(b), "crc": zlib.crc32(b)} for b in shards + [bytes(parity)]]
+
+def decode(fragments: list, length: int) -> bytes:
+    """Lost fragments are None; corrupt ones fail their checksum."""
+    good = [f["bytes"] if f and zlib.crc32(f["bytes"]) == f["crc"] else None for f in fragments]
+    missing = [i for i, b in enumerate(good) if b is None]
+    if len(missing) > 1:
+        raise ValueError(f"lost {len(missing)} fragments, can rebuild only 1")
+    if missing:
+        rebuilt = bytearray(len(next(b for b in good if b is not None)))
+        for b in good:
+            if b is not None:
+                for j, x in enumerate(b):
+                    rebuilt[j] ^= x                            # XOR of the survivors = the lost shard
+        good[missing[0]] = rebuilt
+    return bytes(b"".join(good[:-1])[:length])                 # drop parity and padding
+
+data = b"The quick brown fox jumps over the lazy dog"   # 43 bytes
+frags = encode(data, 4)          # 5 fragments of 11 bytes: 1.25x the original
+frags[2] = None                  # a disk died
+decode(frags, 43)                # b'The quick brown fox jumps over the lazy dog'
+frags[0]["bytes"][3] ^= 0xFF     # ...and another fragment rots silently
+decode(frags, 43)                # ValueError: lost 2 fragments, can rebuild only 1
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="xorparity.go"
+package ec
+
+import (
+	"bytes"
+	"fmt"
+	"hash/crc32"
+)
+
+type Fragment struct {
+	Bytes []byte
+	CRC   uint32
+}
+
+// Encode splits data into k equal shards plus one XOR parity shard. Any ONE may be lost.
+func Encode(data []byte, k int) []*Fragment {
+	size := (len(data) + k - 1) / k
+	frags := make([]*Fragment, 0, k+1)
+	parity := make([]byte, size)
+	for i := 0; i < k; i++ {
+		s := make([]byte, size) // zero-padded at the end
+		copy(s, data[min(i*size, len(data)):min((i+1)*size, len(data))])
+		for j := range s {
+			parity[j] ^= s[j]
+		}
+		frags = append(frags, &Fragment{s, crc32.ChecksumIEEE(s)})
+	}
+	return append(frags, &Fragment{parity, crc32.ChecksumIEEE(parity)})
+}
+
+// Decode rebuilds the data. Lost fragments are nil; corrupt ones fail their checksum.
+func Decode(frags []*Fragment, length int) ([]byte, error) {
+	good := make([][]byte, len(frags))
+	var missing []int
+	for i, f := range frags {
+		if f != nil && crc32.ChecksumIEEE(f.Bytes) == f.CRC {
+			good[i] = f.Bytes
+		} else {
+			missing = append(missing, i)
+		}
+	}
+	if len(missing) > 1 {
+		return nil, fmt.Errorf("lost %d fragments, can rebuild only 1", len(missing))
+	}
+	if len(missing) == 1 {
+		var rebuilt []byte
+		for _, b := range good {
+			if b == nil {
+				continue
+			}
+			if rebuilt == nil {
+				rebuilt = make([]byte, len(b))
+			}
+			for j := range b {
+				rebuilt[j] ^= b[j] // XOR of the survivors = the lost shard
+			}
+		}
+		good[missing[0]] = rebuilt
+	}
+	return bytes.Join(good[:len(good)-1], nil)[:length], nil // drop parity and padding
+}
+```
+
+</Tab>
+</Tabs>
+
+XOR parity survives one loss. **Reed-Solomon** codes generalise it: `m` parity fragments, computed with arithmetic in the finite field GF(2⁸) instead of plain XOR, let you rebuild from **any** `k` of the `k + m` fragments. The shape of the code stays the same (split, add parity, checksum each fragment, rebuild from survivors). Nobody writes that arithmetic by hand in production; use a tested library such as Intel's ISA-L or `klauspost/reedsolomon` in Go. These codes are also **systematic**: the 8 data fragments are the original bytes, so a healthy read just concatenates them and only a degraded read pays for decoding.
+
+### How many nines?
+
+A simple model shows why the scheme matters. Assume drives fail independently at 1% a year and a lost fragment is rebuilt within 24 hours. A stripe of `n` fragments that tolerates `m` losses is lost only if `m` more of its drives fail while the first is being repaired:
+
+```text title="A simplified durability model (independent failures only)"
+q = chance a given drive fails within the 24 h repair window = 0.01 × 24 ÷ 8,760 ≈ 2.7 × 10⁻⁵
+P(lose a stripe in a year) ≈ n × 0.01 × C(n − 1, m) × q^m
+
+Scheme            Raw bytes   Survives   P(loss) per year   Nines
+3× replication    3.0×        2 losses   2.3 × 10⁻¹¹        10.6
+XOR, 4 + 1        1.25×       1 loss     5.5 × 10⁻⁶          5.3
+RS(6,3)           1.5×        3 losses   1.0 × 10⁻¹³        13.0
+RS(8,4)           1.5×        4 losses   2.2 × 10⁻¹⁷        16.7
+```
+
+Do not quote those nines as real. The model assumes independent failures, and real data loss comes from failures that are **not**: a rack loses power, a batch of drives shares a firmware bug, a release corrupts writes, an operator deletes the wrong thing. Its lesson is that faster repair (a smaller `q`) and more parity both help enormously; the rest of durability is fighting correlation with failure-domain placement, end-to-end checksums, scrubbing and slow rollouts.
+
+## 7. Deep dives
+
+### Placement and repair
+
+Placement chooses 12 disks for a stripe under strict rules: no two fragments on the same disk, server or rack, and at most 4 per zone. Losing an entire zone then removes 4 fragments from every stripe, and the 8 that remain can still rebuild every object. Notice the margin, though: during a zone outage every stripe has **zero** spare fragments, so one more disk failure makes data unavailable until the zone returns. That is why repair priority follows remaining margin: stripes that have lost the most fragments are rebuilt first, and stripes missing one fragment can wait.
+
+Repair traffic is the hidden cost of erasure coding: rebuilding one 15 TB drive reads 120 TB across the network. Two common answers:
+
+- **Spread the rebuild.** The lost fragments belong to thousands of different stripes, so hundreds of machines each rebuild a small part in parallel; a drive's worth of data comes back in hours, not days.
+- **Locally repairable codes (LRC).** Add small local parity groups so most single failures can be repaired from a handful of fragments instead of all 8. Microsoft described this approach for Windows Azure Storage.
+
+The **scrubber** reads every fragment on a slow schedule and checks its CRC, because a sector can rot on a disk that nobody has read for a year. A mismatch is handled exactly like a lost fragment.
+
+### Small objects
+
+Erasure-coding a 4 KB object into twelve 512-byte fragments is a bad deal: 12 disk writes, 12 metadata entries and 8 reads for a tiny file. A common design separates write format from storage format:
+
+1. New objects, especially small ones, are **appended to an open extent** that is replicated 3×. Writes are fast, and a small read touches one disk.
+2. When the extent reaches its target size (for example a gigabyte), it is **sealed**, becomes immutable, and is erasure-coded as a whole in the background. The metadata for its objects is updated to point at the new fragments, and the replicas are deleted.
+
+Hot new data stays replicated and cheap to read; cold data, which is most of it, is stored at 1.5×. Large objects can skip step 1 and be encoded on the way in, as in the simulation above.
+
+### Strong consistency and hot prefixes
+
+Consistency comes from the metadata tier alone: each key range belongs to one consensus group, writes commit on its leader, and reads are served by the leader. S3 documents strong read-after-write consistency for all applications; this is one way to build such a guarantee.
+
+Range partitioning has one weakness: **sequential keys**. If every new key starts with a timestamp, every write lands at the end of the same range, so ranges must split by load as well as size, answering `503 Slow Down` while they do. S3 documents a similar model: at least 3,500 writes and 11,000 reads per second per partitioned prefix, scaling up as traffic grows.
+
+### Reads and tail latency
+
+A GET waits for the **slowest** of its 8 fragment reads, and among thousands of busy disks one is often slow. A **hedged read** fixes the tail: if a fragment has not arrived by about the 95th percentile of fragment latency, also request a parity fragment and decode from whichever 8 arrive first.
+
+### Multipart uploads
+
+A 50 GB upload over one connection fails too often to be practical, so the client uploads parts in parallel and in any order, retrying only the parts that fail. Each part is stored like a small object. Completing the upload is one metadata transaction that creates the object row with the parts' placements concatenated in part order: no bytes are copied. Abandoned uploads are a classic cost leak, invisible to LIST but occupying disks, so a lifecycle rule aborts old ones and hands their parts to the garbage collector.
+
+### Deletes and garbage
+
+```state title="A stripe's bytes, from write to reclaim"
+s: start [start]
+w: Written {warn}
+live: Live {ok}
+deg: Degraded {warn}
+orph: Orphaned {err}
+dead: Unreferenced {muted}
+gone: Reclaimed
+s -> w: fsync'd
+w -> live: commit
+w -> orph: no commit
+live -> deg: disk lost
+deg -> live: rebuilt
+live -> dead: delete
+orph -> gone: GC
+dead -> gone: GC after grace
+```
+
+DELETE never touches data nodes. It removes the metadata row (or, in a versioned bucket, adds a delete marker) and queues the old placement in `gc_queue`. The garbage collector reclaims the space after a **grace period**, for two reasons: a GET that read the old metadata a moment before the delete may still be fetching fragments, and a buggy release that deletes metadata by mistake can be rolled back while the bytes still exist. Orphans from failed PUTs are found the other way round, by scanning extents for fragments that no metadata references and that are older than the longest possible upload.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A disk dies (twice a week) | Thousands of stripes each lose one fragment | Reads decode around it; parallel repair rebuilds onto other disks within hours |
+| A whole zone goes down | Every stripe loses 4 of 12 fragments; zero margin left | Reads still succeed; pause non-urgent work; repair stripes that lose a further fragment first |
+| Metadata shard leader fails | That key range is briefly unavailable | Consensus elects a new leader in seconds; clients retry with backoff |
+| Front end crashes mid-PUT | Fragments written, no commit | The object never appears; the client retries; orphans are reclaimed later |
+| Silent corruption on disk | A fragment no longer matches its CRC | Detected on read or by the scrubber; treated as lost and rebuilt |
+| Hot prefix (sequential keys) | One metadata range overloaded | Split ranges by load, return `503 Slow Down`, advise spreading prefixes |
+| Bug deletes metadata | Objects vanish from listings | Versioning, GC grace period, staged rollouts, metadata backups |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate metadata from data in the first minute, then let the numbers argue: "100 PB at 3× is 300 PB; erasure coding 8 + 4 halves it and survives four failures, but costs 8 reads per GET and 8× repair traffic, so small objects are replicated first and encoded when their extent seals." Explain read-after-write as "bytes first, metadata commit last, on a strongly consistent shard", spread fragments so a whole zone can go, and say plainly that eleven nines come from handling correlated failures, scrubbing and repair speed, not from a formula.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A stripe is RS(8,4) with 4 fragments in each of 3 zones. Zone b goes offline. What is true while it is down?" options={["Every object in the stripe is lost", "Reads still succeed from the 8 fragments in zones a and c, but one more failed disk in that stripe would make it unreadable until zone b returns", "Reads fail until zone b returns, but no data is lost", "Nothing changes: the stripe still has 4 spare fragments"]} answer={1}>
+
+Any 8 of the 12 fragments rebuild the data, and exactly 8 remain, so reads work but with no margin at all. That is why repair prioritises stripes by how many fragments they have lost, and why placement never puts more than 4 fragments of a stripe in one zone.
+
+</MCQ>
+
+<MCQ q="Why does a PUT write all fragments before committing the metadata row, rather than the other way round?" options={["Metadata writes are slower", "If metadata were committed first, a GET could find the object before its bytes exist; committing last makes the object appear atomically, and a crash only leaves unreferenced fragments to garbage-collect", "Data nodes need the version ID first", "It lets the client skip the checksum"]} answer={1}>
+
+The metadata commit is the moment of visibility. Writing bytes first means the object is either fully present or absent; a crash in between leaves orphans that nothing references, which are safe to reclaim later. Committing metadata first would expose objects whose fragments are missing.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="From &quot;100 billion objects averaging 1 MB&quot;, how many 20 TB drives do you need with 3× replication and with RS(8,4), at 75% fill?">
+
+100 PB of logical data becomes 300 PB with replication or 150 PB with RS(8,4). Each drive holds 15 TB at 75% fill, so 20,000 drives versus 10,000. At a 1% annual failure rate that is still about two dead drives a week with erasure coding.
+
+</Question>
+
+<Question q="Why range-partition the metadata by (bucket, key) instead of hashing the key?">
+
+LIST must return keys in order by prefix. With range partitioning a listing is one range scan on one or a few shards. With hashing, every prefix is spread across all shards, so each page of a listing becomes a scatter-gather and a merge. The cost of ranges is hot spots on sequential keys, handled by splitting ranges by load.
+
+</Question>
+
+<Question q="What does erasure coding cost that replication does not?">
+
+Reads touch k disks instead of one (more seeks, worse tail latency for small objects), encoding and degraded-read decoding use CPU, and repairing one lost fragment reads k fragments, so repair traffic is k times larger. Locally repairable codes, hedged reads and replicating small objects first reduce these costs.
+
+</Question>
+
+<Question q="Why wait a grace period before reclaiming the bytes of a deleted object?">
+
+A GET that read the metadata just before the delete may still be fetching fragments, and a bug or mistaken delete can be undone only while the bytes exist. Reclaiming immediately makes both cases unrecoverable.
+
+</Question>
+
+<Question q="How can a pre-signed URL grant access without the storage service storing anything?">
+
+The URL contains the key ID, an expiry time and an HMAC over the method, path and expiry made with the owner's secret key. The front end looks up the secret by key ID, recomputes the HMAC, compares it and checks the expiry. Any change to the URL breaks the signature.
+
+</Question>
+
+<Question q="An independent-failure model says RS(8,4) gives about 16 nines. Why is that not the real durability?">
+
+Real data loss is dominated by correlated failures: a rack, power feed or zone failing together, a firmware batch, a software bug, an operator mistake. Independent-failure maths ignores all of them. Durability in practice comes from spreading fragments across failure domains, end-to-end checksums, scrubbing, fast repair and careful rollouts.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Two systems: a strongly consistent, range-partitioned metadata tier, and a data tier of append-only extents on many disks.
+- Erasure coding (8 + 4: 1.5×, survives 4 losses) beats 3× replication on cost and tolerance, but costs reads, CPU and 8× repair traffic.
+- Place at most 4 of 12 fragments per zone so a whole zone can fail; repair the stripes with the least margin first.
+- Bytes first, metadata commit last: that gives read-after-write consistency and leaves only orphans on a crash.
+- Small objects go into replicated extents, erasure-coded when the extent seals.
+- Deletes are metadata changes; the garbage collector reclaims bytes after a grace period.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Amazon S3: data durability](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DataDurability.html): the eleven-nines design goal and the mechanisms S3 describes for meeting it.
+- [Amazon S3: strong consistency](https://aws.amazon.com/s3/consistency/): what read-after-write consistency means for PUT, GET and LIST.
+- [Amazon S3: best practices for performance](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html): request rates per prefix, parallel requests and byte-range fetches.
+- [Amazon S3: multipart upload overview](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html): parts, completion and aborting uploads.
+- [Huang et al., Erasure Coding in Windows Azure Storage (USENIX ATC 2012)](https://www.usenix.org/conference/atc12/technical-sessions/presentation/huang): locally repairable codes and why repair cost matters.
+- [Beaver et al., Finding a Needle in Haystack (OSDI 2010)](https://www.usenix.org/conference/osdi10/finding-needle-haystack-facebooks-photo-storage): packing many small objects into large files.
+- [Muralidhar et al., f4: Facebook's Warm BLOB Storage System (OSDI 2014)](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/muralidhar): moving cooling data from replication to erasure coding.
+
+</Reading>

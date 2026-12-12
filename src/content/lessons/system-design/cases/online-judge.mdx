@@ -1,0 +1,616 @@
+---
+title: "Online Code Judge (LeetCode)"
+kind: case
+number: 49
+level: hard
+module: cases-hard
+summary: "Run strangers' code against hidden tests and return a fair verdict in seconds: a job queue whose workers are sandboxes, with kernel-enforced limits, two clocks, and contest spikes of 80× normal load."
+---
+
+An online judge accepts source code from anyone on the internet, compiles it, runs it against hidden test cases and answers "Accepted" or "Time limit exceeded" within seconds. Architecturally it is a job queue with workers. What makes it hard is what the workers run: **hostile code**, on purpose or by accident. It will loop forever, allocate all the memory it can, fork until the machine falls over, try to read the expected answers, and occasionally try to escape. And the verdict must be **fair**: the same program must get the same verdict at 3 a.m. and in the middle of a 60,000-person contest.
+
+<Outcomes>
+
+- Size the worker fleet from submissions per second and CPU-seconds per submission, and see why contests dominate it.
+- Design the submission API, data model and contest leaderboard.
+- Layer sandbox defences (namespaces, cgroups, seccomp, rlimits, microVMs) and say what each one stops.
+- Measure CPU time and wall time, and map how a process ended to the right verdict.
+- Name the failure modes, from fork bombs to bad test data.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Browse problems; submit code in many languages (C++, Java, Python, Go and so on).
+- Compile, run against hidden tests, and return a verdict with runtime and memory: **AC** accepted, **WA** wrong answer, **TLE** time limit, **MLE** memory limit, **RE** runtime error, **CE** compile error, **OLE** output limit.
+- "Run" against custom input without a verdict.
+- Contests with a live leaderboard.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Strict isolation: user code can never escape, see test answers, reach the network or affect other runs.
+- Fair, repeatable timing: the same program gets the same verdict.
+- Verdicts in a few seconds normally; contest bursts of many times normal load.
+- Durable: an accepted submission is never lost.
+
+</div>
+</Columns>
+
+Out of scope, and worth saying so: plagiarism detection, the problem-authoring tools, discussions and editorials. Interactive problems (where the program talks to a judge program) get one paragraph at the end.
+
+## 2. Estimates
+
+Two assumptions: **1 million submissions a day** outside contests, and one big contest whose peak is **60,000 contestants submitting about once a minute** in the final minutes. Both are assumptions for sizing, not figures from any real site.
+
+```text title="Back of the envelope"
+Normal    1 M submissions / day ÷ 86,400 s                    ≈ 12 /s
+Contest   60,000 contestants × 1 per minute ÷ 60 s            = 1,000 /s at the peak
+Work      compile ~1 s + 40 tests × ~25 ms                     ≈ 2 CPU-seconds per submission
+Cores     normal:  12 /s × 2 s                                 ≈ 23 busy cores
+          contest: 1,000 /s × 2 s                              = 2,000 busy cores
+Machines  32 run slots each (one per physical core)            → 1 machine normally, 63 at the peak
+Code      1 M × ~2 KB = 2 GB / day                             ≈ 730 GB / year
+Tests     3,000 problems × ~20 MB                              ≈ 60 GB: fits on every worker's disk
+```
+
+Three conclusions shape the design:
+
+1. **Contests, not daily traffic, size the fleet.** The peak is about 80 times the average. Contests are scheduled, so the fleet can be scaled up **before** the start instead of reacting to a queue that is already long.
+2. **A queue is mandatory.** Even a pre-scaled fleet will see bursts above capacity for a minute or two; a durable queue turns them into a short wait instead of errors.
+3. **Storage is small, CPU is everything.** Code and results fit in one ordinary database. Test data is small enough to cache on every worker's local disk, so a run never waits on the network.
+
+## 3. API
+
+Judging takes seconds and may wait in a queue, so submission is asynchronous: accept, return an ID, push the verdict.
+
+```wire http label="POST https://api.judge.example/v1/submissions" dir="client → server" title="Submitting a solution"
+POST /v1/submissions HTTP/1.1  # Versioned, plural resource
+Host: api.judge.example  # The API host
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Who submits: needed for contests and rate limits
+Content-Type: application/json  # How to read the body
+Content-Length: 104  # ^
+  # Empty line: headers end
+{"problemId":"a-plus-b","language":"python3.12","code":"a, b = map(int, input().split())\nprint(a + b)"}  # Exactly 104 bytes
+```
+
+```wire http label="Response" dir="server → client" title="202 Accepted: queued for judging"
+HTTP/1.1 202 Accepted  # Accepted for processing, not judged yet
+Location: https://api.judge.example/v1/submissions/sub_91f3  # Poll here if the push channel drops
+Content-Type: application/json  # How to read the body
+Content-Length: 35  # ^
+  # Empty line: headers end
+{"id":"sub_91f3","status":"queued"}  # Exactly 35 bytes
+```
+
+A moment later the verdict arrives on the user's WebSocket, and the same document is available by polling:
+
+```wire http label="GET https://api.judge.example/v1/submissions/sub_91f3" dir="server → client" title="The judged submission"
+HTTP/1.1 200 OK  # Judging finished
+Content-Type: application/json  # How to read the body
+Content-Length: 95  # ^
+  # Empty line: headers end
+{"id":"sub_91f3","status":"judged","verdict":"AC","passed":40,"of":40,"cpuMs":24,"peakKb":9008}  # Max CPU time and memory over all tests
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/submissions` | Submit code for judging | `202` | `400` unknown language, `413` code too large, `403` contest not running, `429` too many |
+| `GET /v1/submissions/{id}` | Status and verdict | `200` | `404`, `403` another user's, during a contest |
+| `GET /v1/stream` | WebSocket: verdicts as they land | `101` | `401` |
+| `POST /v1/runs` | Run custom input, no verdict | `202` | `400`, `429` |
+| `GET /v1/problems/{slug}` | Statement, limits, sample tests | `200` | `404` |
+| `GET /v1/contests/{id}/leaderboard?offset=` | One page of the ranking | `200` | `404` |
+
+Per-user rate limits matter here more than usual: every submission costs seconds of CPU, so a script that submits in a loop is a denial-of-service attack. A common rule is a few submissions per minute per user, stricter per problem during contests.
+
+## 4. Data model
+
+```sql title="schema.sql"
+CREATE TABLE problems (
+  id              bigint  PRIMARY KEY,
+  slug            text    UNIQUE NOT NULL,          -- 'a-plus-b'
+  time_limit_ms   integer NOT NULL,                 -- CPU time per test, e.g. 1000
+  memory_limit_kb integer NOT NULL,                 -- e.g. 262144 (256 MiB)
+  checker         text    NOT NULL DEFAULT 'tokens',-- or the object key of a custom checker
+  tests_key       text    NOT NULL,                 -- 'tests/a-plus-b/v3.tar.zst' in object storage
+  tests_sha256    bytea   NOT NULL                  -- workers cache by hash: new tests, new hash
+);
+
+CREATE TABLE submissions (
+  id          bigint      PRIMARY KEY,              -- time-ordered, e.g. Snowflake-style
+  user_id     bigint      NOT NULL,
+  problem_id  bigint      NOT NULL REFERENCES problems(id),
+  contest_id  bigint,                               -- NULL outside contests
+  language    text        NOT NULL,                 -- 'cpp17', 'python3.12', 'java21'
+  source      text        NOT NULL CHECK (octet_length(source) <= 65536),
+  status      text        NOT NULL DEFAULT 'queued',-- queued, compiling, running, judged, error
+  verdict     text,                                 -- AC WA TLE MLE RE CE OLE
+  failed_test integer,                              -- first failing test, for "WA on test 17"
+  cpu_ms      integer,                              -- max over tests
+  peak_kb     integer,                              -- max over tests
+  judged_with bytea,                                -- tests_sha256 used: rejudges find stale verdicts
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+-- "My submissions for this problem", newest first.
+CREATE INDEX submissions_user_problem ON submissions (user_id, problem_id, created_at DESC);
+-- Contest scoring and rejudges scan one contest's submissions in time order.
+CREATE INDEX submissions_contest ON submissions (contest_id, created_at) WHERE contest_id IS NOT NULL;
+```
+
+Every hot read is a primary-key lookup or one user's recent submissions, which the composite index serves directly. The partial index covers only contest rows, so practice traffic does not bloat it. Test data lives in object storage under a **content hash**, so a worker that already has `v3` never downloads it again, and a fixed test set gets a new key instead of silently changing under running judges.
+
+The contest leaderboard is a Redis sorted set. ICPC-style ranking orders by problems solved (more is better), then by penalty minutes (less is better): minutes to each solve plus 20 for each rejected attempt before it. One number encodes both:
+
+```text title="Leaderboard in a Redis sorted set"
+# score = solved × 1,000,000 − penalty minutes: more solved first, then less penalty
+ZADD contest:812:board 2999877 user:42          # 3 solved, 123 penalty minutes
+ZADD contest:812:board 2999790 user:7           # 3 solved, 210 penalty minutes
+ZREVRANGE contest:812:board 0 49 WITHSCORES     # the top 50
+ZREVRANK contest:812:board user:7               # my rank, 0-based
+```
+
+The sorted set is a **view**, rebuilt from the database whenever in doubt. The source of truth is one row per contestant and problem (attempts, first accepted time), updated with a conditional `UPDATE … WHERE solved_at IS NULL`, so a redelivered verdict cannot count the same solve twice.
+
+## 5. Architecture
+
+```arch title="Online judge: submit, queue, judge in a sandbox, push"
+direction down
+user: Browser [browser]
+api: Submission API × N [server] (stateless)
+db: Submissions DB [db] (Postgres)
+q: Queues [queue] (contest, practice, rejudge)
+w: Sandbox workers × N [container] (one run per core)
+tests: Test data [storage] (cached on local disk)
+push: Verdict push [chat] (WebSocket)
+board: Leaderboard [cache] (Redis sorted set)
+user => api: POST /v1/submissions
+api -> db: insert, queued
+api ~> q: enqueue {main}
+q -> w: next job {main}
+w -> tests: by hash
+w -> db: verdict
+w ~> push: verdict event
+push ~> user
+w ~> board: contest solve
+```
+
+The API servers are stateless; the queue holds submission IDs; workers own a fixed number of **run slots**, one per physical core, and pull work only when a slot is free. Separate queues let contest submissions overtake practice ones, and rejudges (after a test fix) run at the lowest priority.
+
+Press Play to follow one submission:
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,190,"client"],["api","Submission API",270,190,"svc"],["q","Job queue (per language)",470,190,"queue"],["w","Sandbox workers",680,190,"svc"],["t","Test cases",680,50,"db"],["db","Results DB",470,330,"db"]],"scenarios":[{"name":"Submit","steps":[["u","api","POST code","Rate-limited; code size checked."],["api","db","status = queued",""],["api","q","enqueue","The queue smooths contest spikes; workers autoscale on queue depth.","async"],["q","w","job",""],["w","t","fetch tests (cached)",""],["w","db","verdict: Accepted, 48 ms","Run inside a container/gVisor/Firecracker microVM: no network, read-only FS, CPU/memory/time limits, seccomp syscall filters."],["db","u","result (push)","","ok"]]}]}} />
+
+### One submission, step by step
+
+```sequence title="Queued, judged test by test, pushed"
+B: Browser [browser]
+A: Submission API [server]
+Q: Queue [queue]
+W: Sandbox worker [container]
+B -> A: POST /v1/submissions
+A ~> Q: enqueue sub_91f3
+A --> B: 202 Accepted {ok}
+W -> Q: pull (a slot is free)
+Q --> W: sub_91f3
+W -> W: compile
+loop each test, stop at first failure
+W -> W: run in fresh sandbox
+end
+W -> A: verdict AC, 24 ms, 9 MB
+W -> Q: ack
+A ~> B: push verdict {ok}
+```
+
+The worker **acknowledges the queue message only after the verdict is stored**. If the worker dies mid-run, the message becomes visible again after its timeout and another worker judges the submission from scratch. Judging is repeatable, so running it twice is harmless.
+
+```state title="A submission's life"
+direction down
+s: start [start]
+queued: Queued
+compiling: Compiling
+running: Running tests {accent}
+ce: Compile error {err}
+ac: Accepted {ok}
+rej: WA, TLE, MLE, RE or OLE {err}
+ie: Internal error {warn}
+s -> queued
+queued -> compiling: picked up
+compiling -> ce: compiler fails
+compiling -> running: binary ready
+running -> ac: all tests pass
+running -> rej: first failing test
+running -> queued: worker lost
+running -> ie: sandbox fault, 3 tries
+```
+
+An **internal error** is the judge's fault, never the user's: it does not count as a rejected attempt, and an operator rejudges it after fixing the cause.
+
+## 6. Running untrusted code
+
+Assume every submission is an attack, because some of them are. Here is what user code will try, and which layer stops it:
+
+| Attack | Stopped by |
+| --- | --- |
+| Infinite loop | CPU time limit (cgroup accounting, `RLIMIT_CPU` as a backstop) and a wall-clock timer |
+| `sleep(1000)` or blocking on a read | Wall-clock timer: sleeping uses no CPU, so a CPU limit never fires |
+| Allocate all memory | cgroup `memory.max`; the kernel kills the run, not the machine |
+| Fork bomb | cgroup `pids.max` |
+| Write gigabytes of output | `RLIMIT_FSIZE` and a size-limited `tmpfs` |
+| Read the expected answers or other users' code | Mount namespace with a read-only, minimal root; answers never enter the sandbox |
+| Open a network connection | Network namespace with no interfaces except loopback |
+| Unusual system calls (ptrace, mount, kernel modules, bpf) | seccomp-bpf allowlist; no capabilities; `no_new_privs` |
+| A kernel exploit | A second boundary: gVisor or a Firecracker microVM |
+
+Compilation is sandboxed too. Compilers are large programs that read files and expand templates and macros, so a submission can attack them: `#include "/dev/random"` makes a C compiler read forever, and template recursion can eat gigabytes. The compile step gets the same isolation with its own time and memory limits, and a compiler that hits them is a **CE**, not a judge error.
+
+<Compare left="Containers: namespaces + cgroups + seccomp" right="A second kernel boundary: gVisor or a microVM">
+<div>
+
+- The sandbox shares the host's kernel. A kernel bug reachable through an allowed system call is an escape.
+- Starts in milliseconds; overhead is close to zero, which keeps timing honest.
+- Purpose-built tools exist: **isolate** (written for programming olympiads), **nsjail**, or a container runtime with a tight seccomp profile.
+
+</div>
+<div>
+
+- **gVisor** puts a user-space kernel between the program and the host, so most system calls never reach the host kernel.
+- **Firecracker** (which AWS built for Lambda) runs each sandbox as a tiny virtual machine with its own guest kernel on KVM.
+- Much smaller attack surface on the host, at the cost of startup time and some per-call overhead. A common layout is one microVM per worker slot, recycled regularly, with a fresh namespace sandbox per run inside it.
+
+</div>
+</Compare>
+
+In production, each run gets **its own cgroup**. The worker writes the limits before starting the program and reads the measurements after it ends:
+
+```text title="One cgroup per run (cgroup v2)"
+/sys/fs/cgroup/judge/run-91f3-17/       one directory per run: submission 91f3, test 17
+  memory.max       268435456            256 MiB; above it the kernel OOM-kills the run
+  memory.swap.max  0                    no swap: memory use is memory use
+  pids.max         64                   a fork bomb stops at 64 processes
+  cpu.max          100000 100000        at most one CPU's worth of time per 100 ms
+after the run, read:
+  cpu.stat         usage_usec …         CPU time of every process in the run
+  memory.peak      …                    peak memory in bytes (Linux 5.19 and later)
+  memory.events    … oom_kill 1 …       a non-zero oom_kill means MLE, with certainty
+```
+
+cgroups count every process and thread the program creates, and `oom_kill` says unambiguously that memory ended the run. Plain `setrlimit` limits, used below because they work without root, are cruder: they apply per process and, as the experiment shows, a failed allocation can look like an ordinary crash.
+
+## 7. Two clocks: CPU time and wall time
+
+A fair time limit measures **CPU time** (user plus system), not elapsed time, because elapsed time depends on what else the machine is doing. But CPU time alone has a hole: a program that sleeps or waits on input uses no CPU and would never be stopped. So every run has two limits.
+
+```timeline title="Two clocks: CPU limit 1 s, wall limit 3 s (measured runs, Linux)" unit="ms"
+Busy loop (while True: pass) | 0-2032 cpu "SIGXCPU after 2 s of CPU"
+time.sleep(30) | 0-19 cpu, 19-3003 idle "asleep: 19 ms of CPU in total"
+Correct a + b | 0-24 cpu
+mark 1000 "CPU limit" {warn}
+mark 3000 "wall limit" {err}
+```
+
+The busy loop is judged TLE because its measured CPU time is over 1,000 ms; the kernel's `RLIMIT_CPU`, which counts in whole seconds, is set to two seconds as a backstop and stopped it there. The sleeper used 19 ms of CPU and was killed by the wall timer at three times the CPU limit.
+
+For timing to be repeatable, a run should have a core to itself: one run per **physical** core with its hyper-threading sibling left idle, the process pinned to that core, and no other heavy work on the machine. Results within a few percent of the limit can be re-run before a TLE is final. Rather than inventing a multiplier per language, many judges calibrate each problem's limit against reference solutions in each language.
+
+## 8. Run, measure, classify
+
+This is the core of a worker: run one test with kernel-enforced limits, measure what happened, and turn it into a verdict. The **order of the checks** matters. A wall-clock kill arrives as a signal, so time must be checked before "killed by a signal means RE". A program that runs out of memory often dies like a crash, so memory is checked before RE as well.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="judge.js"
+import { spawn } from 'node:child_process';
+import { openSync, closeSync, statSync } from 'node:fs';
+
+// Run one test under prlimit (util-linux): it sets the limits, then execs the program in the same process.
+export function run(cmd, stdinPath, stdoutPath, { cpuMs, memKb, outKb = 65536 }) {
+  const cpuS = Math.ceil(cpuMs / 1000) + 1;                     // whole seconds, rounded up, plus one
+  const limits = [`--cpu=${cpuS}:${cpuS + 1}`, `--as=${2 * memKb * 1024}`, `--fsize=${outKb * 1024}`, '--core=0'];
+  const stdin = openSync(stdinPath, 'r');
+  const stdout = openSync(stdoutPath, 'w', 0o600);
+  const start = performance.now();
+  const child = spawn('prlimit', [...limits, '--', ...cmd], { stdio: [stdin, stdout, 'ignore'] });
+  let wallKilled = false;
+  const timer = setTimeout(() => { wallKilled = true; child.kill('SIGKILL'); }, 3 * cpuMs);
+  return new Promise((resolve, reject) => {
+    child.once('error', (err) => { clearTimeout(timer); reject(err); });  // could not start: a judge error
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      resolve({
+        wallKilled, signal, exitCode: code,
+        wallMs: Math.round(performance.now() - start),
+        cpuMs: null, peakKb: null,   // Node exposes no child rusage: read the run's cgroup instead
+        outFull: statSync(stdoutPath).size >= outKb * 1024,
+      });
+    });
+  }).finally(() => { closeSync(stdin); closeSync(stdout); });
+}
+
+export function verdict(r, { cpuMs, memKb }, output, expected) {
+  // Order matters: our own kill arrives as a signal, and running out of memory often looks like a crash.
+  if (r.wallKilled || r.signal === 'SIGXCPU' || r.cpuMs > cpuMs) return 'TLE';
+  if (r.peakKb > memKb) return 'MLE';
+  if (r.outFull) return 'OLE';                                  // output limit exceeded
+  if (r.signal || r.exitCode !== 0) return 'RE';
+  const tokens = (s) => s.split(/\s+/).filter(Boolean);         // compare tokens, ignore spacing
+  const a = tokens(output), b = tokens(expected);
+  return a.length === b.length && a.every((t, i) => t === b[i]) ? 'AC' : 'WA';
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="judge.py"
+import os, resource, signal, threading, time
+
+def run(cmd, stdin_path, stdout_path, cpu_ms, mem_kb, out_kb=65536):
+    """Run one test on Linux. The kernel enforces the limits; we measure and report."""
+    cpu_s = -(-cpu_ms // 1000) + 1                # whole seconds, rounded up, plus one
+    start = time.monotonic()
+    pid = os.fork()
+    if pid == 0:                                  # child: set limits, redirect, exec
+        try:
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 1))        # SIGXCPU, then SIGKILL
+            resource.setrlimit(resource.RLIMIT_AS, (2 * mem_kb * 1024,) * 2)  # safety net only
+            resource.setrlimit(resource.RLIMIT_FSIZE, (out_kb * 1024,) * 2)   # more output: SIGXFSZ
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            for sig in (signal.SIGPIPE, signal.SIGXFSZ):              # Python ignores these; exec would
+                signal.signal(sig, signal.SIG_DFL)                     # pass the "ignore" on to the child
+            os.dup2(os.open(stdin_path, os.O_RDONLY), 0)
+            os.dup2(os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 1)
+            os.execvp(cmd[0], cmd)
+        finally:
+            os._exit(127)                         # exec failed
+    killed = threading.Event()
+    def kill():                                   # wall-clock backstop: sleeping uses no CPU
+        killed.set()
+        try: os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    timer = threading.Timer(3 * cpu_ms / 1000, kill)
+    timer.start()
+    _, status, ru = os.wait4(pid, 0)              # wait4 also returns the child's rusage
+    timer.cancel()
+    return {
+        "wall_killed": killed.is_set(),
+        "signal": signal.Signals(os.WTERMSIG(status)).name if os.WIFSIGNALED(status) else None,
+        "exit_code": os.WEXITSTATUS(status) if os.WIFEXITED(status) else None,
+        "cpu_ms": round((ru.ru_utime + ru.ru_stime) * 1000),
+        "wall_ms": round((time.monotonic() - start) * 1000),
+        "peak_kb": ru.ru_maxrss,                  # kilobytes on Linux (bytes on macOS)
+        "out_full": os.path.getsize(stdout_path) >= out_kb * 1024,
+    }
+
+def verdict(r, cpu_ms, mem_kb, output, expected):
+    # Order matters: our own kill arrives as a signal, and running out of memory often looks like a crash.
+    if r["wall_killed"] or r["signal"] == "SIGXCPU" or r["cpu_ms"] > cpu_ms:
+        return "TLE"
+    if r["peak_kb"] > mem_kb:
+        return "MLE"
+    if r["out_full"]:
+        return "OLE"                              # output limit exceeded (SIGXFSZ, or a failed write)
+    if r["signal"] or r["exit_code"] != 0:
+        return "RE"
+    return "AC" if output.split() == expected.split() else "WA"   # compare tokens, ignore spacing
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="judge.go"
+//go:build linux
+
+package judge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type Limits struct {
+	CPU   time.Duration // per test, measured as user + system CPU time
+	MemKB int64
+	OutKB int64
+}
+
+type Result struct {
+	WallKilled bool
+	Signal     syscall.Signal // 0 if the program exited on its own
+	ExitCode   int            // -1 if a signal ended it
+	CPU, Wall  time.Duration
+	PeakKB     int64
+	OutFull    bool
+}
+
+// Run one test under prlimit (util-linux): it sets the limits, then execs the program in the same process.
+func Run(cmd []string, stdin, stdout *os.File, l Limits) (Result, error) {
+	cpuS := int64((l.CPU+time.Second-1)/time.Second) + 1 // whole seconds, rounded up, plus one
+	args := append([]string{
+		fmt.Sprintf("--cpu=%d:%d", cpuS, cpuS+1), // SIGXCPU, then SIGKILL
+		fmt.Sprintf("--as=%d", 2*l.MemKB*1024),   // safety net only
+		fmt.Sprintf("--fsize=%d", l.OutKB*1024),  // more output: SIGXFSZ
+		"--core=0", "--",
+	}, cmd...)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*l.CPU) // sleeping uses no CPU
+	defer cancel()
+	c := exec.CommandContext(ctx, "prlimit", args...)
+	c.Stdin, c.Stdout = stdin, stdout
+	start := time.Now()
+	if err := c.Run(); c.ProcessState == nil {
+		return Result{}, err // never started: a judge error, not the user's fault
+	}
+	ps := c.ProcessState
+	r := Result{
+		WallKilled: errors.Is(ctx.Err(), context.DeadlineExceeded),
+		ExitCode:   ps.ExitCode(),
+		CPU:        ps.UserTime() + ps.SystemTime(),
+		Wall:       time.Since(start),
+	}
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		r.Signal = ws.Signal()
+	}
+	if ru, ok := ps.SysUsage().(*syscall.Rusage); ok {
+		r.PeakKB = int64(ru.Maxrss) // kilobytes on Linux
+	}
+	if fi, err := stdout.Stat(); err == nil {
+		r.OutFull = fi.Size() >= l.OutKB*1024
+	}
+	return r, nil
+}
+
+// Order matters: our own kill arrives as a signal, and running out of memory often looks like a crash.
+func Verdict(r Result, l Limits, output, expected string) string {
+	switch {
+	case r.WallKilled || r.Signal == syscall.SIGXCPU || r.CPU > l.CPU:
+		return "TLE"
+	case r.PeakKB > l.MemKB:
+		return "MLE"
+	case r.OutFull:
+		return "OLE" // output limit exceeded
+	case r.Signal != 0 || r.ExitCode != 0:
+		return "RE"
+	case slices.Equal(strings.Fields(output), strings.Fields(expected)): // compare tokens
+		return "AC"
+	default:
+		return "WA"
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+Two details in the Python version are easy to miss. `os.wait4` returns the child's **resource usage** along with its exit status, which is where CPU time and peak memory come from. And CPython ignores `SIGPIPE` and `SIGXFSZ` at startup; an ignored signal stays ignored across `exec`, so without the reset a C program that writes too much would get a write error instead of being stopped. Node and Go reset signal handling in the child for you. Node, however, has no API for a child's resource usage, which is why its version leaves CPU time and memory empty: a Node worker reads them from the run's cgroup files shown above.
+
+Here is the Python version judging eight small programs for "add two numbers" (input `2 3`, expected `5`) with a 1 s CPU limit, 256 MiB of memory and 64 MiB of output, on Linux:
+
+| Program | What happened | Verdict |
+| --- | --- | --- |
+| Correct solution | exit 0, 24 ms of CPU, 9,008 KB peak | AC |
+| Prints `a + b + 1` | exit 0, output `6` | WA |
+| `while True: pass` | `SIGXCPU` after 2,032 ms of CPU | TLE |
+| `time.sleep(30)` | 19 ms of CPU, killed by the wall timer at 3,003 ms | TLE |
+| `b'1' * (400 * 1024 * 1024)` | exit 0, but 418,220 KB peak | MLE |
+| `[0] * 10 ** 9` | `MemoryError`, exit 1, 25,724 KB peak | RE |
+| Sends itself `SIGSEGV` | killed by `SIGSEGV` | RE |
+| `yes` (endless output) | `SIGXFSZ` at the 64 MiB output limit | OLE |
+
+The sixth row is the weakness of rlimits: the program asked for 8 GB, the address-space limit refused it, and the run looks like an ordinary crash. Under a cgroup with `memory.max`, the same program is killed with `oom_kill` recorded and gets the honest verdict, MLE.
+
+A submission runs its tests **in order** and stops at the first failure, so a wrong solution costs one test's time, not forty. The reported time and memory are the maximum over the tests that ran. Output is compared **outside** the sandbox: the program sees one test's input on stdin and never the expected output. For problems with many correct answers, a problem-specific **checker** replaces token comparison; it is code too, so it runs in its own sandbox. Interactive problems run the solution and a judge-side interactor connected by pipes, both sandboxed, with the interactor deciding the verdict.
+
+## 9. Contests
+
+- **Scale before the start.** Contests are on a calendar: bring the fleet to peak size beforehand and pre-load the contest's test data onto every worker by hash.
+- **Priority queues.** Contest submissions first, practice second, rejudges last. During a burst, practice users see a longer queue; contestants do not.
+- **Show the queue position** on the submission so a busy minute reads as "position 340" instead of a frozen spinner.
+- **Leaderboard writes are idempotent** (first accepted submission per problem counts once) and the board is a view rebuilt from the database. ICPC-style contests also **freeze** the public board for the final hour, which conveniently removes the read storm on it when load is highest.
+- **Rejudges** after a test fix run on the low-priority queue and record the new `judged_with` hash, so you can see which verdicts came from which test data.
+
+## 10. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Worker host crashes mid-run | Submission stuck in "running" | Ack only after the verdict is stored; the message reappears and another worker re-judges |
+| Kernel exploit from user code | Host compromise | Second boundary (gVisor or microVM), no secrets or credentials on judge hosts, isolated network, hosts re-imaged often |
+| Fork bomb or memory hog | Could starve the host | cgroup `pids.max` and `memory.max` per run |
+| Noisy neighbour on the same core | Flaky TLEs | One run per physical core, sibling idle, pinned CPU; re-run results near the limit |
+| Contest start or final-minute spike | Queue grows | Pre-scale, priority queues, queue position shown, per-user submission limits |
+| Bad test data published | Wrong verdicts for everyone | Validate tests against reference solutions before publishing; rejudge with the new hash |
+| Leaderboard Redis lost | Board empty | Rebuild from the per-problem result rows in the database |
+| Push channel drops | User sees no verdict | Client reconnects and polls `GET /v1/submissions/{id}` |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the easy part from the hard part early: "The pipeline is an ordinary queue with workers; the work is in the sandbox and the measurement." Size the fleet from the contest peak (1,000 submissions a second at 2 CPU-seconds is 2,000 cores) and say you scale before the contest starts. Then go layer by layer through the sandbox, naming what each layer stops, and explain why you need both a CPU limit and a wall-clock limit. Interviewers listen for "never trust the client's code, including at compile time", for answers kept outside the sandbox, and for acking the queue only after the verdict is stored.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A submission calls sleep(60) on a problem with a 2-second limit. The judge enforces only a CPU-time limit. What happens?" options={["TLE after 2 seconds", "The run occupies its slot for 60 seconds and then gets WA or AC, because it used almost no CPU", "RE, because sleeping is not allowed", "MLE"]} answer={1}>
+
+Sleeping uses no CPU time, so a CPU-only limit never fires. The run holds a core for a full minute, and a few hundred such submissions would stall the fleet. A wall-clock limit (a few times the CPU limit) kills it and reports TLE.
+
+</MCQ>
+
+<MCQ q="Which mechanism stops a fork bomb from exhausting the judge host?" options={["RLIMIT_CPU", "A network namespace", "The cgroup pids.max limit on the run", "Comparing output as tokens"]} answer={2}>
+
+`pids.max` caps how many processes and threads the run's cgroup may contain, so `fork()` starts failing inside the sandbox while the host is unaffected. A CPU limit only slows each process down, and a network namespace has nothing to do with process counts.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Size the worker fleet for a contest peak of 1,000 submissions a second.">
+
+At about 2 CPU-seconds per submission (compile plus 40 short tests) that is 2,000 busy cores. With one run per physical core and 32 run slots per machine, about 63 machines, against one machine on a normal day. Because contests are scheduled, scale up before the start.
+
+</Question>
+
+<Question q="Why is the verdict check order TLE, then MLE, then OLE, then RE?">
+
+The judge's own wall-clock kill and the kernel's CPU-limit signal both end the program with a signal, and memory or output failures often end it with a crash or an error exit. If &quot;ended by a signal or non-zero exit&quot; were checked first, all of those would be misreported as runtime errors.
+
+</Question>
+
+<Question q="Where does the expected output live during a run, and why?">
+
+Outside the sandbox. The program receives only the current test's input on stdin; the worker compares its output with the expected output after the run. Anything inside the sandbox could be read by the program and printed back.
+
+</Question>
+
+<Question q="Why measure CPU time instead of elapsed time, and why keep a wall-clock limit anyway?">
+
+CPU time does not depend on how busy the machine is, so verdicts are repeatable. But a program that sleeps or blocks uses no CPU and would run forever, so a wall-clock limit, a few times the CPU limit, is the backstop.
+
+</Question>
+
+<Question q="A worker dies after running 30 of 40 tests. How does the submission still get judged exactly once?">
+
+The worker acknowledges the queue message only after it stores the verdict, so the message becomes visible again after its timeout and another worker judges the submission from the start. Judging is repeatable, and the leaderboard update is conditional on the problem not being solved yet, so a second delivery cannot double-count.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- The pipeline is a queue plus workers; the hard parts are isolation, measurement and contest peaks.
+- Size from the contest peak in CPU-seconds, and scale before the contest starts.
+- Layer the sandbox: namespaces, cgroups, seccomp, rlimits, and a second kernel boundary for defence in depth.
+- Two clocks: CPU time for fairness, wall time so sleepers cannot hold a slot.
+- Check TLE, MLE and OLE before RE, because limits end programs with signals and crashes.
+- Expected output never enters the sandbox; compile steps are sandboxed too.
+- Ack the queue only after the verdict is stored; make leaderboard updates idempotent.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Linux kernel: Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html): `memory.max`, `memory.peak`, `memory.events`, `pids.max` and `cpu.max`.
+- [setrlimit(2)](https://man7.org/linux/man-pages/man2/setrlimit.2.html): `RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_FSIZE` and the signals they send.
+- [seccomp(2)](https://man7.org/linux/man-pages/man2/seccomp.2.html): filtering system calls with BPF.
+- [isolate](https://github.com/ioi/isolate): the sandbox built for programming olympiads, based on namespaces and cgroups.
+- [nsjail](https://github.com/google/nsjail): a process isolation tool using namespaces, rlimits, cgroups and seccomp-bpf.
+- [gVisor documentation](https://gvisor.dev/docs/) and [Firecracker](https://firecracker-microvm.github.io/): two ways to put a second kernel boundary around untrusted code.
+
+</Reading>

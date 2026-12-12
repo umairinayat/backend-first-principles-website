@@ -1,0 +1,29 @@
+---
+/**
+ * Renders a diagram fence at build time. You normally don't use this directly:
+ * write a ```sequence / ```arch / ```stack … fence and remark-diagrams turns it into <Diagram>.
+ */
+import { renderDiagram, type DiagramType } from '../../lib/diagrams';
+import { parseMeta } from '../../lib/diagrams/util';
+interface Props { type: DiagramType; code: string; meta?: string }
+const { type, code, meta = '' } = Astro.props;
+const m = parseMeta(meta);
+let html: string;
+try {
+  html = await renderDiagram(type, code, meta);
+} catch (e) {
+  throw new Error(`Diagram (${type}${m.title ? ` "${m.title}"` : ''}) failed: ${(e as Error).message}`);
+}
+const caption = typeof m.caption === 'string' ? m.caption : typeof m.title === 'string' ? m.title : undefined;
+---
+<figure class:list={['fig', 'dg', `dg-t-${type}`, { wide: !!m.wide, compact: !!m.compact }]}>
+  <div class="dg-box">
+    <div class="dg-frame" set:html={html} />
+    {type !== 'wire' && (
+      <button class="dg-zoom" type="button" data-dg-zoom aria-label="Open the diagram full screen" title="Full screen">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    )}
+  </div>
+  {caption && <figcaption set:html={caption.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]!).replace(/`([^`]+)`/g, '<code>$1</code>')} />}
+</figure>

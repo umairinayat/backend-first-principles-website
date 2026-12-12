@@ -1,0 +1,497 @@
+---
+title: "Authentication System and SSO"
+kind: case
+number: 14
+level: medium
+module: cases-medium
+summary: "Sign-up, login, sessions and single sign-on across many apps: slow salted password hashes, rate limits before the hash, OIDC with PKCE, short-lived signed access tokens verified locally, rotating refresh tokens with reuse detection, key rotation, and the attacks each choice stops."
+---
+
+Authentication is the one service everything else depends on: if it is down, nobody can log in, and if it is wrong, everybody's data is exposed. It also has an unusual traffic shape. The expensive operation, checking a password, is deliberately slow and should be rare; the cheap operation, checking a token, happens on every API call and must not touch the auth service at all. Most of the design follows from keeping those two apart, and most of the security follows from a handful of well-known rules applied without exception.
+
+<Outcomes>
+
+- Store passwords with a slow, salted, memory-hard hash, and budget the CPU it costs.
+- Put rate limits in front of the hash, and keep login responses from revealing which emails exist.
+- Walk through single sign-on with OpenID Connect, the authorization code flow and PKCE.
+- Verify access tokens locally with published public keys, and rotate those keys safely.
+- Choose between session cookies and tokens, and make refresh tokens detect theft.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Sign up, log in, log out, reset a password.
+- Multi-factor authentication (authenticator app codes, passkeys).
+- Single sign-on: log in once, use all of the company's apps.
+- Social login ("Sign in with…") as another identity source.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Passwords unrecoverable even if the database leaks.
+- Resistant to credential stuffing, guessing, phishing and session theft.
+- Token checks on every API call without a network hop.
+- Highly available: existing users keep working if the login service has an outage.
+
+</div>
+</Columns>
+
+Out of scope: authorization (who may do what, roles and permissions), which consumes the identity this system produces, and customer identity verification (KYC).
+
+## 2. Estimates
+
+Assumptions: **100 million accounts, 30 million daily active**. Sessions last weeks, so assume 0.2 password logins per active user per day. Access tokens live 15 minutes and users are active about an hour a day, so 4 refreshes each. Each active user makes about 500 API calls a day.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Logins       30 M × 0.2 = 6 M a day ÷ 86,400 s     ≈ 70 /s    (peak ×10 ≈ 700 /s)
+Refreshes    30 M × 4 = 120 M a day                 ≈ 1,400 /s (peak ×3 ≈ 4,200 /s)
+Token checks 30 M × 500 = 15 B a day                ≈ 174,000 /s (peak ≈ 520,000 /s)
+Hash cost    assume ~100 ms of one CPU core per password hash
+             (Argon2id at OWASP's minimum took about that on the test laptop)
+             700 logins /s × 0.1 s                  ≈ 70 cores at peak
+             an attacker at 10,000 guesses /s       ≈ 1,000 cores, if we let them reach the hash
+Storage      100 M users × ~1 KB                    ≈ 100 GB
+             refresh tokens: 100 M × 2 devices × ~200 B ≈ 40 GB
+```
+
+Three conclusions:
+
+1. **Token checks cannot call the auth service.** 520,000 per second, on the path of every request, must be a signature check with a cached public key inside each API.
+2. **Password hashing is the biggest compute cost, on purpose.** It is what makes a stolen database expensive to crack. The same cost means an unthrottled attacker can exhaust your CPUs, so **rate limits must run before the hash**.
+3. **The data is small.** One relational database (with replicas, in more than one region) holds it comfortably; the hard parts are correctness and availability.
+
+## 3. API
+
+The identity provider (IdP) hosts the only login form. Apps never see passwords; they redirect to the IdP and get tokens back. The login itself is an ordinary form post:
+
+```wire http label="POST https://id.example.com/login" dir="browser → identity provider" title="The login form, posted to the IdP"
+POST /login HTTP/1.1  # The IdP's own page, never an app's
+Host: id.example.com  # One login domain for every app
+Content-Type: application/x-www-form-urlencoded  # A plain HTML form
+Content-Length: 61  # ^
+  # Empty line: headers end
+email=ada%40example.com&password=correct+horse+battery+staple  # Exactly 61 bytes; only ever over TLS
+```
+
+```wire http label="Response" dir="identity provider → browser" title="303 See Other, with the SSO session cookie"
+HTTP/1.1 303 See Other  # After a POST, continue with a GET
+Location: /authorize?client_id=app-a&…  # Back into the flow that sent the user here
+Set-Cookie: __Host-sid=Kp3xV9…; Path=/; Secure; HttpOnly; SameSite=Lax  # SSO session: JavaScript cannot read it
+Cache-Control: no-store  # Never cache anything about a login
+Content-Length: 0  # No body
+```
+
+The `__Host-` prefix makes the browser refuse the cookie unless it is `Secure`, has `Path=/` and has no `Domain`, so a sibling subdomain cannot plant or overwrite it. The access token the app later receives is a signed JSON Web Token (JWT). Decoded, it is two small JSON documents plus a signature:
+
+```wire label="An access token, decoded" title="Header and payload of a JWT (the signature follows)"
+{"alg":"ES256","typ":"JWT","kid":"2026-12"}  # Header: algorithm, and which key signed it
+{"iss":"https://id.example.com",  # Issuer: APIs accept only this exact value
+ "sub":"u_42","aud":"orders-api",  # Who it is about, and which API it is for
+ "scope":"orders:read orders:write",  # What the app may do on the user's behalf
+ "iat":1765532467,"exp":1765533367}  # Issued, and expires 15 minutes later
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /signup` | Create an account | `201` | `400` weak or breached password, `409` (or a uniform `202`, see section 7) |
+| `POST /login` | Check password, then MFA | `303` | `401` uniform "email or password is wrong", `429` |
+| `GET /authorize` | Start OIDC: returns a code to the app's redirect URI | `302` | `400` unknown client or redirect URI |
+| `POST /token` | Exchange a code or refresh token for tokens | `200` | `400` `invalid_grant` |
+| `POST /logout` | End the SSO session and revoke refresh tokens | `303` | |
+| `GET /.well-known/openid-configuration` | Discovery: endpoints and the JWKS URL | `200` | |
+| `GET /jwks.json` | Public signing keys, cached by every API | `200` | |
+
+## 4. Data model
+
+```sql title="schema.sql"
+CREATE TABLE users (
+  id             bigint      PRIMARY KEY,
+  email          citext      NOT NULL UNIQUE,     -- case-insensitive
+  password_hash  text,                            -- 'scrypt$N=…' or 'argon2id$…'; NULL for social-only accounts
+  mfa_totp_secret bytea,                          -- encrypted with a key from the KMS
+  status         text        NOT NULL DEFAULT 'active',
+  created_at     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE passkeys (                           -- WebAuthn credentials: public keys only
+  credential_id  bytea PRIMARY KEY,
+  user_id        bigint NOT NULL REFERENCES users,
+  public_key     bytea  NOT NULL,
+  sign_count     bigint NOT NULL DEFAULT 0
+);
+
+CREATE TABLE refresh_tokens (
+  token_hash  bytea       PRIMARY KEY,            -- SHA-256 of the token; the token itself is never stored
+  family_id   uuid        NOT NULL,               -- all tokens descended from one login
+  user_id     bigint      NOT NULL,
+  client_id   text        NOT NULL,
+  expires_at  timestamptz NOT NULL,
+  used_at     timestamptz,                        -- set when rotated
+  revoked_at  timestamptz
+);
+CREATE INDEX refresh_family ON refresh_tokens (family_id);
+
+CREATE TABLE signing_keys (
+  kid         text PRIMARY KEY,                   -- appears in every token header
+  public_jwk  jsonb NOT NULL,                     -- published in /jwks.json
+  kms_key_ref text  NOT NULL,                     -- the private key never leaves the KMS
+  status      text  NOT NULL                      -- 'next' → 'active' → 'retired'
+);
+```
+
+Two habits run through the schema: **secrets are stored only as hashes** (passwords, refresh tokens, reset tokens), so a database leak does not hand out working credentials, and **private keys live in a KMS or HSM**, which signs on request and never exports them. Login attempt counters and SSO sessions live in Redis with TTLs.
+
+## 5. Architecture
+
+```arch title="One identity provider, many apps, APIs that verify tokens on their own"
+direction down
+user: Browser or app [browser]
+apps: Apps A, B, C [server] (OIDC clients)
+idp: Identity provider × N [auth] (login, MFA, tokens)
+redis: Redis [cache] (attempt counters, SSO sessions)
+db: User DB [db] (users, refresh tokens)
+kms: KMS [lock] (signs tokens)
+api: APIs × N [server] (verify JWT locally)
+user -> apps {main}
+user -> idp: login, SSO cookie
+apps -> idp: code for tokens
+idp -> redis
+idp -> db
+idp -> kms: sign
+apps -> api: Bearer token {main}
+api ~> idp: JWKS, cached
+```
+
+The last edge is the important one: APIs fetch the public keys occasionally and cache them, then verify every token with no call to the IdP. If the IdP is down, logged-in users keep working until their access tokens expire, and longer if refresh can wait.
+
+<Viz kind="flow" spec={{"nodes":[["u","Browser",70,190,"client"],["app","App A",290,80],["idp","Identity provider (SSO)",290,300,"lb"],["db","User DB",530,300,"db"],["rl","Rate limiter",530,190,"cache"],["api","APIs",530,60]],"scenarios":[{"name":"SSO login","steps":[["u","app","open App A","Not logged in to App A."],["app","u","redirect to SSO","OpenID Connect authorization code flow."],["u","idp","email + password",""],["idp","rl","attempts for this account/IP?","Rate-limit and lock out brute-force attempts."],["idp","db","verify argon2id hash","Constant-time comparison; then ask for the MFA code."],["idp","u","SSO session cookie + code","The IdP remembers the user: later apps log in without a password prompt.","ok"],["app","idp","exchange code",""],["idp","app","ID token + access token","","ok"],["app","api","Bearer token","APIs verify the signature locally with cached public keys (JWKS).","ok"]]}]}} />
+
+### Single sign-on, step by step
+
+OpenID Connect builds on OAuth 2.0's authorization code flow. PKCE (Proof Key for Code Exchange) binds the code to the app instance that asked for it: the app sends a hash of a random secret at the start and the secret itself at the end, so an intercepted code is useless.
+
+```sequence title="OIDC authorization code flow with PKCE"
+B: Browser [browser]
+A: App A [server]
+I: Identity provider [auth]
+B -> A: GET /dashboard
+A --> B: 302 to IdP /authorize
+    client_id=app-a
+    code_challenge=SHA256(verifier)
+B -> I: GET /authorize?…
+note over I: SSO cookie valid? Else login + MFA
+I --> B: 302 to app with ?code=…
+B -> A: GET /callback?code=…
+A -> I: POST /token (code + verifier)
+I --> A: ID token, access, refresh {ok}
+A --> B: Set-Cookie: app session {ok}
+```
+
+When the same user opens App B, the IdP sees its SSO cookie and skips the password: one more round of redirects and they are in. That is all single sign-on is.
+
+## 6. Storing passwords
+
+A password hash must be **slow** (so each guess costs an attacker real compute), **salted** (a random value per password, so identical passwords hash differently and precomputed tables are useless) and ideally **memory-hard** (so attackers cannot cheaply parallelise guesses on GPUs). General-purpose hashes like SHA-256 are designed to be fast, which is exactly wrong here.
+
+OWASP's current guidance puts **Argon2id** first (minimum 19 MiB of memory, 2 iterations, parallelism 1), then **scrypt** (N = 2¹⁷, r = 8, p = 1), then bcrypt for legacy systems (which also silently ignores password bytes beyond 72). The code below uses scrypt because Node.js and Python both ship it; the structure is identical for Argon2id, which recent Node.js versions include as `crypto.argon2` and Go has in `golang.org/x/crypto/argon2`. Note the cost: with these scrypt parameters one hash took between 0.4 and 0.8 seconds on the laptop these examples were tested on, several times Argon2id's minimum. Measure on your servers and budget for your login peak.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="password.js"
+import { scrypt, randomBytes, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+
+const scryptAsync = promisify(scrypt);
+const PARAMS = { N: 2 ** 17, r: 8, p: 1 };   // OWASP's minimum for scrypt: 128 × N × r = 128 MiB per hash
+const maxmem = 256 * 1024 * 1024;           // Node's default cap (32 MiB) is too small for these parameters
+
+const derive = (password, salt, keylen, params) =>
+  scryptAsync(password.normalize('NFKC'), salt, keylen, { ...params, maxmem });
+
+// Stored format: scrypt$N=131072,r=8,p=1$<salt>$<key>. The parameters travel with the hash,
+// so they can be raised later without breaking existing accounts.
+export async function hashPassword(password) {
+  const salt = randomBytes(16);                              // unique per password: no rainbow tables
+  const key = await derive(password, salt, 32, PARAMS);
+  return `scrypt$N=${PARAMS.N},r=${PARAMS.r},p=${PARAMS.p}$${salt.toString('base64')}$${key.toString('base64')}`;
+}
+
+export async function verifyPassword(password, stored) {
+  const [alg, params, salt, expected] = stored.split('$');
+  if (alg !== 'scrypt') return false;
+  const { N, r, p } = Object.fromEntries(params.split(',').map((kv) => kv.split('=')).map(([k, v]) => [k, Number(v)]));
+  const want = Buffer.from(expected, 'base64');
+  const got = await derive(password, Buffer.from(salt, 'base64'), want.length, { N, r, p });
+  return timingSafeEqual(got, want);                         // constant time: no early exit on a mismatch
+}
+
+// After a successful login: if the stored parameters are older than PARAMS, hash again and save.
+export const needsRehash = (stored) => !stored.startsWith(`scrypt$N=${PARAMS.N},r=${PARAMS.r},p=${PARAMS.p}$`);
+
+// hashPassword('correct horse battery staple') →
+//   'scrypt$N=131072,r=8,p=1$46IY+/WpqfEsxMEvyN1R0Q==$8G5u/bNCxZXPInidnXgTmf+a6IOOW6uRXcrYXfeyDYg='
+// (a new salt every time). Hashes made here verify in the Python version, and vice versa.
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="password.py"
+import base64
+import hashlib
+import hmac
+import os
+import unicodedata
+
+N, R, P = 2**17, 8, 1             # OWASP's minimum for scrypt: 128 × N × r = 128 MiB per hash
+MAXMEM = 256 * 1024 * 1024        # OpenSSL's default cap (32 MiB) is too small for these parameters
+
+def _derive(password: str, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
+    data = unicodedata.normalize("NFKC", password).encode()
+    return hashlib.scrypt(data, salt=salt, n=n, r=r, p=p, maxmem=MAXMEM, dklen=dklen)
+
+def hash_password(password: str) -> str:
+    """Stored format: scrypt$N=131072,r=8,p=1$<salt>$<key>; the parameters travel with the hash."""
+    salt = os.urandom(16)                                    # unique per password: no rainbow tables
+    key = _derive(password, salt, N, R, P, 32)
+    b64 = lambda b: base64.b64encode(b).decode()
+    return f"scrypt$N={N},r={R},p={P}${b64(salt)}${b64(key)}"
+
+def verify_password(password: str, stored: str) -> bool:
+    alg, params, salt, expected = stored.split("$")
+    if alg != "scrypt":
+        return False
+    p = {k: int(v) for k, v in (kv.split("=") for kv in params.split(","))}
+    want = base64.b64decode(expected)
+    got = _derive(password, base64.b64decode(salt), p["N"], p["r"], p["p"], len(want))
+    return hmac.compare_digest(got, want)                    # constant time: no early exit on a mismatch
+
+def needs_rehash(stored: str) -> bool:
+    """After a successful login: older parameters mean hash again with the current ones and save."""
+    return not stored.startswith(f"scrypt$N={N},r={R},p={P}$")
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="password.go"
+package password
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"fmt"
+	"strings"
+
+	"golang.org/x/crypto/scrypt"
+	"golang.org/x/text/unicode/norm"
+)
+
+const n, r, p = 1 << 17, 8, 1 // OWASP's minimum for scrypt: 128 MiB per hash
+
+var b64 = base64.StdEncoding
+
+// Hash returns scrypt$N=131072,r=8,p=1$<salt>$<key>; the parameters travel with the hash.
+func Hash(password string) (string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	key, err := scrypt.Key([]byte(norm.NFKC.String(password)), salt, n, r, p, 32)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("scrypt$N=%d,r=%d,p=%d$%s$%s", n, r, p,
+		b64.EncodeToString(salt), b64.EncodeToString(key)), nil
+}
+
+func Verify(password, stored string) bool {
+	parts := strings.Split(stored, "$")
+	if len(parts) != 4 || parts[0] != "scrypt" {
+		return false
+	}
+	var sn, sr, sp int
+	if _, err := fmt.Sscanf(parts[1], "N=%d,r=%d,p=%d", &sn, &sr, &sp); err != nil {
+		return false
+	}
+	salt, err1 := b64.DecodeString(parts[2])
+	want, err2 := b64.DecodeString(parts[3])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	got, err := scrypt.Key([]byte(norm.NFKC.String(password)), salt, sn, sr, sp, len(want))
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(got, want) == 1 // constant time
+}
+
+func NeedsRehash(stored string) bool {
+	return !strings.HasPrefix(stored, fmt.Sprintf("scrypt$N=%d,r=%d,p=%d$", n, r, p))
+}
+```
+
+</Tab>
+</Tabs>
+
+Three details in that code matter in an interview. The **parameters are stored with the hash**, so you can raise the cost next year and upgrade each account at its next successful login (`needsRehash`). The comparison is **constant-time**, so response timing does not leak how many bytes matched. And the password is **Unicode-normalised** (NFKC) first, as NIST SP 800-63B recommends, so the same password typed on two keyboards that encode an accented letter differently still matches.
+
+## 7. Deep dives
+
+### Sessions or tokens?
+
+<Compare left="Server-side session (cookie)" right="Signed access token (JWT)">
+<div>
+
+- The cookie holds a random ID; the session lives in Redis or a database.
+- Revocation is instant: delete the session.
+- Every request needs a lookup, which is fine for one web app on its own domain.
+- With `HttpOnly`, `Secure` and `SameSite`, JavaScript cannot steal it and other sites cannot easily ride it.
+
+</div>
+<div>
+
+- The token carries its claims and a signature; any API verifies it with a public key, no lookup.
+- Scales across many services and domains, which is why SSO and APIs use it.
+- **Cannot be revoked before it expires** without adding a lookup back in, so keep it short-lived (minutes).
+- Pair it with a long-lived refresh token that the IdP can revoke.
+
+</div>
+</Compare>
+
+A common split: browsers talk to their own app with a session cookie, and the app's backend holds the access and refresh tokens it uses to call APIs. Tokens kept in browser JavaScript (for example in `localStorage`) can be stolen by any cross-site scripting bug.
+
+### Refresh token rotation and reuse detection
+
+Each refresh returns a **new** refresh token and retires the old one. If a retired token is ever presented again, either the legitimate client or a thief is replaying it, and the IdP cannot tell which, so it revokes the whole family and forces a fresh login:
+
+```sql title="Rotate, or detect reuse"
+-- The presented token must be current: mark it used, then issue a child in the same family.
+UPDATE refresh_tokens SET used_at = now()
+WHERE token_hash = $1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+RETURNING family_id, user_id;
+
+-- No row came back but the hash exists with used_at set? That is reuse: revoke the family.
+UPDATE refresh_tokens SET revoked_at = now()
+WHERE family_id = $2 AND revoked_at IS NULL;
+```
+
+### Rotating signing keys
+
+Every token names its key in the `kid` header. Rotation is a three-step dance: publish the **next** public key in the JWKS a day before use, so every API's cache has it; switch signing to it; keep the old public key published until every token it signed has expired. APIs cache the JWKS for hours and, on an unknown `kid`, refetch at most once a minute, so a forged `kid` cannot turn into a flood of requests to the IdP.
+
+### Attacks, and the rule that stops each
+
+| Attack | Defence |
+| --- | --- |
+| Credential stuffing (leaked passwords from other sites) | Rate limits per account and per IP **before hashing**; reject known-breached passwords at sign-up (NIST 800-63B asks for this); MFA |
+| Online guessing of one account | Per-account limits with growing delays rather than hard lockouts, which attackers can use to lock users out |
+| Account enumeration | The same response and similar timing for "no such email" and "wrong password": hash against a dummy value when the email is unknown; password reset always says "if that account exists, we sent an email" |
+| Phishing | Passkeys (WebAuthn) are bound to the real domain and cannot be typed into a fake site; one-time codes can be relayed |
+| Session fixation | Issue a new session ID at login; never accept one from the URL |
+| CSRF on cookie-authenticated endpoints | `SameSite` cookies plus a CSRF token on state-changing requests |
+| Stolen authorization code | PKCE, and exact matching of registered redirect URIs |
+| Leaked database | Slow salted hashes; refresh and reset tokens stored only as hashes; MFA secrets encrypted |
+
+### Multi-factor authentication
+
+Time-based one-time passwords (TOTP, RFC 6238) are cheap and much better than nothing. Passkeys are better still: the private key never leaves the user's device and the browser only signs for the real domain, which makes them resistant to phishing. SMS codes are the weakest option because phone numbers can be hijacked.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| IdP down | No new logins; existing access tokens keep working until expiry | Multi-region IdP; APIs never depend on it per request |
+| Credential stuffing wave | Hash CPU exhausted, real users locked out | Rate limits and bot checks before the hash; autoscale hash workers |
+| Signing key leaked | Anyone can mint tokens | Keys in a KMS; emergency rotation removes the old key from JWKS; short token lifetimes bound the damage |
+| JWKS fetch fails | APIs cannot verify new `kid`s | Cache keys for hours; publish next keys a day early |
+| Refresh token stolen | Attacker keeps access | Rotation with reuse detection revokes the family |
+| Database leak | Hashes exposed | Memory-hard hashes with high cost; force resets for affected users |
+| Clock skew between IdP and APIs | Fresh tokens rejected as "not yet valid" | Allow a small leeway (seconds) on `iat` and `exp`; NTP everywhere |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the two paths out loud: "Password checks are rare and deliberately slow, so they get rate limits in front; token checks are on every request, so they are local signature checks with cached public keys." Then name the specifics: Argon2id or scrypt with per-user salts, OIDC authorization code with PKCE, short-lived JWTs plus rotating refresh tokens with reuse detection, `kid` and JWKS for key rotation, `HttpOnly` `Secure` `SameSite` cookies. Interviewers often follow up with "how do you revoke a JWT?" The honest answer is that you mostly cannot, so you keep it short and revoke the refresh token.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why must API servers verify access tokens locally instead of asking the identity provider about each one?" options={["JWTs cannot be sent over the network", "At hundreds of thousands of checks per second, a network call per request adds latency everywhere and makes the IdP a dependency of every endpoint", "The IdP does not know which tokens it issued", "Local verification can revoke tokens instantly"]} answer={1}>
+
+A signature check with a cached public key costs microseconds and needs nothing else to be up. Calling the IdP per request would put its latency and availability on the path of every API call. The price is that a valid token cannot be revoked before it expires, so lifetimes are kept to minutes.
+
+</MCQ>
+
+<MCQ q="A refresh token that was already rotated is presented again. What should the identity provider do?" options={["Accept it, since it was valid once", "Issue a new token but log a warning", "Reject it and revoke the whole token family, forcing a new login", "Lock the user's account permanently"]} answer={2}>
+
+Reuse of a retired token means two parties hold it, and the server cannot tell which is legitimate. Revoking the family cuts off the thief at the cost of one extra login for the real user. Permanent lockout would hand attackers a way to deny service.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why should rate limiting happen before the password hash, not after?">
+
+The hash is deliberately expensive: at about 100 ms of CPU each, 10,000 guesses a second would need around 1,000 cores. If attackers reach the hash freely, they exhaust your CPU and real users cannot log in. Cheap counters in Redis per account and per IP must reject excess attempts first.
+
+</Question>
+
+<Question q="What does PKCE protect against?">
+
+An authorization code intercepted on its way back to the app (for example by another app registered for the same URL scheme on a phone). The app sent a hash of a random verifier at the start; only the holder of the verifier can exchange the code at the token endpoint, so a stolen code is useless.
+
+</Question>
+
+<Question q="How do you rotate token signing keys without rejecting valid tokens?">
+
+Publish the new public key in the JWKS before using it, so API caches pick it up; switch signing to it; keep the old public key published until all tokens it signed have expired. Tokens carry `kid`, so APIs know which key to use.
+
+</Question>
+
+<Question q="How do you stop a login form from revealing which email addresses have accounts?">
+
+Return the same message for unknown email and wrong password, and make the timing similar by running the hash against a dummy value when the email does not exist. Password reset should always say an email was sent if the account exists.
+
+</Question>
+
+<Question q="Why store refresh tokens as hashes?">
+
+They are long-lived credentials. If the database leaks, hashed tokens cannot be replayed. Because they are long random strings, a fast hash such as SHA-256 is enough: there is nothing to guess, unlike a human-chosen password.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Passwords: Argon2id or scrypt, a random salt each, parameters stored with the hash, constant-time comparison.
+- Rate-limit before hashing, and give identical answers whether or not an account exists.
+- SSO is OIDC's authorization code flow with PKCE; the IdP's cookie is what makes the second app instant.
+- Access tokens are short-lived JWTs verified locally via JWKS; refresh tokens rotate and detect reuse.
+- Private keys stay in a KMS; publish the next key before you use it.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html): Argon2id, scrypt, bcrypt and PBKDF2 parameters.
+- [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html): login responses, enumeration, throttling and MFA.
+- [NIST SP 800-63B: Authentication and Lifecycle Management](https://pages.nist.gov/800-63-4/sp800-63b.html): passwords, breached-password checks and authenticators.
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) and [RFC 7636: PKCE](https://www.rfc-editor.org/rfc/rfc7636).
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700): redirect URI matching, refresh token protection and more.
+- [RFC 7519: JSON Web Token](https://www.rfc-editor.org/rfc/rfc7519).
+
+</Reading>

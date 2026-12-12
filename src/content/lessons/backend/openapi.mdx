@@ -1,0 +1,985 @@
+---
+title: "OpenAPI:"
+subtitle: "The Contract Between Clients and Servers"
+kind: chapter
+number: 28
+module: architecture-and-delivery
+summary: "In which three copies of the same knowledge drift apart, we give network calls the signatures that compilers give functions, trace OpenAPI from Wordnik to the Linux Foundation, build a complete 3.1 description field by field, compare code-first with design-first in three languages, and run a pipeline from linter to mock server to generated code to request validation, contract tests and breaking-change checks."
+epigraph:
+  quote: "We often code faster than we can document."
+  cite: "Tony Tam, on why Swagger was born"
+legacyId: 28
+---
+
+<Outcomes>
+
+- Explain why HTTP APIs drift, and how a machine-readable contract stops it.
+- Read and write an OpenAPI 3.1 description: paths, operations, parameters, request bodies, responses, schemas, components and security schemes.
+- Choose between code-first and design-first, and generate the description from code in Node.js, Python or Go.
+- Lint a description, mock it, and generate typed clients and server interfaces from it.
+- Validate requests against the spec, and test a running server against it.
+- Tell breaking from non-breaking changes, and stop breaking ones in CI.
+
+</Outcomes>
+
+## Three Copies of the Truth
+
+Look again at the **task board**. Its route table has about six routes; take one, `/api/move`. It accepts a **JSON body** with three fields, `taskId`, `to` and `actor`, and depending on what happens below, responds **200**, **400** or **404** for client problems, or **500** or **502** when something breaks on the server. The React frontend "knows" all of this: the path, the three fields, and that **404 means the task doesn’t exist**.
+
+Where does that knowledge live? In **three places**: the **backend handler** that reads the body; the **frontend** fetch or Axios call; and perhaps a **document** someone wrote. Three copies of one truth, and the problem is **keeping them in sync**.
+
+Here is how it fails. A teammate renames `to` to `column`. They update the handler, and they must update the frontend, or validation fails. But the **document enforces nothing**, so they forget it. A couple of sprints later, a new engineer integrates the endpoint on another page. They trust the document, which claims to be the source of truth, send the **old field name**, and get a **validation error**. That is the problem of **multiple sources of truth**.
+
+```arch title="Three copies of one truth, a few sprints after a rename"
+direction down
+pr: Rename to → column [code] (one pull request)
+fe: Frontend call [browser] (sends column) {ok}
+doc: Wiki page [file] (still says to) {err}
+np: New page, weeks later [browser] (trusts the wiki, sends to)
+be: Backend handler [server] (reads column) {ok}
+pr -> fe: updated
+pr -x doc: forgotten
+doc -> np
+np -> be: 400 validation error {err}
+pr -> be: updated
+```
+
+## Signatures Across the Network
+
+This problem only appears **across a network hop**. Inside a Go codebase, a function has a **signature**. Rename a struct field, or change a type from string to integer, and every call site fails **at compile time**; you catch it while developing. Across **HTTP** there are **no signatures**. Renamed fields and changed types surface only **at runtime**, in production, unless you do what this chapter describes.
+
+The idea: **give remote calls a signature too**. Pin down the **routes**, the **path and query parameters**, the **body fields** down to each field’s **type**, and every **response** an endpoint can return. Put it in one central document that is not prose but **machine-readable**, so the contract can be **enforced** across the network. That document is an **OpenAPI** description.
+
+## What an OpenAPI Description Is
+
+**Just a file**, in **JSON or YAML** (both fully supported), listing your API’s endpoints and, for each, its **inputs, outputs and behaviour**. The official definition holds three ideas. It is **language-agnostic**: it documents behaviour, not whether you wrote Go, Node, Python, Java or PHP. It is **for humans and computers**: people get interactive docs, programs parse it to generate code and validation. And it means you **need nothing else**: not the source code, not an outdated text document, not the browser’s network tab. **The file alone is enough.**
+
+## A Short History
+
+In **2010**, a startup called **Wordnik** had an API, about **six engineers**, and customers wanting **SDKs** in Python, PHP, JavaScript and more, each with documentation. **Tony Tam** started a specification, because, as he put it, **"we often code faster than we can document."** The idea: the server **describes itself in a JSON file**, and different programs read it for different purposes, one rendering friendly documentation, another **generating client libraries** in any language. The only requirement is that the description **reflects the truth**. Why JSON and not prose? So that **any program can parse, search and act on it**.
+
+A designer at Wordnik named the project **"Swagger."** **Swagger 1.0** was open-sourced in **2011**; **2.0** followed in **2014**, and adoption grew. In **2015**, **SmartBear** bought it and **donated the specification to the Linux Foundation**, where the **OpenAPI Initiative** was formed with founding members including **Google, Microsoft, IBM** and **PayPal**. In **January 2016** it was renamed **OpenAPI**, with no change in content: OpenAPI 2.0 **is** Swagger 2.0.
+
+```stack title="From Swagger to OpenAPI"
+2010 | Swagger begins at Wordnik | the server describes itself in JSON
+2011 | Swagger 1.0 | open-sourced
+2014 | Swagger 2.0 | the version that spread everywhere
+2015 | OpenAPI Initiative | the spec goes to the Linux Foundation {accent}
+2016 | Renamed OpenAPI | OpenAPI 2.0 is Swagger 2.0
+2017 | OpenAPI 3.0 | components, requestBody, servers
+2021 | OpenAPI 3.1 | full JSON Schema, webhooks {ok}
+2025 | OpenAPI 3.2 | streaming, the QUERY method, nested tags
+```
+
+The newest version is **3.2**, released in 2025. In practice, **tool support lags every release**: a lot of tooling still reads only **3.0**, support for **3.1** is good but uneven, and 3.2 support is still arriving. **Check what your generator, validator and docs renderer understand before you pick a version**, and pin it. This chapter writes **3.1**, the version where OpenAPI schemas finally became plain **JSON Schema**.
+
+## What One File Gives You
+
+1. **Documentation**, often **interactive**: tools like **Swagger UI** and **Scalar** let readers paste a sample body, add an **access token**, make real calls and inspect responses.
+2. **Client generation**: ready-made functions to call your API, instead of hand-written fetch calls.
+3. **Server generation**: interfaces and boilerplate, protected against drift.
+4. **Automatic validation**: libraries and gateways check incoming parameters and bodies against the spec, so you don’t rewrite validation code.
+5. **Testing and change control**: tools send generated requests to your real server, and diff two versions of the spec to catch breaking changes.
+
+I consider it one of the **most useful, productive things you can add to a codebase**. Backend, frontend and infrastructure engineers all benefit.
+
+## Four Confusing Terms
+
+| Term | Meaning |
+| --- | --- |
+| OpenAPI Specification (OAS) | The **rules**: which fields must exist and what they mean |
+| OpenAPI Description (OAD) | **Your file**, following those rules: usually `openapi.yaml` or `openapi.json` |
+| OpenAPI Initiative (OAI) | The **organisation** maintaining the spec, part of the **Linux Foundation** |
+| Swagger | The spec’s **old name**; today, SmartBear’s family of **tools**, such as Swagger UI and Swagger Editor |
+
+So when someone says "the Swagger file," they mean the OpenAPI description; "Swagger UI" is the tool that renders it. As for format: **YAML 1.2 is a superset of JSON**, and most people prefer it because **JSON doesn’t allow comments**.
+
+<Ornament />
+
+## The Minimal File
+
+```wire title="The smallest valid OpenAPI 3.1 description"
+openapi: 3.1.1  # The version of the specification this file follows
+info:  # Required: what this API is
+  title: Task Board API  # ^
+  version: 1.0.0  # Your API's version, not the spec's
+paths: {}  # Endpoints go here; empty for now
+```
+
+Three fields. `openapi` declares which **spec version** the file follows. `info` gives a **title** and a **version**. `paths` lists the endpoints. A common confusion: there are **two versions** here. `openapi: 3.1.1` is the **spec’s** version; `info.version` is **your API’s** version (the versioning we discussed in [the routing chapter](/backend/routing/)). Formally, `openapi` and `info` are required, plus **at least one** of `paths`, `components` or `webhooks`. Optional root fields include `servers`, `security` and `tags`.
+
+## Servers and Paths
+
+`servers` is a **list**, because your API lives in several places: local, staging, production. Write each **base URL once**; from then on, paths are relative. `paths` is a **map** whose keys start with `/`. Each value is a **path item**: everything you can do at that URL, with **one entry per HTTP method**. `/api/board` has a **get**; `/api/move` has a **post**. To fetch one entity by ID, HTTP semantics call for a **path parameter**, and since the ID can’t be known in advance, the segment is written in **curly braces**: `/api/tasks/{taskId}`.
+
+```yaml title="servers and paths"
+servers:
+  - url: http://localhost:8080
+    description: Local
+  - url: https://api.example.com
+    description: Production
+paths:
+  /api/tasks/{taskId}:     # a path item; {taskId} is a path parameter
+    get: …                 # one operation per method
+  /api/move:
+    post: …
+```
+
+## Operations
+
+Each method under a path is an **operation**, with a one-line `summary`, a longer `description` (which supports **Markdown**), `tags` to group endpoints in rendered docs, and an `operationId`. My advice: **write the operationId like a function name**, such as `getBoard` or `moveTask`, because code generators turn each operation into a **real function** your client calls. It must be **unique across the whole file**. Operations also hold **parameters**, a **request body** and **responses**.
+
+## Parameters
+
+The `in` field says where a parameter lives: **path**, **query**, **header** or **cookie**. On the task board, the **poll** endpoint takes `since` as a **query** parameter, an integer meaning the last sequence number the client saw. The **events** stream accepts the same value as a **header**, `Last-Event-ID`, which the **browser itself sends** when it reconnects. Each parameter has a `name`, `in`, a `required` flag and a `schema`. **Path parameters must always be required**; an optional one would describe two different URLs.
+
+```yaml title="A query parameter with a type, a minimum and a default"
+parameters:
+  - name: since
+    in: query
+    required: false
+    description: The last sequence number the client has seen.
+    schema:
+      type: integer
+      minimum: 0
+      default: 0
+```
+
+## Request Bodies
+
+POST, PUT and PATCH bodies go under `requestBody`, described by `content`: a map from **media type** (the `Content-Type` label) to the body’s **schema**. Usually that is `application/json`; `multipart/form-data` for **file uploads**; `application/x-www-form-urlencoded` for classic HTML forms. For `/api/move`, `taskId` and `to` are **required**, while `actor` is **optional** and the backend **defaults it to "guest."** Notice what just happened: the spec stated backend behaviour **without anyone reading backend code**. That is the whole point.
+
+## Responses
+
+Responses are keyed by **status code**, **in quotes**. Each needs a `description` and usually `content`, shaped like a request body but describing what comes back.
+
+| Status | Meaning for /api/move |
+| --- | --- |
+| 200 | Returns the resulting **event** |
+| 400 | An **error** object: invalid input |
+| 404 | No task with that ID |
+| 502 | The move **succeeded**, but publishing to the **message bus** failed |
+
+Here is the whole operation, with a note on each line that matters:
+
+```wire title="The move operation, line by line"
+paths:
+  /api/move:  # A path item: everything you can do at this URL
+    post:  # One operation per HTTP method
+      operationId: moveTask  # Becomes a function name in generated code
+      summary: Move a task to another column
+      tags: [tasks]  # Groups endpoints in rendered docs
+      requestBody:
+        required: true
+        content:
+          application/json:  # The media type, as in Content-Type
+            schema:
+              $ref: "#/components/schemas/MoveRequest"  # Defined once, reused
+      responses:
+        "200":  # Status codes are quoted strings
+          description: The resulting event  # Required on every response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Event"
+        "400":
+          $ref: "#/components/responses/BadRequest"  # Whole responses can be reused too
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          description: Saved, but publishing to the bus failed
+```
+
+## Schemas
+
+**Schema objects** describe data, which is what clients rely on most. The types are **string, number, integer, boolean, array, object** and **null**. Objects have **properties**, which may themselves be objects, and a `required` list. Strings can carry `minLength`, `maxLength`, a regex `pattern`, a `format` such as `date-time` or `email`, or an `enum` of allowed values (a status of active, inactive or deleted). Numbers take `minimum` and `maximum`. Arrays describe their `items`. Combine them, and you can describe almost any structure.
+
+These are **JSON Schema** rules. In OpenAPI **3.0**, schemas were a dialect that differed from JSON Schema in annoying ways; **3.1** adopted JSON Schema 2020-12 itself. If you read older specs or tutorials, these are the differences you will trip on:
+
+| You want | OpenAPI 3.0 | OpenAPI 3.1 |
+| --- | --- | --- |
+| A value that may be null | `nullable: true` | `type: [string, "null"]` |
+| Example values in a schema | `example: t1` | `examples: [t1]` |
+| A field fixed to one value | `enum: [task.moved]` | `const: task.moved` |
+| An exclusive bound | `exclusiveMinimum: true` with `minimum: 0` | `exclusiveMinimum: 0` |
+| Webhooks you send | not supported | a top-level `webhooks` map |
+
+## Reuse with Components
+
+Repeating the same Event or Error shape under every response invites drift inside the spec itself. Define shared pieces once under `components` (`schemas`, `parameters`, `responses`, `securitySchemes`, and more) and point to them with `$ref`, as the operation above does. A `$ref` is a JSON pointer into the document: `#/components/schemas/Event` means "from the root, into `components`, then `schemas`, then `Event`."
+
+```yaml title="Shared schemas"
+components:
+  schemas:
+    Column:
+      type: string
+      enum: [todo, doing, done]
+    Event:
+      type: object
+      required: [seq, type, taskId, to]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        type: { const: task.moved }
+        taskId: { type: string }
+        to: { $ref: "#/components/schemas/Column" }
+```
+
+## Security Schemes
+
+The **security** section describes how clients authenticate. You declare **schemes** under `components.securitySchemes`, then **require** them with a `security` list, either at the root (for every operation) or on one operation. The common scheme types are `http` (with `scheme: bearer` or `basic`), `apiKey` (a key in a header, query parameter or cookie), `oauth2` (with its flows and scopes), `openIdConnect`, and, since 3.1, `mutualTLS`.
+
+```yaml title="A bearer token everywhere, except where an operation opts out"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT       # a hint for humans and docs; not enforced
+security:
+  - bearerAuth: []            # applies to every operation
+paths:
+  /api/poll:
+    get:
+      security: []            # an empty list: this operation is public
+```
+
+Rendered docs turn this into an **Authorize** button, generated clients add the header for you, and mock servers reject calls without it.
+
+## The Whole File
+
+Put the pieces together and you get a description of the task board that a new engineer, a code generator or an AI agent can use without reading a line of backend code. Every `$ref` resolves, every operation has a unique `operationId`, and every path parameter is declared and required:
+
+```yaml title="openapi.yaml: the task board, in OpenAPI 3.1"
+openapi: 3.1.1
+info:
+  title: Task Board API
+  version: 1.2.0
+  summary: Move tasks between columns and follow the board live.
+  contact:
+    name: Board team
+    email: board-team@example.com
+servers:
+  - url: http://localhost:8080
+    description: Local
+  - url: https://api.example.com
+    description: Production
+security:
+  - bearerAuth: []                     # every operation needs a token, unless it says otherwise
+tags:
+  - name: tasks
+    description: Reading and moving tasks
+
+paths:
+  /api/tasks/{taskId}:
+    get:
+      operationId: getTask
+      summary: Get one task
+      tags: [tasks]
+      parameters:
+        - $ref: "#/components/parameters/TaskId"
+      responses:
+        "200":
+          description: The task
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/move:
+    post:
+      operationId: moveTask
+      summary: Move a task to another column
+      description: Moves the task, then publishes a `task.moved` event to the message bus.
+      tags: [tasks]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MoveRequest"
+            example:
+              taskId: t1
+              to: done
+      responses:
+        "200":
+          description: The resulting event
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Event"
+              example:
+                seq: 42
+                type: task.moved
+                taskId: t1
+                to: done
+                actor: guest
+                at: "2026-12-12T09:41:07Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          description: The move was saved, but publishing the event failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+
+  /api/poll:
+    get:
+      operationId: pollEvents
+      summary: Events after a sequence number
+      tags: [tasks]
+      security: []                     # public: no token needed
+      parameters:
+        - name: since
+          in: query
+          required: false
+          description: The last sequence number the client has seen.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Events newer than `since`, oldest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Event"
+
+  /api/events:
+    get:
+      operationId: streamEvents
+      summary: Live events as a server-sent event stream
+      tags: [tasks]
+      security: []
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Sent by the browser when it reconnects.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: A stream of `task.moved` events
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    TaskId:
+      name: taskId
+      in: path
+      required: true                   # path parameters must always be required
+      schema:
+        type: string
+        pattern: "^t[0-9]+$"
+
+  schemas:
+    Column:
+      type: string
+      enum: [todo, doing, done]
+    Task:
+      type: object
+      required: [id, title, column]
+      properties:
+        id:
+          type: string
+          examples: [t1]
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        column:
+          $ref: "#/components/schemas/Column"
+        assignee:
+          type: [string, "null"]       # 3.1: a JSON Schema type array, not nullable: true
+    MoveRequest:
+      type: object
+      required: [taskId, to]
+      additionalProperties: false      # reject unknown fields such as "column"
+      properties:
+        taskId:
+          type: string
+        to:
+          $ref: "#/components/schemas/Column"
+        actor:
+          type: string
+          default: guest
+    Event:
+      type: object
+      required: [seq, type, taskId, to, actor, at]
+      properties:
+        seq:
+          type: integer
+          minimum: 1
+        type:
+          const: task.moved
+        taskId:
+          type: string
+        to:
+          $ref: "#/components/schemas/Column"
+        actor:
+          type: string
+        at:
+          type: string
+          format: date-time
+    Problem:                           # RFC 9457 problem details
+      type: object
+      required: [title, status]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+
+  responses:
+    BadRequest:
+      description: The body or parameters are invalid
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Unauthorized:
+      description: Missing or invalid bearer token
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: No task with that ID
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+```
+
+Two lines deserve a second look. `additionalProperties: false` on `MoveRequest` means a client still sending `column` gets a clear validation error naming the unknown field, instead of a confusing "`to` is required." And errors use the standard **problem details** shape (`application/problem+json`, RFC 9457), so every error from every endpoint looks the same.
+
+<MCQ q="In an OpenAPI 3.1 description, how do you say that `assignee` is a string that may also be `null`?" options={["`nullable: true` next to `type: string`", "`type: [string, \"null\"]`", "Leave `assignee` out of the `required` list", "`x-nullable: true`"]} answer={1}>
+
+3.1 uses JSON Schema, where a type can be a list. `nullable` was the OpenAPI 3.0 keyword and is gone in 3.1. Leaving a field out of `required` says it may be **absent**, which is a different thing from being present with the value `null`.
+
+</MCQ>
+
+<Ornament />
+
+## Code-First vs Design-First
+
+The spec is the contract that both server and client build on. Which comes first? In **code-first**, you write the handlers and services, then **derive** the description, from annotations above handlers or from the types themselves; the file is a **by-product**. In **design-first** (contract-first), you write the **description first**, then the server, clients, mocks and tests from it; **the contract is the source of truth**.
+
+<Compare left="Code-first" right="Design-first">
+<div>
+
+```flow title="Code-first"
+code: Handlers and types [code] (the source of truth) {accent}
+gen: Framework or generator [worker]
+spec: openapi.json [file] (a by-product)
+out: Docs and clients [browser]
+code -> gen {main}
+gen -> spec {main}
+spec -> out {main}
+```
+
+Fast to start, and the spec can’t disagree with the code. But the API’s shape is decided by whoever writes the handler, and reviewed only after it exists.
+
+</div>
+<div>
+
+```flow title="Design-first"
+spec: openapi.yaml [file] (reviewed first) {accent}
+fe: Frontend [browser] (against a mock)
+be: Backend [server] (implements interfaces)
+test: Contract tests [monitor] (check the backend)
+spec -> fe
+spec -> be
+be -> test
+```
+
+The API is reviewed as a design, before code. Both sides build in parallel; generators and tests keep the code honest.
+
+</div>
+</Compare>
+
+The Swagger team began code-first (they had a server and wanted a file from it) but concluded, in a **2013** talk, that **contract-first makes more sense**. My path was the same: I started by bolting OpenAPI onto existing servers, but on almost every new project for years I have gone design-first. **Frontend and backend start in parallel**, with no one waiting, because both agreed on behaviour. And it suits the **age of AI agents**: settle the contract with your agents first, then run **one agent on the server and another on the frontend**, neither blocking the other.
+
+## Code-First in Practice
+
+In **Tasker**, the production Go app, I use a code-driven approach: **Zod** schemas define the data; a **ts-rest** contract maps them to paths and methods; a generator turns the contract into `openapi.json`; and the Go server **serves** that file for interactive docs. I never hand-write `openapi.json`, which is one reason I haven’t covered every corner of the spec. You need to understand three things per endpoint: **the path**, **the inputs** (query, path, headers, body) and **the responses** (schemas and status codes). Everything else is JavaScript objects.
+
+I prefer this to comment annotations above handlers: real code is **easier to maintain and harder to let drift** than comments. Every ecosystem has a good option, and **FastAPI** in Python integrates beautifully: it reads your handlers’ **type annotations**, generates the description in the background, and serves it. Here is `moveTask`, code-first, in three stacks:
+
+<Tabs>
+<Tab label="Node.js">
+
+```ts title="contract.ts (ts-rest + Zod)"
+import { initContract } from '@ts-rest/core';
+import { generateOpenApi } from '@ts-rest/open-api';
+import { z } from 'zod';
+
+const c = initContract();
+
+const Column = z.enum(['todo', 'doing', 'done']);
+const Event = z.object({
+  seq: z.number().int().min(1),
+  type: z.literal('task.moved'),
+  taskId: z.string(),
+  to: Column,
+  actor: z.string(),
+});
+const Problem = z.object({ title: z.string(), status: z.number().int() });
+
+export const contract = c.router({
+  moveTask: {
+    method: 'POST',
+    path: '/api/move',
+    summary: 'Move a task to another column',
+    body: z.object({
+      taskId: z.string(),
+      to: Column,
+      actor: z.string().default('guest'),
+    }),
+    responses: { 200: Event, 400: Problem, 404: Problem },
+  },
+});
+
+// The same contract types the server and the client, and produces the spec.
+export const spec = generateOpenApi(
+  contract,
+  { info: { title: 'Task Board API', version: '1.2.0' } },
+  { setOperationId: true },   // operationId: moveTask, from the key above
+);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI + Pydantic)"
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI(title="Task Board API", version="1.2.0")
+
+Column = Literal["todo", "doing", "done"]
+
+
+class MoveRequest(BaseModel):
+    taskId: str
+    to: Column
+    actor: str = "guest"
+
+
+class Event(BaseModel):
+    seq: int
+    type: Literal["task.moved"] = "task.moved"
+    taskId: str
+    to: Column
+    actor: str
+
+
+@app.post(
+    "/api/move",
+    operation_id="moveTask",
+    tags=["tasks"],
+    responses={404: {"description": "No task with that ID"}},
+)
+async def move_task(body: MoveRequest) -> Event:
+    task = await board.get(body.taskId)               # your data layer
+    if task is None:
+        raise HTTPException(status_code=404, detail="no such task")
+    return await board.move(task, body.to, body.actor)
+
+# FastAPI serves the generated description at /openapi.json,
+# with Swagger UI at /docs and ReDoc at /redoc.
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (Huma on net/http, Go 1.22+)"
+package main
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
+)
+
+type Event struct {
+	Seq    int    `json:"seq" minimum:"1"`
+	Type   string `json:"type" enum:"task.moved"`
+	TaskID string `json:"taskId"`
+	To     string `json:"to" enum:"todo,doing,done"`
+	Actor  string `json:"actor"`
+}
+
+type MoveInput struct {
+	Body struct {
+		TaskID string `json:"taskId"`
+		To     string `json:"to" enum:"todo,doing,done"`
+		Actor  string `json:"actor,omitempty" default:"guest"`
+	}
+}
+
+type MoveOutput struct {
+	Body Event
+}
+
+func main() {
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("Task Board API", "1.2.0"))
+
+	huma.Register(api, huma.Operation{
+		OperationID: "moveTask",
+		Method:      http.MethodPost,
+		Path:        "/api/move",
+		Summary:     "Move a task to another column",
+		Tags:        []string{"tasks"},
+	}, func(ctx context.Context, in *MoveInput) (*MoveOutput, error) {
+		ev, err := board.Move(ctx, in.Body.TaskID, in.Body.To, in.Body.Actor) // your data layer
+		if err != nil {
+			return nil, huma.Error404NotFound("no such task")
+		}
+		return &MoveOutput{Body: ev}, nil
+	})
+
+	http.ListenAndServe(":8080", mux) // also serves /openapi.json and docs at /docs
+}
+```
+
+</Tab>
+</Tabs>
+
+In all three, the published schema and the request validation come from **one definition**, so the docs can’t drift from what the server actually accepts. One difference to notice: **FastAPI answers an invalid body with 422**, not 400, and documents that response automatically. Whatever your framework does, the point of a contract is that the spec **says so**, and clients can rely on it.
+
+## A Design-First Pipeline
+
+The task board had **no description**; it is small and new, which makes it a perfect place to build the design-first habit. With the file written, one source of truth feeds every tool:
+
+```arch title="One file feeds the whole toolchain"
+spec: openapi.yaml [file] (the contract) {accent}
+spectral: Spectral [search] (lint)
+prism: Prism [server] (mock server)
+docs: Scalar, Swagger UI [browser] (interactive docs)
+ts: openapi-typescript [code] (typed TypeScript client)
+oapi: oapi-codegen [code] (Go server interfaces)
+st: Schemathesis [monitor] (contract tests)
+diff: oasdiff [code] (breaking-change check)
+spec -> spectral, prism, docs, ts, oapi, st, diff
+```
+
+1. **Lint with Spectral.** Like ESLint for your spec: it flags a missing description, an operation with no `operationId`, a response with no schema. It needs a ruleset file; the built-in OpenAPI rules are one line. In my demo it found **three** problems (no **contact** in `info`, and two operations without descriptions); I fixed them, and it passed.
+2. **Mock with Prism.** It reads the spec, before any backend exists, and serves the **examples** you documented, validating every request against the schemas. A frontend team builds against it while the backend team writes handlers. Calling the board endpoint returned the spec’s example; move accepted the documented schema.
+3. **Generate the client** with **openapi-typescript** (types from your schemas) and **openapi-fetch** (the calls). Misspell a field or pass the wrong type, and the **compiler** complains.
+4. **Generate the server** with **oapi-codegen** for Go (other languages have equivalents). It writes **interfaces** your handlers must satisfy. I added a field to the spec and regenerated, and the **build failed at the handler**: the contract now **enforces** the implementation.
+5. **Render docs** from the same file: **Swagger UI** with its "Try it out" button, **ReDoc**, or **Scalar**, my favourite for its clean, modern UI.
+6. **Test the real server with Schemathesis.** It generates **valid and invalid** requests from your schemas, sends them to the running server, and flags every response that breaks the contract, or crashes it.
+
+```yaml title=".spectral.yaml"
+extends: ["spectral:oas"]
+```
+
+```sh title="The pipeline as commands"
+npx @stoplight/spectral-cli lint openapi.yaml
+npx @stoplight/prism-cli mock openapi.yaml          # listens on http://127.0.0.1:4010
+npx openapi-typescript openapi.yaml -o api.d.ts
+oapi-codegen -generate types,chi-server \
+  -package api openapi.yaml > api/api.gen.go
+schemathesis run openapi.yaml --url http://localhost:8080
+```
+
+```text frame="terminal" title="Spectral's report in my demo (path trimmed)"
+$ npx @stoplight/spectral-cli lint openapi.yaml
+openapi.yaml
+  2:6   warning  info-contact           Info object must have "contact" object.                         info
+ 13:10  warning  operation-description  Operation "description" must be present and non-empty string.  paths./api/board.get
+ 31:10  warning  operation-description  Operation "description" must be present and non-empty string.  paths./api/move.post
+
+✖ 3 problems (0 errors, 3 warnings, 0 infos, 0 hints)
+```
+
+And the mock answers with the example from the spec, before a single handler exists:
+
+```text frame="terminal" title="Calling the Prism mock"
+$ curl -s -X POST http://127.0.0.1:4010/api/move \
+    -H 'Authorization: Bearer test' -H 'Content-Type: application/json' \
+    -d '{"taskId":"t1","to":"done"}'
+{"seq":42,"type":"task.moved","taskId":"t1","to":"done","actor":"guest","at":"2026-12-12T09:41:07Z"}
+```
+
+Send the old field name instead, and Prism rejects the request against the schema, exactly as the real server will.
+
+<Callout kind="warning" title="Check each tool’s OpenAPI version">
+
+Not every tool in this pipeline reads every version. oapi-codegen, like several generators, was built for **3.0** and has long had incomplete 3.1 support; 3.1-only features such as `type: [string, "null"]` are where that shows. Before you adopt a tool, run it on your real file. If one critical tool lags, some teams keep the spec in the older version until it catches up.
+
+</Callout>
+
+## Generating Clients
+
+The typed client is where design-first pays off daily:
+
+```ts title="client.ts: the renamed field is caught at compile time"
+import createClient from 'openapi-fetch';
+import type { paths } from './api';                 // generated by openapi-typescript
+
+const api = createClient<paths>({
+  baseUrl: 'http://localhost:8080',
+  headers: { Authorization: `Bearer ${token}` },
+});
+
+const { data, error } = await api.POST('/api/move', {
+  body: { taskId: 't1', to: 'done' },
+});
+if (data) console.log(data.seq);                    // typed as number
+
+// body: { taskId: 't1', column: 'done' }
+//   -> compile error: 'column' does not exist in the request body type
+```
+
+The generated file contains **only types**, so it adds nothing to your bundle; `openapi-fetch` is a thin wrapper over `fetch`. For other languages, **OpenAPI Generator** produces full client libraries from the same file (it runs on Java):
+
+```sh
+npx @openapitools/openapi-generator-cli generate -i openapi.yaml -g python -o clients/python
+npx @openapitools/openapi-generator-cli generate -i openapi.yaml -g go -o clients/go
+```
+
+Throughout, **one file is the single source of truth**: client, mock and server must all agree with it. The opening story can’t happen anymore. Rename `to` in the spec, and the frontend and backend both refuse to compile until they agree.
+
+## Validating Requests Against the Spec
+
+Generated types protect code you compile. Requests from the outside world need checking **at runtime**, and the spec already says exactly what is allowed, so let a validator read it instead of hand-writing the same rules again. The validator sits in front of your handler, as middleware or in an API gateway:
+
+```sequence title="Validating against the contract before the handler runs"
+C: Client [browser]
+V: Validator [gateway] (middleware or gateway)
+H: Handler [server] (your code)
+C -> V: POST /api/move
+    {"taskId": "t1", "column": "done"}
+V --> C: 400 Bad Request {err}
+    Content-Type: application/problem+json
+    "detail": "must have required property 'to'"
+note over H: never runs
+C -> V: POST /api/move
+    {"taskId": "t1", "to": "done"}
+V -> H: valid: call moveTask
+H --> C: 200 OK {ok}
+```
+
+Every stack has one: **express-openapi-validator** for Express, **Connexion** for Python (it routes requests to functions by `operationId` and validates them), and **kin-openapi**’s request filter for Go; many API gateways can import a description and validate at the edge. Two habits make this work well. Validate **responses too** in your test suite, so the server can’t quietly return something the spec doesn’t allow. And return validation errors in one consistent shape, such as problem details, so clients can show the user which field is wrong.
+
+## OpenAPI in the Real World
+
+The same file builds **API clients** and lets **API gateways validate** requests before they reach you. Large platforms **publish** their descriptions: when I counted, **GitHub’s** ran to about **344,000 lines** and **Stripe’s** to about **171,000**. That is what people mean by "OpenAPI is the standard": the industry has settled on it to describe its systems. And a very modern use: when you give an **AI agent** a tool to call, an OpenAPI description tells it **how**: which operations exist, what each needs, and what comes back.
+
+## Breaking and Non-Breaking Changes
+
+Once clients depend on your contract, changing it is a public act. The rule of thumb is about **promises**: a change is safe if every request that worked yesterday still works, and every response still keeps yesterday’s promises.
+
+```flow title="Is this contract change breaking?"
+c: A change to the spec [file]
+rm: Removes or renames anything? [decision]
+req: Asks more of requests? [decision]
+res: Promises less in responses? [decision]
+safe: Additive: ship it {ok}
+brk: Breaking: new version or migration window {err}
+c -> rm {main}
+rm -> req: no {main}
+req -> res: no {main}
+res -> safe: no {main}
+rm -> brk: yes
+req -> brk: yes
+res -> brk: yes
+```
+
+| Change | Breaking? | Why |
+| --- | --- | --- |
+| Add an endpoint | No | Nobody calls it yet |
+| Add an optional request field or parameter | No | Old clients don’t send it and get the default |
+| Add a field to a response | Usually not | Clients should ignore unknown fields; strict validators may not |
+| Add a required request field or parameter | **Yes** | Old clients don’t send it, and get a 400 |
+| Remove or rename a field, parameter or endpoint | **Yes** | Somebody still uses it |
+| Narrow a request (stricter `pattern`, shorter `maxLength`, fewer `enum` values) | **Yes** | Requests that were valid now fail |
+| Make a response field optional or nullable | **Yes** | Clients that read it unconditionally crash |
+| Add a value to a response `enum` | Often | Clients with exhaustive switches or generated enums choke on it |
+| Change a type (string to integer) | **Yes** | Every parser of that field breaks |
+
+You don’t have to judge this by eye. **oasdiff** compares two versions of a description and lists every breaking change; run it in CI against the spec on `main`, and fail the build:
+
+```sh
+git show origin/main:openapi.yaml > /tmp/base.yaml
+oasdiff breaking /tmp/base.yaml openapi.yaml --fail-on ERR
+```
+
+When you must break, publish a new version (`/v2`, as in [the routing chapter](/backend/routing/)), mark old operations or fields `deprecated: true` so docs and generated code warn about them, announce a shutdown date (the `Sunset` response header, RFC 8594, exists for exactly this), and give clients a migration window.
+
+<MCQ q="Which change to `POST /api/move` can ship without a new API version?" options={["Adding an optional `priority` field to the request body", "Making `actor` required", "Renaming `to` to `column`", "Changing `seq` in the response from an integer to a string"]} answer={0}>
+
+An optional request field asks nothing new of old clients: they don’t send it and get the default. Making `actor` required breaks every client that omits it, a rename breaks everyone using the old name, and a type change breaks every parser of `seq`.
+
+</MCQ>
+
+## Looking Back
+
+We started with three copies of one truth drifting apart, and ended with one file that every tool, team and agent reads. The spec does for the network what a compiler does for a codebase: it turns "I think the server expects this" into something checked.
+
+<KeyPoints title="Remember">
+
+- Compilers enforce signatures inside a codebase; **across the network**, nothing does, unless you add a contract.
+- An **OpenAPI description** is a JSON or YAML file describing paths, operations, parameters, bodies, responses, schemas and security.
+- Swagger (2010–2015) became **OpenAPI** under the Linux Foundation. **3.1** uses real JSON Schema; check what your tools support before choosing a version.
+- Give every operation a unique, function-like **operationId**; reuse shapes with **components** and `$ref`; declare auth with **securitySchemes**.
+- **Design-first** reviews the API before code and lets teams work in parallel; **code-first** (ts-rest, FastAPI, Huma) keeps spec and code in step automatically.
+- Pipeline: **Spectral** lint, **Prism** mock, **openapi-typescript/openapi-fetch** client, **oapi-codegen** server, **Scalar/Swagger UI** docs, request **validation**, **Schemathesis** contract tests.
+- A change is breaking if it **asks more of requests** or **promises less in responses**; catch it with **oasdiff** in CI.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| OAS / OAD / OAI | The specification / your description file / the organisation. |
+| Path item | Everything possible at one URL, one entry per method. |
+| Operation | One method on one path, with its inputs and outputs. |
+| operationId | A unique name per operation, used as a generated function name. |
+| Media type | The Content-Type of a body, mapped to its schema. |
+| Schema object | A JSON Schema description of data. |
+| $ref | A JSON pointer to a reusable component. |
+| Security scheme | A declared way to authenticate, such as a bearer token, required per document or operation. |
+| Problem details | The standard JSON error shape, `application/problem+json` (RFC 9457). |
+| Design-first | Writing the contract before the code. |
+| Code-first | Generating the contract from code and types. |
+| Mock server | A fake server answering from documented examples. |
+| Contract testing | Checking a real server’s responses against the description. |
+| Breaking change | A change after which some request that worked, or some promise a client relied on, no longer holds. |
+
+## Check Your Understanding
+
+<Quiz>
+
+<Question q="Where do the three copies of an endpoint’s truth live, and how do they drift?">
+
+The backend handler, the frontend call, and a document. A rename updates code but not the unenforced document.
+
+</Question>
+
+<Question q="Why do network boundaries lack the safety that compilers provide?">
+
+HTTP has no signatures, so renamed fields or changed types only fail at runtime.
+
+</Question>
+
+<Question q="Who created Swagger and why, and how did it become OpenAPI?">
+
+Tony Tam at Wordnik, because they coded faster than they could document. SmartBear donated it to the Linux Foundation, and it was renamed in 2016.
+
+</Question>
+
+<Question q="Distinguish OAS, OAD, OAI and Swagger.">
+
+The rules; your file; the organisation; the old name, now a family of tools such as Swagger UI.
+
+</Question>
+
+<Question q="What are the two &quot;versions&quot; in a description?">
+
+`openapi` is the spec version; `info.version` is your API’s version.
+
+</Question>
+
+<Question q="Why must path parameters be required?">
+
+An optional path parameter would describe two different URLs.
+
+</Question>
+
+<Question q="Why write operationIds like function names?">
+
+Generators turn operations into real functions with those names.
+
+</Question>
+
+<Question q="What changed in schemas between OpenAPI 3.0 and 3.1?">
+
+3.1 uses JSON Schema 2020-12 itself. Nullable values are written as type arrays such as `type: [string, "null"]` instead of `nullable: true`; `examples` is a list; `const` and numeric `exclusiveMinimum` work as in JSON Schema; and the document can describe `webhooks`.
+
+</Question>
+
+<Question q="How do you require a bearer token on every operation except one?">
+
+Declare an `http` scheme with `scheme: bearer` under `components.securitySchemes`, list it in the root `security`, and give the public operation `security: []`.
+
+</Question>
+
+<Question q="Compare code-first and design-first, with one advantage of each.">
+
+Code-first derives the file from code, so it can’t disagree with the implementation. Design-first writes the contract first, so the API is reviewed before it is built and frontend and backend can work in parallel.
+
+</Question>
+
+<Question q="Name the tool for each pipeline stage: lint, mock, client, server, docs, contract test, breaking-change check.">
+
+Spectral, Prism, openapi-typescript with openapi-fetch, oapi-codegen, Swagger UI/ReDoc/Scalar, Schemathesis, oasdiff.
+
+</Question>
+
+<Question q="Why is adding a required request field breaking, but adding an optional one isn’t?">
+
+Old clients don’t know about the new field. If it is required, their requests now fail validation; if it is optional, they simply get the default.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [The OpenAPI Specification, v3.1.1](https://spec.openapis.org/oas/v3.1.1.html): the rules themselves; the Schema and Security sections repay a careful read.
+- [The latest OpenAPI Specification](https://spec.openapis.org/oas/latest.html): the newest published version.
+- [Learn OpenAPI](https://learn.openapis.org/): the OpenAPI Initiative’s own beginner-friendly guide.
+- [Swagger: OpenAPI Specification](https://swagger.io/specification/): the spec on SmartBear’s site, next to the Swagger tools.
+- [JSON Schema](https://json-schema.org/): the schema language OpenAPI 3.1 is built on.
+- [FastAPI](https://fastapi.tiangolo.com/): the clearest example of code-first OpenAPI done well.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Problem | Multiple sources of truth drift across network boundaries. |
+| Solution | One machine-readable OpenAPI description. |
+| Structure | openapi, info, servers, paths, operations, parameters, bodies, responses, schemas, components, security. |
+| Versions | 3.1 uses JSON Schema; tool support lags each release, so check before choosing. |
+| Approach | Design-first for new work; code-first via ts-rest, FastAPI or Huma. |
+| Pipeline | Lint, mock, generate client and server, render docs, validate requests, contract-test. |
+| Change | Additive is safe; asking more or promising less is breaking; oasdiff in CI. |

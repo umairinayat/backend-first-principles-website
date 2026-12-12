@@ -1,0 +1,721 @@
+---
+title: "Advanced: Databases at Scale"
+kind: concepts
+number: 19
+module: building-blocks
+summary: "Query planners, connection pools, replica lag, hot partitions, columnar storage, online migrations and shard rebalancing, with the numbers and commands behind each."
+concepts:
+  - { id: "query-planner", title: "How the Query Planner Chooses a Plan", type: interactive }
+  - { id: "connection-pooling", title: "Connection Pooling and Little’s Law", type: interactive }
+  - { id: "replica-lag", title: "Replica Lag and Read-Your-Writes", type: interactive }
+  - { id: "hot-partitions", title: "Hot Partitions and Key Salting", type: interactive }
+  - { id: "columnar", title: "Row vs Column Storage (OLTP vs OLAP)", type: interactive }
+  - { id: "online-migrations", title: "Online Schema Migrations (Expand / Contract)", type: flow }
+  - { id: "shard-rebalancing", title: "Shard Rebalancing Without Downtime", type: flow }
+---
+
+<Outcomes>
+
+- Read a PostgreSQL cost estimate, recompute it from the planner's constants, and spot a misestimate caused by correlated columns.
+- Size a connection pool with Little's law, and place PgBouncer correctly.
+- Give users their own writes back from replicas with LSN tokens instead of guesswork.
+- Detect a hot partition and salt it, knowing what the reads will cost.
+- Estimate how much less a column store reads for an analytical query.
+- Run a schema change without a lock-queue outage, and size a backfill.
+- Plan a shard move: copy, catch up, verify, cut over, and roll back.
+
+</Outcomes>
+
+## How the Query Planner Chooses a Plan
+
+<Lead>The same SQL can run as a full table scan or as an index lookup. The planner estimates how many rows match (selectivity) and picks the cheaper plan. An index is not always faster: when a query matches a large share of the table, scanning sequentially wins.</Lead>
+
+<Viz kind="planner" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Statistics (row counts, value histograms) estimate selectivity.
+- Index scan: cheap per match, but each match is a random read of a table page.
+- Sequential scan: reads every page, but in fast sequential order.
+- Covering (index-only) scans avoid table reads entirely.
+- Use EXPLAIN ANALYZE to compare estimated and actual rows: big gaps mean stale statistics.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Declarative SQL: you describe the result, the planner finds the fastest way.</Pro>
+  <Con>Bad statistics or correlated columns lead to bad plans.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+PostgreSQL prices every candidate plan in abstract cost units built from five constants: reading a page sequentially (`seq_page_cost` = 1.0), reading one at random (`random_page_cost` = 4.0), processing a row (`cpu_tuple_cost` = 0.01), processing an index entry (0.005) and evaluating an operator (`cpu_operator_cost` = 0.0025). Row counts come from statistics that `ANALYZE` gathers from a sample of 300 × `default_statistics_target` rows (30,000 by default): the fraction of nulls, the number of distinct values, the most common values with their frequencies, and a 100-bucket histogram of the rest.
+
+From those it prices each scan, tries join orders and methods (nested loop, hash, merge) and keeps the cheapest; from 12 tables up (`geqo_threshold`) it searches genetically instead. The PostgreSQL documentation's own examples show the arithmetic:
+
+```wire title="EXPLAIN on the docs' tenk1 table: 345 pages, 10,000 rows (cost lines wrapped)"
+EXPLAIN SELECT * FROM tenk1;  # 345 pages × 1.0 + 10,000 rows × 0.01 = 445
+Seq Scan on tenk1  # ^
+  (cost=0.00..445.00 rows=10000 width=244)  # ^
+
+EXPLAIN SELECT * FROM tenk1 WHERE unique1 < 7000;  # 445 + 10,000 × 0.0025 for the filter = 470
+Seq Scan on tenk1  # ^
+  (cost=0.00..470.00 rows=7000 width=244)  # ^
+  Filter: (unique1 < 7000)  # ^
+
+EXPLAIN SELECT * FROM tenk1 WHERE unique1 < 100;  # 1% of rows: the index wins
+Bitmap Heap Scan on tenk1  # Visits the matching heap pages in physical order
+  (cost=5.06..224.98 rows=100 width=244)  # ^
+  Recheck Cond: (unique1 < 100)  # ^
+  ->  Bitmap Index Scan on tenk1_unique1  # Collects the 100 row addresses first
+        (cost=0.00..5.04 rows=100 width=0)  # ^
+```
+
+The bitmap scan sits between the extremes: it collects row addresses from the index, sorts them by page, then reads each needed heap page once.
+
+### Worked example: correlated columns
+
+An `addresses` table has 10 million rows. Statistics say `city = 'Paris'` matches 1% and `country = 'France'` matches 5%. The planner assumes the columns are independent and multiplies: 0.01 × 0.05 × 10 M = **5,000 rows**. But every Paris row is in France, so the truth is **100,000 rows**, 20 times more. With an estimate that low, it may pick a nested loop that runs 100,000 index probes. Extended statistics teach it the dependency:
+
+```sql title="Tell the planner that city determines country"
+CREATE STATISTICS addresses_city_country (dependencies) ON city, country FROM addresses;
+ANALYZE addresses;
+-- EXPLAIN now estimates about 100,000 rows for city = 'Paris' AND country = 'France'
+```
+
+### Common mistakes
+
+- Keeping `random_page_cost = 4.0` on SSDs with mostly cached data. The default models spinning disks; many teams lower it (about 1.1 is common) so index scans are not overpriced.
+- Bulk-loading a table and querying it before `ANALYZE` has run. Autovacuum analyses eventually; run it yourself after big loads.
+- Prepared statements on skewed data. After the first five executions PostgreSQL may switch to a **generic plan** that ignores the parameter value, which is wrong for the one customer with 40% of the rows. `plan_cache_mode = force_custom_plan` fixes that per session.
+- Comparing a `bigint` column with a `numeric` parameter, or wrapping it in a function: the index no longer matches.
+
+<Callout kind="production" title="EXPLAIN ANALYZE really runs the statement">
+
+`EXPLAIN ANALYZE DELETE …` deletes the rows. To see a write's real plan, wrap it: `BEGIN; EXPLAIN ANALYZE UPDATE …; ROLLBACK;`, and remember it still takes its locks while it runs.
+
+</Callout>
+
+<UseWhen>Every relational database: PostgreSQL, MySQL, SQL Server.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+"Why isn’t my index used?" is often the right answer: the query is not selective enough.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Connection Pooling and Little’s Law
+
+<Lead>Opening a database connection is expensive, and each connection uses memory on the server. A pool keeps a fixed number open and lends them out. Too small a pool queues requests; too large a pool overloads the database. Little’s law tells you the right size.</Lead>
+
+<Viz kind="connpool" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Little’s law: connections in use = request rate × time each holds a connection.
+- 500 queries/s × 10 ms = 5 busy connections on average; add headroom for bursts.
+- PostgreSQL forks a process per connection, so thousands of connections hurt; use PgBouncer in transaction mode.
+- Serverless and many app instances multiply connections: put a pooler in between.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Low latency (no connect per request); protects the database.</Pro>
+  <Con>Pool exhaustion shows up as timeouts in the app, not database errors.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A new PostgreSQL connection costs a TCP and usually TLS handshake, authentication, and a freshly forked backend process that builds its own caches and allocates memory as it works (`work_mem` per sort or hash step). A thousand idle connections still cost memory; a thousand busy ones fight over cores and locks. The default `max_connections` is 100.
+
+A pool inside each app process removes the handshake cost but not the multiplication: every instance has its own pool. **PgBouncer** sits between the two. In `transaction` mode it lends a server connection for one transaction and takes it back at `COMMIT`, so hundreds of client connections share a few dozen server ones.
+
+```arch title="Two layers of pooling: 400 client connections become 20 server connections"
+pods: 40 app instances [server] (pool of 10 each)
+pgb: PgBouncer [lb] (pool_mode = transaction)
+pg: PostgreSQL [db] (max_connections = 100)
+pods -> pgb: 400 client connections
+pgb -> pg: 20 server connections
+```
+
+```ini title="pgbouncer.ini: the settings that matter"
+[pgbouncer]
+pool_mode = transaction       ; return the server connection at COMMIT
+max_client_conn = 1000        ; client connections accepted (default 100)
+default_pool_size = 20        ; server connections per user and database (default 20)
+```
+
+### Worked example: sizing with Little's law
+
+An API serves 2,000 requests per second, and each request holds a connection for 15 ms (two short queries inside one transaction). Little's law gives L = λ × W = 2,000 × 0.015 = **30 connections busy on average**; plan for a few times that at peak. The HikariCP pool-sizing guide suggests a starting point for the **database side** of (cores × 2) + effective spindles: about 17 for an 8-core server. Beyond that, extra connections add contention, not throughput.
+
+Now suppose a developer calls a payment API, which takes 200 ms, while holding the transaction open. W becomes 215 ms and L becomes 2,000 × 0.215 = **430 connections**. No pool size fixes that; moving the external call outside the transaction does.
+
+### Common mistakes
+
+- Sizing each instance's pool without multiplying: 40 instances × 25 = 1,000 connections against a limit of 100.
+- No timeout for acquiring a connection, so a saturated pool turns into requests that hang until the load balancer gives up.
+- Session features through a transaction-mode pooler: `SET` (use `SET LOCAL`), session advisory locks, `LISTEN`, temporary tables and `WITH HOLD` cursors all assume the same server connection next time.
+- Holding a connection across network calls, sleeps or user think time.
+
+<Callout kind="production" title="Serverless multiplies connections">
+
+Every concurrent serverless function instance is a separate process with its own pool. A traffic spike that starts 500 instances opens 500 or more connections at once. Use a pool size of 1 or 2 per instance and put a pooler (PgBouncer, RDS Proxy, a provider's pooled endpoint) in front of the database.
+
+</Callout>
+
+<UseWhen>Every app server that talks to a database.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+A smaller pool is often faster: the database does better with a few busy connections than hundreds competing for CPU and locks.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 23: Concurrency and Parallelism](/backend/concurrency/)</Related>
+
+## Replica Lag and Read-Your-Writes
+
+<Lead>Reads from asynchronous replicas can be stale: a user updates their profile, reloads, and sees the old value because the replica has not caught up. Several techniques give users at least their own writes back.</Lead>
+
+<Viz kind="replicalag" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Read from the primary for a short time after a user writes (e.g. 5 s, tracked in a cookie).
+- Track the write’s log position (LSN); read from a replica only once it has replayed that position.
+- Route reads of the user’s own data to the primary; other people’s data to replicas.
+- Monitor lag; take lagging replicas out of rotation.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Keeps replica read scaling without confusing users.</Pro>
+  <Con>More routing logic; primary takes extra reads.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Every change in PostgreSQL gets a position in the write-ahead log, the **LSN** (log sequence number), printed like `0/3A1F2B8`. On the primary, `pg_stat_replication` reports for each standby how far it has written, flushed and replayed, both as LSNs and as times (`write_lag`, `flush_lag`, `replay_lag`). Replay is what matters for reads: a row is visible on the standby only once its commit record has been replayed.
+
+Lag is usually milliseconds, but replay can stall. A long query on the standby that needs rows a replayed `VACUUM` would remove makes replay wait, for up to `max_standby_streaming_delay` (30 s by default), before PostgreSQL cancels the query. So a fixed "read from the primary for 5 seconds" window is a guess. An **LSN token** is a measurement: remember the primary's LSN after the write, and use a replica only once it has replayed past it.
+
+```sequence title="Read-your-writes with an LSN token"
+U: Browser [browser]
+A: API [server]
+P: Primary [db]
+R: Replica [db]
+U -> A: PUT /profile
+A -> P: UPDATE, COMMIT
+P --> A: LSN 0/3A1F2B8
+A --> U: 200 + token {ok}
+U -> A: GET /profile
+A -> R: replayed LSN?
+R --> A: 0/3A1F100 {warn}
+A -> P: SELECT profile
+P --> A: new name {ok}
+```
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routing.js (node-postgres)"
+// After a write commits: remember how far the primary's WAL has got.
+export async function updateName(session, userId, name) {
+  await primary.query('UPDATE users SET name = $2 WHERE id = $1', [userId, name]); // autocommit
+  const { rows } = await primary.query('SELECT pg_current_wal_lsn()::text AS lsn');
+  session.minLsn = rows[0].lsn;                       // e.g. '0/3A1F2B8', in the session or a cookie
+}
+
+// Before a read: use the replica only if it has replayed that far.
+export async function poolFor(session) {
+  if (!session.minLsn) return replica;
+  const { rows } = await replica.query(
+    'SELECT pg_last_wal_replay_lsn() >= $1::pg_lsn AS fresh', [session.minLsn]);
+  return rows[0].fresh ? replica : primary;
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routing.py (asyncpg)"
+# After a write commits: remember how far the primary's WAL has got.
+async def update_name(session, user_id: int, name: str) -> None:
+    await primary.execute("UPDATE users SET name = $2 WHERE id = $1", user_id, name)  # autocommit
+    session["min_lsn"] = await primary.fetchval("SELECT pg_current_wal_lsn()::text")
+
+# Before a read: use the replica only if it has replayed that far.
+async def pool_for(session):
+    lsn = session.get("min_lsn")
+    if lsn is None:
+        return replica
+    fresh = await replica.fetchval("SELECT pg_last_wal_replay_lsn() >= $1::pg_lsn", lsn)
+    return replica if fresh else primary
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="routing.go (pgx v5)"
+// After a write commits: remember how far the primary's WAL has got.
+func UpdateName(ctx context.Context, s *Session, userID int64, name string) error {
+	if _, err := primary.Exec(ctx, "UPDATE users SET name = $2 WHERE id = $1", userID, name); err != nil {
+		return err
+	}
+	return primary.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&s.MinLSN)
+}
+
+// Before a read: use the replica only if it has replayed that far.
+func PoolFor(ctx context.Context, s *Session) *pgxpool.Pool {
+	if s.MinLSN == "" {
+		return replica
+	}
+	var fresh bool
+	err := replica.QueryRow(ctx, "SELECT pg_last_wal_replay_lsn() >= $1::pg_lsn", s.MinLSN).Scan(&fresh)
+	if err != nil || !fresh {
+		return primary
+	}
+	return replica
+}
+```
+
+</Tab>
+</Tabs>
+
+The LSN is read **after** the commit returns, so it is at or past the commit record. Reading it inside the transaction would give a position before the commit, and a replica could pass it without showing the change. MySQL offers the same idea with GTIDs and `WAIT_FOR_EXECUTED_GTID_SET`.
+
+### Worked example: turning bytes into seconds
+
+`pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)` on the primary says a replica is 48 MB behind. If the primary writes WAL at 16 MB/s at that moment, the replica is about **3 seconds** behind, and a 5-second sticky window would just cover it. A 30-second replay stall would not: 30 s × 16 MB/s is 480 MB of WAL. Alert on replay lag in seconds and in bytes, and take a replica out of the read pool above a threshold.
+
+### Common mistakes
+
+- A sticky-to-primary window shorter than the worst lag you actually see, not the average.
+- Turning on `hot_standby_feedback` to stop query cancellations without noticing that it holds back `VACUUM` on the primary, which bloats tables.
+- Routing **all** reads after any write to the primary, which quietly turns the replicas into idle spares.
+
+<Callout kind="production" title="A cache can freeze replica lag in place">
+
+A write updates the primary and deletes the cache key. The next read misses, loads the row from a replica that is 200 ms behind, and caches the **old** value for the full TTL. The user sees stale data for minutes, not milliseconds. Fill caches from the primary for keys written recently, or delay the delete by more than the replica lag.
+
+</Callout>
+
+<UseWhen>Any read-replica setup: profiles, settings, comments.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Name the guarantee: read-your-writes (session) consistency, weaker than strong consistency but enough for most UX.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Hot Partitions and Key Salting
+
+<Lead>Sharding spreads load only if keys are spread. A celebrity account, a viral product or a time-based key can send most traffic to one partition. Salting the hot key spreads its writes across several partitions.</Lead>
+
+<Viz kind="hotpart" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Detect: per-partition metrics, top-key sampling.
+- Salt: write to key#0…key#N; reads gather all N and merge.
+- Avoid monotonically increasing keys (timestamps) as partition keys: all writes hit the newest partition.
+- Cache hot reads; split hot ranges automatically (DynamoDB adaptive capacity, range splits).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Restores even load without re-architecting.</Pro>
+  <Con>Reads must fan out to all salted keys; aggregation is needed.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Every partitioned store has a per-partition ceiling, however big the cluster. A DynamoDB partition delivers at most **3,000 read units and 1,000 write units per second**, where one write unit is one write per second of an item up to 1 KB. Adaptive capacity shifts unused throughput towards busy partitions and can move a hot item into a partition of its own, but it cannot split one item, so one key is capped. The same shape appears elsewhere: a Kafka key always maps to one partition, consumed by one consumer at a time, and a Redis Cluster key always maps to one of 16,384 hash slots, owned by one node.
+
+### Worked example: a viral post
+
+A post receives 5,000 likes per second, each a write of a small counter item. On one key, the partition ceiling of 1,000 write units means about **80% of writes are throttled**, even if the table's total capacity is 40,000. Salting the key 10 ways (`post#42#0` … `post#42#9`) puts 500 writes per second on each key:
+
+```chart bar unit="writes/s" title="One viral counter, before and after salting 10 ways"
+Unsalted, one key: 5000 {err}
+Partition write limit: 1000 {warn}
+Salted, each of 10 keys: 500 {ok}
+```
+
+The price is on the read side: the total is now 10 reads added together. In Redis Cluster that means 10 pipelined `GET`s (the keys sit in different slots, so `MGET` is refused), and if the count is shown on every page view, cache the sum for a second rather than fanning out on every request.
+
+### Common mistakes
+
+- Salting every key "just in case": every read of every key now costs N reads.
+- Wrapping the salted keys in a Redis hash tag (`likes:{42}#3`) so `MGET` works: hash tags force all of them into **one** slot, which is exactly the hotspot you were removing.
+- A date or timestamp as the partition key (`pk = 2026-12-12`): every write of the day hits one partition.
+- Treating a whale tenant like the others. Give it its own partition, shard or database.
+
+<UseWhen>Counters, leaderboards, viral items, multi-tenant systems with a whale tenant.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Only salt the keys that are actually hot; salting everything makes every read expensive.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Row vs Column Storage (OLTP vs OLAP)
+
+<Lead>Row stores keep each record together: great for reading or updating one order. Column stores keep each column together: great for "average price across a billion orders", because they read only the needed columns and compress them extremely well.</Lead>
+
+<Viz kind="columnar" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Row store (PostgreSQL, MySQL): one page holds whole rows.
+- Column store (ClickHouse, BigQuery, Snowflake, Parquet files): one file/block per column.
+- Columns of similar values compress well (run-length, dictionary encoding).
+- Vectorised execution processes a column in tight CPU loops.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Analytical scans read 10–100× less data.</Pro>
+  <Con>Single-row lookups and updates are slow in column stores.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+In PostgreSQL a heap page holds whole rows, each with a 23-byte header plus a 4-byte pointer to it. To average one column, the database reads every page of the table. A column store writes each column to its own file, sorted by the table's sort key, and compresses it: sorted, repetitive values shrink to almost nothing with run-length and dictionary encoding before a general codec (LZ4, ZSTD) runs.
+
+ClickHouse's MergeTree is a good model. Inserts create immutable **parts**, merged in the background. Inside a part, rows are sorted by the `ORDER BY` key and grouped into **granules** of 8,192 rows; the primary index is **sparse**, with one entry per granule, so it fits in memory even for billions of rows. A query reads only the columns it names and only the granules whose key range can match, then processes values in batches with SIMD instructions. Parquet files follow the same idea with row groups, column chunks and per-chunk min/max statistics.
+
+```sql title="ClickHouse: the sort key is the index"
+CREATE TABLE orders
+(
+    order_date   Date,
+    customer_id  UInt64,
+    country      LowCardinality(String),   -- dictionary-encoded
+    status       LowCardinality(String),
+    price        Decimal(12, 2)
+)
+ENGINE = MergeTree
+ORDER BY (order_date, customer_id);         -- one sparse index entry per 8,192 rows
+```
+
+### Worked example: SELECT avg(price) over a billion orders
+
+Assume 1 billion orders with 20 columns of about 8 bytes each: 160 bytes of data per row. In PostgreSQL each row also carries 24 bytes of header (after alignment) and a 4-byte line pointer, so about 43 rows fit in an 8 KB page, and the table is about **190 GB**. The query reads all of it. A column store reads one 8-byte column: **8 GB**, before compression. If compression shrinks prices four times (it depends entirely on the data), that is 2 GB:
+
+```chart bar unit="GB" scale=log title="Data read for SELECT avg(price) over 1 billion orders (estimate)"
+Row store, all columns: 190 {err}
+Column store, price only: 8 {warn}
+Same, compressed 4× (assumed): 2 {ok}
+```
+
+The same layout hurts `SELECT * FROM orders WHERE id = 42`: 20 column files, and a whole granule decompressed from each, to rebuild one row.
+
+### Common mistakes
+
+- `SELECT *` on a wide table in a column store: you pay for every column you did not need.
+- Frequent single-row `UPDATE` or `DELETE`: in ClickHouse they rewrite whole parts (mutations). Model changes as new rows (ReplacingMergeTree) or use lightweight deletes sparingly.
+- Inserting one row at a time: each insert makes a part, and thousands of small parts slow merges until inserts are rejected. Batch thousands of rows per insert, or turn on asynchronous inserts.
+
+<UseWhen>OLTP (transactions) in row stores; analytics, dashboards, logs in column stores; CDC between them.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Do not run heavy analytics on the production OLTP database; replicate to a warehouse.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Online Schema Migrations (Expand / Contract)
+
+<Lead>Changing a schema on a live database without downtime: add the new shape alongside the old one, move data and code over gradually, and remove the old shape only when nothing uses it.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["v1","App v1 (old column)",90,90,"svc"],["v2","App v2 (both)",90,210,"svc"],["v3","App v3 (new only)",90,330,"svc"],["db","Database",400,210,"db"],["bf","Backfill job",650,210,"queue"]],"scenarios":[{"name":"Rename full_name → first/last","steps":[["v1","db","reads/writes full_name","Starting point."],["v2","db","EXPAND: ADD COLUMN first_name, last_name (nullable)","Additive changes are safe while old code runs."],["v2","db","dual write: full_name + first/last","Deploy code that writes both and still reads the old column."],["bf","db","backfill old rows in small batches","Throttled to avoid locking and replica lag."],["v3","db","read and write new columns only","Switch reads after the backfill is verified."],["v3","db","CONTRACT: DROP COLUMN full_name","Only after every running version stops using it.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Never rename or drop in one step while old code is running.
+- Large tables: use online tools (gh-ost, pt-online-schema-change) or database-native online DDL.
+- Add indexes concurrently (CREATE INDEX CONCURRENTLY in PostgreSQL).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Zero downtime; every step reversible.</Pro>
+  <Con>Several deploys for one logical change.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Most `ALTER TABLE` forms in PostgreSQL take an `ACCESS EXCLUSIVE` lock, which conflicts with everything, including plain `SELECT`. Many are instant once they have it: since PostgreSQL 11, `ADD COLUMN` with a constant default only changes the catalog. The danger is getting the lock. Locks are granted in queue order, so while the `ALTER` waits behind a slow query, **every later query waits behind the `ALTER`**:
+
+```timeline title="An instant ALTER TABLE behind a 30-second query, with no lock_timeout" unit="s"
+Report query (ACCESS SHARE) | 0-30 io "holds its lock for 30 s"
+ALTER TABLE (ACCESS EXCLUSIVE) | 2-30 lock "waiting", 30-30.2 cpu
+App queries (all of them) | 2-30 lock "queued behind the ALTER", 30.2-32 ok
+mark 2 "ALTER starts" {warn}
+mark 30 "lock granted" {ok}
+```
+
+The fix is to fail fast and retry: `SET lock_timeout = '2s'` before the DDL, so a blocked `ALTER` gives up and releases the queue. Other changes have lock-light recipes:
+
+| Change | Safe way in PostgreSQL |
+| --- | --- |
+| Add an index | `CREATE INDEX CONCURRENTLY` (outside a transaction block) |
+| Add a foreign key | `ADD CONSTRAINT … NOT VALID`, then `VALIDATE CONSTRAINT` (does not block writes) |
+| Add NOT NULL | `CHECK (col IS NOT NULL) NOT VALID`, validate it, then `SET NOT NULL` (PostgreSQL 12+ skips the scan) |
+| Change a column's type | New column, dual write, backfill, switch, drop the old one |
+
+In MySQL, `ALGORITHM=INSTANT` adds columns (8.0.12+); for other changes gh-ost copies into a "ghost" table while tailing the binary log, then swaps names (pt-online-schema-change uses triggers).
+
+### Worked example: sizing a backfill
+
+Backfilling 200 million rows in one `UPDATE` would hold row locks for its whole duration, write 200 million new row versions at once, and leave replicas far behind. In batches of 5,000 rows by primary key, with a short pause, it is 40,000 small transactions. At 100 ms per batch including the pause, that is 4,000 s, **about 67 minutes**, and the job can stop and resume anywhere:
+
+```sql title="One batch: run it with :from = 0, 5000, 10000, … until it passes max(id)"
+UPDATE users
+SET first_name = split_part(full_name, ' ', 1),
+    last_name  = nullif(substr(full_name, length(split_part(full_name, ' ', 1)) + 2), '')
+WHERE id >= :from AND id < :from + 5000
+  AND first_name IS NULL;          -- rows that v2 already dual-wrote are skipped
+```
+
+Watch replica lag while it runs, and slow down when lag grows.
+
+### Common mistakes
+
+- Renaming or dropping a column in one deploy while old code still selects it; ORMs that list every column fail immediately.
+- DDL without `lock_timeout`, as in the timeline above.
+- `CREATE INDEX CONCURRENTLY` that fails and leaves an `INVALID` index, which still slows writes. Check for and drop it.
+- Running the migration inside a long transaction together with data changes, so its lock is held until the very end.
+
+<UseWhen>Any production database with continuous deployment.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Pairs with rolling and canary deploys: two app versions always run at once.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Shard Rebalancing Without Downtime
+
+<Lead>When a shard grows too big or hot, move part of it to a new node while traffic continues: copy a snapshot, stream changes, switch routing, then clean up.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["app","App / router",90,190,"lb"],["map","Shard map",90,50,"db"],["s1","Shard 1 (overloaded)",380,100,"db"],["s2","New shard 2",380,290,"db"],["mv","Mover",640,190,"queue"]],"scenarios":[{"name":"Split a shard","steps":[["mv","s1","snapshot users 5M–10M","Copy a consistent snapshot of the range."],["mv","s2","load snapshot",""],["s1","mv","stream ongoing changes (CDC)","Keep the copy in sync while traffic continues.","async"],["mv","s2","apply changes until lag ≈ 0",""],["mv","map","switch range 5M–10M → shard 2","Brief write pause (milliseconds to seconds) for the final catch-up, then flip routing."],["app","s2","new requests for the range","","ok"],["mv","s1","delete moved range later","Keep it briefly for rollback.","async"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Use many small logical shards (e.g. 4,096) mapped to fewer machines: moving a logical shard is easier than splitting.
+- Routing via a shard map service or consistent hashing.
+- Vitess, Citus and CockroachDB automate this.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Grow capacity with no downtime.</Pro>
+  <Con>Complex; the cut-over must be carefully coordinated.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Vitess is a good reference. Its `Reshard` and `MoveTables` workflows use **VReplication**: a copy phase streams a consistent snapshot of each table into the target, then the target keeps applying changes from the source's binary log. `VDiff` compares source and target row by row. `SwitchTraffic` moves reads first, then writes; during the write switch the source stops accepting writes while the target catches up, and the vtgate proxies can buffer queries for those seconds if buffering is enabled. Replication then runs in **reverse**, so `ReverseTraffic` can switch back. Only `Complete` deletes the old data.
+
+Systems built on small ranges hide all of this: CockroachDB splits a range when it passes 512 MiB by default and moves replicas with Raft snapshots, and DynamoDB splits partitions on size and heat by itself. The operator's view of a Vitess move:
+
+```sequence title="Moving a keyspace to new shards with Vitess"
+O: Operator [terminal]
+V: Vitess control [server]
+S: Source shard [db]
+T: Target shards [db]
+O -> V: Reshard create
+V -> T: copy phase (snapshot)
+S ~> T: binlog changes
+O -> V: VDiff create
+V --> O: no differences {ok}
+O -> V: SwitchTraffic
+note over S,T: brief write pause, then routing flips
+T ~> S: reverse stream (rollback)
+O -> V: Complete
+V -> S: drop moved data
+```
+
+### Worked example: adding 4 nodes to 16
+
+4,096 logical shards on 16 nodes is 256 per node. With 20 nodes, each should hold about 205, so each old node gives up about 51: **about 820 shard moves, 20% of the data**. With 10 TB in total, a logical shard is about 2.5 GB, so about 2 TB has to move. If the movers are throttled to 400 MB/s in total so production traffic is unaffected, the copy takes 2,000 GB ÷ 0.4 GB/s = 5,000 s, **about 1.4 hours**, plus a few seconds of cut-over per shard. With only 16 physical shards, the same growth would mean splitting live shards in place.
+
+### Common mistakes
+
+- Copying at full speed during peak traffic: the copy competes for disk and network with real queries, and replication lag grows.
+- Skipping verification. A bug in the copy or the change stream silently loses rows.
+- Clients that cache the shard map and keep writing to the old location after the switch. Routers must reject stale routing (MongoDB answers with a stale-config error and the driver retries) or be refreshed.
+- Deleting the source immediately, which removes the cheapest rollback.
+
+<Callout kind="production" title="Rehearse the switch back">
+
+The safest moves keep the source up to date after the cut-over (reverse replication) until the target has served real traffic for a while. Practise `ReverseTraffic`, or your system's equivalent, before you need it, and alert on the reverse stream's lag like any other replica.
+
+</Callout>
+
+<UseWhen>Any sharded database that grows.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Pre-split into many logical shards from day one.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A query matches 70% of a large table, and there is a B-tree index on the filtered column. PostgreSQL ignores the index. Why?" options={["The statistics must be stale", "Reading 70% of the rows through the index means random page reads for most of the table; one sequential pass is cheaper", "B-tree indexes only work for equality conditions", "The planner never uses indexes for more than 1,000 rows"]} answer={1}>
+
+With most of the table matching, an index scan would visit nearly every heap page anyway, in random order, at `random_page_cost` (4.0) each, plus the index pages. A sequential scan reads each page once at `seq_page_cost` (1.0). The planner is right; an index helps selective queries.
+
+</MCQ>
+
+<MCQ q="An API handles 1,200 requests per second, and each request holds a database connection for 25 ms. On average, how many connections are in use?" options={["12", "30", "48", "1,200"]} answer={1}>
+
+Little's law: L = λ × W = 1,200 × 0.025 = 30. Size the pool for peaks above that average, and remember that the total across all instances is what the database sees.
+
+</MCQ>
+
+<MCQ q="A like counter is salted 10 ways in Redis Cluster. Which change would bring the hotspot back?" options={["Reading the 10 keys with 10 pipelined GETs", "Naming the keys `likes:{42}#0` … `likes:{42}#9` so that MGET works", "Caching the summed count for one second", "Choosing the salt at random on each write"]} answer={1}>
+
+The part in braces is a hash tag: Redis Cluster hashes only that part, so all ten keys land in the same slot on the same node. That makes `MGET` legal and the salting pointless.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Recompute the planner's cost of 445 for a sequential scan of the docs' tenk1 table.">
+
+345 pages × `seq_page_cost` 1.0 = 345, plus 10,000 rows × `cpu_tuple_cost` 0.01 = 100. Total 445. A filter adds 10,000 × `cpu_operator_cost` 0.0025 = 25, giving 470.
+
+</Question>
+
+<Question q="Why can two correct statistics produce a 20× misestimate, and what fixes it?">
+
+The planner multiplies the selectivities of conditions on different columns as if they were independent. For `city = 'Paris' AND country = 'France'` that gives 1% × 5% instead of 1%. `CREATE STATISTICS … (dependencies)` on the two columns, followed by `ANALYZE`, tells it about the dependency.
+
+</Question>
+
+<Question q="A DynamoDB table has 40,000 write units provisioned, but writes to one item are throttled. How?">
+
+Capacity is spread over partitions, and each partition is limited to 1,000 write units per second. One item lives in one partition, so one hot item cannot use more than that, whatever the table total. Salt the key, or redesign so the writes spread.
+
+</Question>
+
+<Question q="An `ALTER TABLE … ADD COLUMN` that takes milliseconds caused a 30-second outage. What happened, and how do you prevent it?">
+
+It queued for an `ACCESS EXCLUSIVE` lock behind a long-running query, and every query after it queued behind the `ALTER`. Set `lock_timeout` (for example 2 seconds) so the DDL gives up and retries, and avoid long transactions on hot tables.
+
+</Question>
+
+<Question q="Why pre-split into thousands of logical shards?">
+
+Moving a whole logical shard is a copy plus a routing change. Splitting a live physical shard means choosing split points and changing the key mapping under load. Small shards also make rebalancing granular: adding 4 nodes to 16 moves about 820 small shards instead of halving big ones.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Plans are priced from page and row costs plus statistics; check estimated against actual rows, and add extended statistics for correlated columns.
+- Little's law sizes pools: rate × hold time. Keep external calls outside transactions, and pool the pools with PgBouncer.
+- Read-your-writes from replicas: remember the commit's LSN and use a replica only once it has replayed past it.
+- A key is capped by its partition (1,000 write units per second in DynamoDB). Salt only the hot keys, and never with a shared hash tag.
+- Column stores read only the columns a query names, sorted and compressed; they are poor at single-row reads and updates.
+- DDL waits in the lock queue and blocks everything behind it: set `lock_timeout`, use `CONCURRENTLY` and `NOT VALID`, backfill in batches.
+- Move shards by copy, catch up, verify, cut over, and keep a reverse stream for rollback.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [PostgreSQL: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html): the cost arithmetic and plan shapes used above.
+- [PostgreSQL: Extended statistics examples](https://www.postgresql.org/docs/current/multivariate-statistics-examples.html): functional dependencies and multivariate statistics.
+- [HikariCP: About Pool Sizing](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing): why smaller pools are often faster.
+- [PgBouncer: Features](https://www.pgbouncer.org/features.html): the pooling modes and which session features each supports.
+- [PostgreSQL: pg_stat_replication](https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW): the lag columns and what each one measures.
+- [DynamoDB: Using write sharding](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-sharding.html): random and calculated suffixes for hot keys.
+- [ClickHouse: MergeTree](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/mergetree): parts, granules and the sparse primary index.
+- [PostgreSQL: Explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html): which statements take which locks, and what conflicts.
+- [Vitess: Resharding](https://vitess.io/docs/user-guides/configuration-advanced/resharding/): VReplication, VDiff and SwitchTraffic in practice.
+
+</Reading>

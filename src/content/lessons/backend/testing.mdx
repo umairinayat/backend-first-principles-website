@@ -1,0 +1,947 @@
+---
+title: "Testing:"
+subtitle: "Mocks, TDD and Coverage"
+kind: chapter
+number: 26
+module: storage-and-testing
+summary: "In which we see that a test is just a second program, sort tests by what they may touch, name the five test doubles precisely, test against a real Postgres with Testcontainers in Node.js, Python and Go, weigh test-driven development honestly, tame flaky tests, and measure suites with coverage and mutation testing."
+epigraph:
+  quote: "A bad test is worse than no test: it gives you a false sense of confidence."
+  cite: "why we waited until now"
+legacyId: 26
+---
+
+<Outcomes>
+
+- Explain what a test runner does, and read failure output from `go test`, `node --test` and `pytest`.
+- Sort tests by what they may touch, and weigh the test pyramid against the testing trophy.
+- Name the five test doubles precisely, and choose state checks over interaction checks.
+- Write an integration test against a real Postgres with Testcontainers, and keep it fast.
+- Remove the usual causes of flaky tests: sleeps, races and order dependence.
+- Read a coverage report for its red lines, and use mutation testing to check that your tests check anything.
+
+</Outcomes>
+
+## Why No Tests Until Now
+
+In more than twenty chapters, I haven’t written a single test, **on purpose**. A bad, rushed or incomplete test is **more harmful than no test**, because it gives a **false sense of confidence**. The concepts mattered more than tacked-on tests, so testing gets its own chapter. Testing is a vast field, with whole job titles of its own. I’ll cover what a **backend engineer writes and runs themselves**, about **80%** of the testing in a normal team, not manual QA, test-management tools or browser automation.
+
+## What a Test Is
+
+<PullQuote cite="the definition">A test is a second program that runs your program and makes claims about what happened.</PullQuote>
+
+People write tests for many reasons: to drive design, to document behaviour, to guide newcomers. But the **most important** is **catching regressions**: making sure features you wrote months ago **still behave exactly as they did** while new features pile on top. Every kind of test, metric and tool in this chapter is a variation on that definition.
+
+My example is the **task board** from our real-time work, about eleven Go files: `cmd/board` (main, the only place that wires everything together); `internal/board`, the domain; `internal/hub`, rooms of subscribers; `internal/bus`, an **interface with two methods** and **two implementations**, in-process and Redis; `internal/store`, an interface with three methods backed by **Postgres**; and `internal/httpapi`, the route table. You don’t need to know Go; the ideas map directly to any language, and the key examples come in Node.js and Python too.
+
+## Runners and Assertions
+
+Without any tools, a test is a function that calls part of your code and says, in effect, `if output != 20 { fail }`. Hand-writing that for a large backend doesn’t scale, so languages ship testing support, and frameworks add comfort. A **test runner** finds every test, runs them, and reports what **passed and failed**.
+
+Here is something I enjoy showing. My first test creates a board, **moves a task**, and checks where it landed.
+
+```go title="internal/board/board_test.go"
+func TestMoveTask(t *testing.T) {
+	b := board.New()
+	id := b.Add("write chapter", "todo")
+	if err := b.Move(id, "doing"); err != nil {
+		t.Fatalf("move failed: %v", err)
+	}
+	if got := b.Column(id); got != "doing" {
+		t.Errorf("column = %q, want %q", got, "doing")
+	}
+}
+```
+
+With a deliberate mistake (I change the expected column to `done`), the output names the **file, line, wanted and got**:
+
+```text frame="terminal" title="go test ./internal/board/  (with a deliberate mistake)"
+$ go test ./internal/board/
+--- FAIL: TestMoveTask (0.00s)
+    board_test.go:17: column = "doing", want "done"
+FAIL
+FAIL	example.com/board/internal/board	0.003s
+FAIL
+```
+
+Now the fun part. Run `go test` with `-work` to keep the build folder, and inside is a file called `_testmain.go`, **written by the tool**: `package main`, a list of every test function it found, and a `main` that calls `testing.MainStart`. Run it with `-x`, and you see it **link a binary called `board.test` and execute it**. A test is a program; the runner **writes the main for you** and collects the results. That is true in every language.
+
+An **assertion** is the part that complains: a check that fails the test when a condition is false. Most languages use libraries with `assertEqual` and friends; Go’s standard library has none, so you write an `if` and call `t.Errorf` (or `t.Fatalf`, which also stops the test). Either way, **write meaningful failure messages**, so whoever sees the failure knows what broke and has enough to start debugging.
+
+| | Node.js | Python | Go |
+| --- | --- | --- | --- |
+| Runner | `node --test` (built in, stable since Node 20), or Vitest | `pytest` | `go test` |
+| Finds | files such as `*.test.js`, or anything under `test/` | `test_*.py` files, `test_*` functions | `*_test.go` files, `func TestXxx(t *testing.T)` |
+| Asserts with | `node:assert/strict` | a plain `assert`, rewritten to show both values | an `if` plus `t.Errorf` |
+
+## Regressions and CI
+
+A **regression** is a bug you **already fixed** that **comes back**, usually because someone changed a function or interface, which is normal in a team. Tests catch them **instantly** when they run in **continuous integration** (GitHub Actions, say) on every pull request, **before merging**. That is the biggest value of a suite: you can **move fast** without fear, because a **deterministic** suite guarantees that old bugs stay fixed.
+
+```yaml title=".github/workflows/test.yml"
+name: test
+on: [pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest          # Docker is available, so Testcontainers works here
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -shuffle=on ./...   # catch data races; run tests in a random order
+```
+
+The two flags earn their place. `-race` turns on Go’s race detector, and `-shuffle=on` runs tests in a random order (printing the seed, so you can replay it), which flushes out tests that only pass because another test ran first. We will meet both problems again under flaky tests.
+
+<Ornament />
+
+## Unit, Integration and End-to-End
+
+A **unit test** checks **one unit in isolation**. What is a unit: a function, a struct, a package, a service? There is **no universal definition**; experience teaches you. A function that calls three others can be tested with the real ones or with replacements, and both get called unit tests.
+
+An **integration test** checks **two or more parts working together**, usually your code plus something external you didn’t write, like a database. An **end-to-end test** walks the whole system **as a user would**: sign in first, use that session to open the dashboard, create a task, and so on. Integration tests may **bypass** steps (skipping auth middleware, say); end-to-end tests follow the full **journey**.
+
+The classic **test pyramid** (popularised by Mike Cohn) has a wide base of **unit tests**, a middle of **integration** tests, and a small cap of **end-to-end** tests. The pyramid is about **cost**: the higher up, the slower and more expensive in CPU, memory and especially time. A newer shape, Kent C. Dodds’s **testing trophy**, argues that **integration** tests give the most confidence per minute, and adds a base of **static** checks (types and linters) that catch whole classes of mistakes for free.
+
+<Compare left="The test pyramid" right="The testing trophy">
+<div>
+
+```stack title="The test pyramid"
+Few | End-to-end | slowest
+Some | Integration | real pieces
+Many | Unit | milliseconds {accent}
+```
+
+</div>
+<div>
+
+```stack title="The testing trophy"
+Few | End-to-end | key journeys
+Most | Integration | best value {accent}
+Some | Unit | pure logic
+Base | Static | types, linters
+```
+
+</div>
+</Compare>
+
+Both shapes agree on the important part: end-to-end tests are expensive, so keep them few. Where they differ is the middle, and I think the disagreement mostly disappears once you measure tests differently, by what they touch rather than by how much they cover.
+
+I tested the same behaviour four ways: the board with a **mock bus** that just records what it was asked to publish; the **real bus and hub**, so a move reaches a real subscriber; a **real HTTP server** on a real port with a real POST; and a **real Postgres**. The first three took about **0 seconds**; Postgres took about **10.5 seconds**, mostly booting a container.
+
+```timeline title="One behaviour, tested four ways: only one test left the process" unit="s"
+Mock bus | 0-0.05 cpu "≈ 0 s"
+Real bus and hub | 0-0.05 cpu "≈ 0 s"
+Real HTTP server | 0-0.05 cpu "≈ 0 s"
+Real Postgres | 0-7 io "start the container: ≈ 7 s", 7-10.5 cpu "migrate + 9 tests"
+```
+
+The lesson: a test’s cost depends not on **how much logic** it covers (the full HTTP stack was free) but on whether it **leaves your process**.
+
+## What May a Test Touch?
+
+So I prefer a different question. Not "how much of the system does it cover?" but **"what is it allowed to touch?"** This is how Google sizes its tests:
+
+| Size | Allowed to |
+| --- | --- |
+| Small | Run in **one process**: no network, no database, no file system, no sleeps |
+| Medium | Use things on the **same machine** (a local database or Redis container), but **not the internet** |
+| Large | Do **anything** |
+
+Why is this better? Nobody agrees what a "unit test" is, but a **machine can check** whether a test opened a socket. It is an **enforceable rule**, not an opinion. And **flaky** tests mostly come from the internet and outside services, with their own clocks and failures; keeping tests on the machine maximises **determinism**.
+
+You’ll also hear of **regression**, **functional**, **performance** and **security** testing. These are **variations**, not separate kinds: they answer different questions (did that old bug return? does it meet the spec? how fast, how much memory? can it bypass security?). A regression test can be a unit test; a security test can be end-to-end. I know the terms because the industry uses them, but I think in terms of **what a test touches**.
+
+## Test Doubles
+
+Why do people skip tests? Look at the move handler. It updates the board and **publishes an event** so other browsers hear about it; a real one would also **write to Postgres**, maybe **check credits with a payment provider**, and **send an email**. How do you test that? Give the function something that **looks and acts like** the external service: a **test double**, named after stunt doubles in films. Most people call them all "mocks," but Gerard Meszaros named five, and the differences matter:
+
+| Type | What it does |
+| --- | --- |
+| Dummy | Passed only because the signature needs it; **never used** (a no-op logger, say) |
+| Stub | Returns **pre-written answers** and records nothing (a clock that always says 09:00) |
+| Spy | A stub that also **records** how it was called, so the test can check afterwards |
+| Mock | Is told its **expectations up front** ("send called exactly once with these arguments") and fails the test itself if they aren’t met |
+| Fake | A **working, non-production** implementation, such as an in-memory map instead of Postgres |
+
+The board’s bus is easy to replace, because it is an interface. A spy just appends what it was given:
+
+```go title="A spy: a stub that remembers"
+type spyBus struct{ events []bus.Event }
+
+func (s *spyBus) Publish(e bus.Event) error {
+	s.events = append(s.events, e) // record it
+	return nil
+}
+```
+
+Here is a sign-up that must send **exactly one** welcome email, tested with four of the five doubles at once. Notice what each one is for.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="test/signup.test.js (node:test)"
+import { test, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import { signUp } from '../src/accounts.js';
+
+test('sign-up sends exactly one welcome email', async () => {
+  const users = new Map();
+  const store = {                                         // fake: a working, in-memory store
+    findByEmail: async (email) => users.get(email) ?? null,
+    insert: async (user) => { users.set(user.email, user); return user; },
+  };
+  const clock = { now: () => new Date('2026-12-12T09:00:00Z') }; // stub: always the same answer
+  const mailer = { send: mock.fn(async () => {}) };       // spy: records every call
+  const logger = { info() {}, error() {} };               // dummy: required, never checked
+
+  await signUp({ store, clock, mailer, logger }, { email: 'ada@example.com' });
+
+  assert.equal(mailer.send.mock.callCount(), 1);
+  assert.deepEqual(mailer.send.mock.calls[0].arguments, ['ada@example.com', 'welcome']);
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="tests/test_signup.py (pytest)"
+from datetime import datetime, timezone
+from unittest.mock import create_autospec
+
+from board.accounts import Mailer, sign_up
+
+
+class FakeUserStore:                                   # fake: a working, in-memory store
+    def __init__(self):
+        self.users = {}
+
+    def find_by_email(self, email):
+        return self.users.get(email)
+
+    def insert(self, user):
+        self.users[user["email"]] = user
+        return user
+
+
+def fixed_now():                                       # stub: always the same answer
+    return datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+
+
+def test_sign_up_sends_one_welcome_email():
+    mailer = create_autospec(Mailer, instance=True)    # spy, with the real Mailer's method signatures
+
+    sign_up(store=FakeUserStore(), now=fixed_now, mailer=mailer, email="ada@example.com")
+
+    mailer.send.assert_called_once_with("ada@example.com", "welcome")
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="internal/accounts/signup_test.go"
+type spyMailer struct{ sent []string } // spy: records every call
+
+func (s *spyMailer) Send(ctx context.Context, to, template string) error {
+	s.sent = append(s.sent, to+" "+template)
+	return nil
+}
+
+type stubClock struct{ t time.Time } // stub: always the same answer
+
+func (c stubClock) Now() time.Time { return c.t }
+
+func TestSignUpSendsOneWelcomeEmail(t *testing.T) {
+	mailer := &spyMailer{}
+	clock := stubClock{time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)}
+	svc := accounts.New(memstore.New(), clock, mailer) // memstore: a fake, in-memory store
+
+	if err := svc.SignUp(context.Background(), "ada@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if len(mailer.sent) != 1 || mailer.sent[0] != "ada@example.com welcome" {
+		t.Errorf("sent = %q, want exactly one welcome email", mailer.sent)
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="note" title="Most &quot;mocks&quot; are spies">
+
+By Meszaros’s definitions, node:test’s `mock.fn()` and Python’s `Mock` are **spies**: they record calls, and *you* check them afterwards. A true **mock** is told what to expect before the code runs and fails on its own, as with gomock’s `EXPECT()` in Go. Prefer `create_autospec` over a bare `Mock` in Python: a bare `Mock` happily accepts calls to methods the real class doesn’t have.
+
+</Callout>
+
+<MCQ q="Your tests replace the `Store` interface with a struct that keeps tasks in a Go map and really implements every method. Which double is that?" options={["A stub", "A spy", "A mock", "A fake"]} answer={3}>
+
+It **works**: you can insert a task and read it back. That makes it a **fake**. A stub only returns canned answers, a spy records calls, and a mock checks expectations set in advance.
+
+</MCQ>
+
+## State vs Interaction
+
+After moving a task, a test can check in two ways. **State verification** asks the board: is the task in **done**, and did the **sequence number** go up by one? **Interaction verification** asks the double: was **publish** called **once** with a `task.moved` event?
+
+Now someone changes the handler to publish **one combined event instead of two**. From the outside nothing changed: browsers see the same board. The **state** tests pass; the **interaction** tests fail. They are **change-detector tests**, breaking on every refactor without catching a bug. My rule: **assert what the system is now, not how it got there.** Use interaction checks only when the interaction **is** the behaviour, such as ensuring an **email is sent exactly once**, as in the sign-up test above.
+
+## Don’t Mock What You Don’t Own
+
+A classic mistake: your service calls a **payment provider**, and to avoid charging real cards you mock their client to return a success object with `data`, `successMessage` and `newBalance`. Tests pass; **production fails**, because every detail of that mock was **your assumption**: the object’s shape, the field names, how duplicates behave, what errors look like.
+
+The fix has two parts. **Wrap the provider** in a small interface of your own, with your own success, failure and error types, and use that wrapper in production and in tests; now you **own** what you mock. Then write a few small **contract tests** against the provider’s **sandbox** (test mode), checking that your wrapper’s requests and responses really match theirs.
+
+## Designing for Testability
+
+The handler was hard to test because it **created its own dependencies**: its own database client, its own Redis connection. You can’t replace those from outside. **Dependency injection** fixes it: **pass dependencies in** as parameters, as every sign-up test above did. DI frameworks all do exactly this, with more ceremony as backends grow.
+
+A deeper pattern is **functional core, imperative shell**. Put decisions, calculations and business rules in **pure functions** (values in, values out): the **core**. Keep everything that talks to the outside world (databases, APIs, providers) in a **thin shell** around it. The core is **easy to test**, with nothing to mock; the shell is hard to test, but **tiny**, so a few medium tests with real things cover it.
+
+```stack variant=nested title="Functional core, imperative shell"
+The outside world | Postgres, Redis, email, payment APIs
+Imperative shell | thin: load, call the core, save, send
+Functional core | pure rules: values in, values out {accent}
+```
+
+Build this way, and you’ll find yourself actually writing tests: small, fast ones for the core, and a handful of real ones for the shell.
+
+<Ornament />
+
+## Use a Real Database
+
+The instinct is to replace the slow database with an **in-memory** version (Java’s **H2**, a fake repository in Go, in-memory Node replacements). You gain speed and **lose fidelity**. Real data-layer bugs: a **wrong column name**; a **missing index** making a query crawl; a forgotten **unique constraint**; a **transaction** that doesn’t do what you think; a **JSON operator** that exists in Postgres but not in your fake. Those bugs live **precisely in the layer you replaced**. So test against a **real** database, and make it cheap:
+
+- **A transaction per test**: begin at the start, run everything inside, **roll back** at the end. The database stays clean, and it is fast. Your code must accept a **transaction handle** rather than a database handle: dependency injection again.
+- **Template databases**: Postgres can create a database as a **copy** of another. Run migrations once on a **template**; each test clones it in **milliseconds**, so tests can run **in parallel**.
+- **Testcontainers** (with libraries for most languages) starts a **real container** from test code, waits until it is ready, and hands you its address.
+
+Here is one test that a fake would happily pass: the store must turn Postgres’s **unique violation** (error code `23505`) into our own "duplicate title" error. Each version starts one Postgres container for the whole run, creates the schema, and keeps each test’s writes from leaking into the next.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="test/store.test.js (node:test + @testcontainers/postgresql)"
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import pg from 'pg';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
+import { createTask, DuplicateTitleError } from '../src/store.js';
+
+let container;
+let pool;
+
+before(async () => {
+  container = await new PostgreSqlContainer('postgres:18').start(); // a real Postgres, in Docker
+  pool = new pg.Pool({ connectionString: container.getConnectionUri() });
+  await pool.query(`CREATE TABLE tasks (
+    id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    board  bigint NOT NULL,
+    title  text   NOT NULL,
+    status text   NOT NULL CHECK (status IN ('todo', 'doing', 'done')),
+    UNIQUE (board, title)
+  )`);                                                  // in a real project: run your migrations
+});
+
+after(async () => {
+  await pool.end();
+  await container.stop();
+});
+
+test('a duplicate title on the same board is rejected', async () => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');                        // one transaction per test...
+    await createTask(client, { board: 1, title: 'Write chapter' });
+    await assert.rejects(createTask(client, { board: 1, title: 'Write chapter' }), DuplicateTitleError);
+  } finally {
+    await client.query('ROLLBACK');                     // ...rolled back, so nothing leaks
+    client.release();
+  }
+});
+```
+
+```js title="src/store.js"
+export class DuplicateTitleError extends Error {}
+
+export async function createTask(db, { board, title }) {
+  try {
+    const { rows } = await db.query(
+      "INSERT INTO tasks (board, title, status) VALUES ($1, $2, 'todo') RETURNING id",
+      [board, title],
+    );
+    return rows[0].id;
+  } catch (err) {
+    if (err.code === '23505') throw new DuplicateTitleError(title); // unique_violation
+    throw err;
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="tests/test_store.py (pytest + testcontainers + psycopg 3)"
+import psycopg
+import pytest
+from testcontainers.postgres import PostgresContainer
+
+from board.store import DuplicateTitle, create_task
+
+SCHEMA = """
+CREATE TABLE tasks (
+    id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    board  bigint NOT NULL,
+    title  text   NOT NULL,
+    status text   NOT NULL CHECK (status IN ('todo', 'doing', 'done')),
+    UNIQUE (board, title)
+)
+"""
+
+
+@pytest.fixture(scope="session")
+def database_url():
+    with PostgresContainer("postgres:18", driver=None) as pg:    # a real Postgres, in Docker
+        url = pg.get_connection_url()                            # postgresql://user:pass@host:port/db
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute(SCHEMA)                                 # in a real project: run your migrations
+        yield url
+
+
+@pytest.fixture
+def conn(database_url):
+    with psycopg.connect(database_url) as conn:                  # psycopg opens a transaction...
+        yield conn
+        conn.rollback()                                          # ...and we roll it back: nothing leaks
+
+
+def test_duplicate_title_is_rejected(conn):
+    create_task(conn, board=1, title="Write chapter")
+    with pytest.raises(DuplicateTitle):
+        create_task(conn, board=1, title="Write chapter")
+```
+
+```python title="board/store.py"
+import psycopg
+from psycopg import errors
+
+
+class DuplicateTitle(Exception):
+    pass
+
+
+def create_task(conn: psycopg.Connection, board: int, title: str) -> int:
+    try:
+        row = conn.execute(
+            "INSERT INTO tasks (board, title, status) VALUES (%s, %s, 'todo') RETURNING id",
+            (board, title),
+        ).fetchone()
+    except errors.UniqueViolation as e:                          # SQLSTATE 23505
+        raise DuplicateTitle(title) from e
+    return row[0]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="internal/store/store_test.go (testcontainers-go + pgx)"
+package store_test
+
+import (
+	"context"
+	"errors"
+	"log"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
+
+	"example.com/board/internal/store"
+)
+
+var pool *pgxpool.Pool
+
+// TestMain runs once per package: one container for every test in it.
+func TestMain(m *testing.M) {
+	ctx := context.Background()
+	pg, err := postgres.Run(ctx, "postgres:18",
+		postgres.WithDatabase("board"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2). // the first time is the image's init server
+				WithStartupTimeout(60*time.Second)),
+	)
+	if err != nil {
+		log.Fatalf("start postgres: %v", err)
+	}
+	dsn, err := pg.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if pool, err = pgxpool.New(ctx, dsn); err != nil {
+		log.Fatal(err)
+	}
+	if err := store.Migrate(ctx, pool); err != nil {
+		log.Fatal(err)
+	}
+
+	code := m.Run()
+	pool.Close()
+	if err := pg.Terminate(ctx); err != nil {
+		log.Printf("terminate postgres: %v", err)
+	}
+	os.Exit(code)
+}
+
+func TestDuplicateTitleIsRejected(t *testing.T) {
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx) // one transaction per test...
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) // ...rolled back, so nothing leaks
+
+	if _, err := store.CreateTask(ctx, tx, 1, "Write chapter"); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	_, err = store.CreateTask(ctx, tx, 1, "Write chapter")
+	if !errors.Is(err, store.ErrDuplicateTitle) {
+		t.Fatalf("second insert: got %v, want ErrDuplicateTitle", err)
+	}
+}
+```
+
+`store.CreateTask` takes any handle that can run a query, so the same function works with the pool in production and with `tx` here. Inside, it checks `errors.As(err, &pgErr) && pgErr.Code == "23505"` (with `pgErr` a `*pgconn.PgError`) and returns `ErrDuplicateTitle`.
+
+</Tab>
+</Tabs>
+
+In my demo, Testcontainers started **Postgres 18** and waited until it accepted connections: about **7 seconds**, once per package. Then **nine tests**, each cloning the template, ran in milliseconds. Total: about **10.5 seconds**, of which only 3 were testing. The clone is one statement:
+
+```sql title="One fresh database per test, copied from a migrated template"
+CREATE DATABASE test_7 TEMPLATE template_board;
+```
+
+<Callout kind="warning" title="The template must be idle">
+
+`CREATE DATABASE … TEMPLATE` fails with `source database "template_board" is being accessed by other users` if any session is still connected to the template. Run the migrations, **close that connection**, and only then start cloning.
+
+</Callout>
+
+## Networks and Time
+
+For **external APIs**, wrap them in your own interface and mock **that**. When you need to test the **HTTP call itself** (your client code, its headers, its retries), start a **real HTTP server on a real port** inside the test and point your client at it; requests travel over **TCP** as in production. Go has `net/http/httptest`; Node and Python have good equivalents, and **MSW** in Node intercepts requests at the network level so you needn’t replace your client.
+
+**Time** is the sneakiest dependency. A function starts background work; the test **sleeps 100 ms** and checks. It passes locally and in review, then **fails in CI**, where a busy machine took **110 ms**. The bug is the clock, not your logic, and a longer sleep only fails on a busier day while slowing every run. Instead, **wait for a condition, not a duration** (a channel event in Go, a promise or callback in Node), and **inject the clock**, so the test controls time and timeouts completely. The tools have caught up: node:test has `mock.timers`, Python has libraries such as `time-machine` and `freezegun`, and Go 1.25 added `testing/synctest`, which runs a test in a bubble with a fake clock that jumps forward whenever every goroutine is waiting.
+
+## Hermetic Tests
+
+A **hermetic** test (the word means **sealed**) **brings its own environment**: it starts everything it needs and stops it at the end, depending on no hand-configured database or running service. That is what lets the same suite run on your laptop, a remote server or GitHub Actions. **Testcontainers** makes tests hermetic about the **database**; the **injected clock** makes them hermetic about **time**.
+
+## Test-Driven Development
+
+**TDD** means writing the test **before** the code. It is a **workflow**, not a kind of test: only the timing changes. Its loop has three steps:
+
+1. **Red.** Write a test for something that doesn’t exist yet. Run it; it **must fail**.
+2. **Green.** Write the **smallest** code that passes. Ugly code is allowed.
+3. **Refactor.** Clean it up, run again, and stay green.
+
+```state title="The TDD loop"
+direction down
+s: start [start]
+red: Red: a failing test {err}
+green: Green: simplest code that passes {ok}
+refactor: Refactor: clean up, stay green {accent}
+s -> red
+red -> green: write just enough code
+green -> refactor: tests pass
+refactor -> red: next behaviour
+```
+
+Each step earns its place. **Red is design**: you use the function before it exists, imagining its API **from the outside**, and if the test is awkward to write, the interface is wrong, and you learn it in minutes. **Red then green is proof**: tests written after the code usually pass first time, so you can’t tell whether a test passes because the code is right or because it checks nothing. **Refactor** is the step most people skip, yet step two allowed bad code **precisely so that** you come back.
+
+A demo. The requirement: a task can’t jump from **to do** straight to **done**; it must pass through **doing**. **Red**: a test moves a to-do task to done and **expects an error**; it fails ("expected error, got nil"). **Green**: one `if` in `Move`. **Refactor**: that business rule sat inside a method that also **locks a mutex**, **bumps a sequence number** and **trims a history buffer**, so I extracted it into `canMove(from, to)`, a pure function. Everything stayed green.
+
+```go title="Red, then the extracted rule"
+func TestCannotSkipDoing(t *testing.T) {
+	b := board.New()
+	id := b.Add("ship it", "todo")
+	if err := b.Move(id, "done"); err == nil {
+		t.Fatal("expected error moving todo -> done")
+	}
+}
+
+func canMove(from, to string) bool {
+	return !(from == "todo" && to == "done")
+}
+```
+
+### The debates
+
+**Kent Beck**, who created TDD, clarified the loop in a short 2023 article, "Canon TDD." **Ian Cooper’s** talk "TDD, Where Did It All Go Wrong" argues that people read "unit" as **class**, wrote one test class per production class, and **mocked everything else**, so every refactor broke hundreds of tests and teams gave up. His answer: **the unit is the behaviour**; test through a module’s **public interface**, so internals can move freely. And in 2014 **DHH**, the creator of Ruby on Rails, declared "TDD is dead. Long live testing," attacking test-first dogma and designs bent around mockability, which sparked public conversations with Beck and **Martin Fowler**.
+
+My view: TDD is a **great tool when you know what the answer looks like but not how to build it**: a **parser** (this string in, this object out), a **pricing rule**, a **state machine**. It is the **wrong tool when you don’t yet know the answer**, when you are exploring approaches and trade-offs, which describes a lot of backend feature work. Useful, then, but not everywhere.
+
+<Ornament />
+
+## Flaky Tests
+
+A **flaky test** passes and fails on the **same code**. It is **worse than no test**: a missing test is a known hole, but a flaky one changes behaviour, as "just rerun it" becomes habit, until a **real** failure gets rerun instead of fixed. A **2014 study by Luo and colleagues** classified **201** real flaky-test fixes in open-source projects. The top causes:
+
+- **Async waits**: waiting for something the wrong way. Fix it by waiting for a signal, not a time.
+- **Concurrency**: two things racing. Go’s race detector (`-race`) and `testing/synctest` help, and so do tests that run their goroutines to completion before asserting.
+- **Test-order dependency**: test B passes only after A left a row, a global or a file behind, until someone adds a test or enables parallelism. Randomise the order to find these early: `go test -shuffle=on`, or the `pytest-randomly` plugin.
+
+What to do with one? **Delete it**, which pays off more often than you’d think; **quarantine it**, moving it out of the blocking suite into one that still runs, labelled with an **owner, a date and a reason**; or **add a retry**, which I don’t recommend. I prefer quarantine: when it fails, you know who wrote it and why, and can find the real fix together.
+
+<Callout kind="try" title="Try it yourself">
+
+Suspect a test is flaky? Make it prove it. `go test -run TestName -count=200 ./...` runs it 200 times without caching; add `-race` and `-shuffle=on` for good measure. In pytest, the `pytest-repeat` plugin’s `--count=200` does the same. A test that fails once in 200 locally will fail every week in CI.
+
+</Callout>
+
+## Code Coverage
+
+**Coverage** is the **percentage of your code that runs** during tests. Go’s tool, for example, **rewrites your code** before building: it splits each function into **basic blocks** (straight runs without branches), inserts a **counter** in each, runs the tests, and reads the counters; zero means never ran. The catch: coverage records only **whether code ran**, not whether anything was **checked**. A test that calls every function with **no assertions** scores **100%**.
+
+It isn’t one number either. **Line coverage** asks whether each line ran; **branch coverage** asks whether **each direction** of each decision was taken. A function with one `if` and no `else`, tested only with the condition true, has **100% line** but **50% branch** coverage, at least in tools that count the jump past the `if` as a branch, such as coverage.py with `--branch` and Istanbul. Go reports **statement** coverage only. And V8-based coverage (Node’s built-in coverage, c8) only counts branches that contain code, so for that same function it reports 100% branch coverage too. Know what your tool counts before you trust its number.
+
+Here is Node’s built-in coverage on a function with an early `return`, tested only with a member:
+
+```js title="src/price.js"
+export function price(total, isMember) {
+  if (isMember) {
+    return total * 0.9;
+  }
+  return total;
+}
+```
+
+```text frame="terminal" title="node --test --experimental-test-coverage  (trimmed)"
+$ node --test --experimental-test-coverage
+✔ members get 10% off (1.3633ms)
+ℹ tests 1
+ℹ pass 1
+ℹ fail 0
+ℹ start of coverage report
+ℹ ----------------------------------------------------------
+ℹ file      | line % | branch % | funcs % | uncovered lines
+ℹ ----------------------------------------------------------
+ℹ src       |        |          |         |
+ℹ  price.js |  83.33 |    66.67 |  100.00 | 5
+ℹ ----------------------------------------------------------
+ℹ all files |  83.33 |    66.67 |  100.00 |
+ℹ ----------------------------------------------------------
+ℹ end of coverage report
+```
+
+The useful part is the last column: **line 5 never ran**, so no test checks what a non-member pays. In Go, `go test -coverprofile=cover.out ./...` followed by `go tool cover -html=cover.out` shows the same thing as red lines in your browser; in Python, `pytest --cov --cov-branch` (from the `pytest-cov` plugin) prints the missing lines and branches.
+
+And what does coverage say about quality? **Laura Inozemtseva and Reid Holmes** (ICSE 2014) generated thousands of suites for large Java programs. The raw correlation between coverage and faults found was strong, but bigger suites both cover more and find more; **controlling for suite size**, the correlation dropped to **low to moderate**. A fixed target doesn’t give you an effective suite. Google’s published rough guide is **60% acceptable, 75% commendable, 90% exemplary**, but no number suits every product. The value of a coverage report is in its **red lines**, what isn’t covered, not its percentage. And mandating, say, 100% makes engineers write **low-value tests** to hit it.
+
+## Mutation Testing
+
+**Mutation testing** tests your tests. The tool **damages your code deliberately**: `>` becomes `>=`, `+` becomes `-`, a return value becomes `0`. Each damaged version is a **mutant**, and the suite runs against each. If a test fails, the mutant is **killed** (good); if all pass, it **survived**, and your tests aren’t really checking. The **score** is the percentage killed.
+
+In my demo with **Stryker** (for JavaScript; PIT does this for Java, mutmut for Python), a pagination module had tests asserting only that it "returns something," "returns an array," "doesn’t throw" and "length is above zero." **Line coverage: 100%.** Stryker made **19 mutants**, and **9 survived**: a score of **52.63%**.
+
+```chart bar unit="mutants" title="19 mutants against a module with 100% line coverage"
+Killed (a test failed): 10 {ok}
+Survived (no test noticed): 9 {err}
+```
+
+One survivor is worth a closer look:
+
+```wire title="The survivor that mattered"
+i <= offset + limit  # The original condition
+i < offset + limit  # The mutant: changes how many items a page returns, and every test still passed
+```
+
+A single test that asked for page two of a known list and compared the exact items would have killed it. That is what mutation testing gives you that coverage can’t: a list of **specific behaviours nobody checks**. It is slow (the whole suite runs once per mutant), so teams usually run it on the modules that matter most, or only on changed files.
+
+## Complexity Metrics
+
+**Cyclomatic complexity** (Thomas McCabe, 1976) counts the **independent paths** through code: draw it as a graph and compute **edges minus nodes plus two**, or use the shortcut, **one plus the number of decision points** (each `if`, loop, `case`, `&&`, `||`). The usual advice is **ten or fewer** per function, though McCabe himself called that "reasonable, but not magical," and noted that a big **switch** of 20 independent cases scores 21 yet reads easily.
+
+**Cognitive complexity**, from **SonarSource**, measures how hard code is to **understand**. A flat switch adds little; **nesting** adds a lot, since an `if` inside a loop inside an `if` is far harder to hold in your head than three `if`s in a row. In my demo, the hub’s `Run` method ranked third by cyclomatic complexity (**8**) but first by cognitive (**19**), and reading it confirmed it: eight paths, deeply nested. Treat both numbers as **flags** that point you somewhere; then **decide as a team**.
+
+## Linters and Static Analysis
+
+- A **linter** scans source for **suspicious patterns**: a condition that is always true, an **unchecked error**. (Syntax is the compiler’s job; correctness needs expectations, which is what tests are for.)
+- A **formatter** rewrites code into the team’s **standard layout**, without changing behaviour: `gofmt`, Prettier, Ruff’s formatter or Black.
+- A **type checker** (Go’s compiler, TypeScript, mypy, usually inside your editor) warns you about, say, arithmetic on a string.
+- **Static analysis** goes further, following values through the program **without running it** and checking conditions along the way.
+
+Code quality remains **subjective**; no tool decides it. But ecosystem tools such as **ESLint**, **Ruff**, `go vet` and **staticcheck** catch a great deal cheaply. Run them in CI alongside the tests: they are the base of the testing trophy.
+
+## Going deeper: Table-Driven Tests
+
+When one function needs many input-and-output checks, write them as **data**. Go programmers use **table-driven tests** constantly, and the idea works anywhere (Vitest’s `test.each`, pytest’s `parametrize`). Adding a case becomes one line, and each case reports its own name on failure.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="test/board.test.js (node:test)"
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { canMove } from '../src/board.js';
+
+const cases = [
+  { from: 'todo', to: 'doing', want: true },
+  { from: 'doing', to: 'done', want: true },
+  { from: 'todo', to: 'done', want: false },
+];
+
+for (const { from, to, want } of cases) {
+  test(`canMove ${from} -> ${to}`, () => {
+    assert.equal(canMove(from, to), want);
+  });
+}
+```
+
+```text frame="terminal" title="node --test  (trimmed)"
+$ node --test
+✔ canMove todo -> doing (1.2078ms)
+✔ canMove doing -> done (0.1705ms)
+✔ canMove todo -> done (0.1611ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 157.3104
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="tests/test_board.py (pytest)"
+import pytest
+
+from board.rules import can_move
+
+
+@pytest.mark.parametrize(
+    ("src", "dst", "want"),
+    [
+        ("todo", "doing", True),
+        ("doing", "done", True),
+        ("todo", "done", False),
+    ],
+)
+def test_can_move(src, dst, want):
+    assert can_move(src, dst) is want
+```
+
+```text frame="terminal" title="pytest -v  (trimmed)"
+$ pytest -v tests/test_board.py
+tests/test_board.py::test_can_move[todo-doing-True] PASSED               [ 33%]
+tests/test_board.py::test_can_move[doing-done-True] PASSED               [ 66%]
+tests/test_board.py::test_can_move[todo-done-False] PASSED               [100%]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="internal/board/rules_test.go"
+func TestCanMove(t *testing.T) {
+	cases := []struct {
+		from, to string
+		want     bool
+	}{
+		{"todo", "doing", true},
+		{"doing", "done", true},
+		{"todo", "done", false},
+	}
+	for _, c := range cases {
+		t.Run(c.from+"->"+c.to, func(t *testing.T) {
+			if got := canMove(c.from, c.to); got != c.want {
+				t.Errorf("canMove(%q, %q) = %v, want %v", c.from, c.to, got, c.want)
+			}
+		})
+	}
+}
+```
+
+```text frame="terminal" title="go test -v -run TestCanMove ./internal/board/"
+$ go test -v -run TestCanMove ./internal/board/
+=== RUN   TestCanMove
+=== RUN   TestCanMove/todo->doing
+=== RUN   TestCanMove/doing->done
+=== RUN   TestCanMove/todo->done
+--- PASS: TestCanMove (0.00s)
+    --- PASS: TestCanMove/todo->doing (0.00s)
+    --- PASS: TestCanMove/doing->done (0.00s)
+    --- PASS: TestCanMove/todo->done (0.00s)
+PASS
+ok  	example.com/board/internal/board	0.002s
+```
+
+</Tab>
+</Tabs>
+
+A failing case names itself (`TestCanMove/todo->done`, `test_can_move[todo-done-False]`), and you can rerun just that one: `go test -run 'TestCanMove/todo->done'`, or pytest with the ID in quotes.
+
+## Looking Back
+
+<KeyPoints title="Remember">
+
+- A test is a **program that runs your program**; its chief value is catching **regressions** in **CI**, on every pull request.
+- Think in **what a test touches**: one process, one machine, or anything. Cost comes from **leaving the process**, not from how much logic runs.
+- Name doubles precisely: **dummy, stub, spy, mock, fake**. Prefer **state** checks; **don’t mock what you don’t own**.
+- Design for testability: **dependency injection**, and a **functional core** inside a thin **imperative shell**.
+- Use a **real database**, made cheap with **Testcontainers**, a **transaction per test** or **template databases**.
+- Wait on **conditions**, not sleeps; **inject clocks**; randomise test order; stay **hermetic**.
+- **TDD** shines when the answer is known; less so for exploration.
+- **Coverage** shows what never ran; **mutation testing** shows whether tests check anything; complexity metrics and linters are **flags**.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Test runner | Finds tests, runs them, reports results. |
+| Assertion | A check that fails the test when false. |
+| Regression | A fixed bug that comes back. |
+| Small, medium, large | Test sizes by what a test may touch: one process, one machine, anything. |
+| Test pyramid / trophy | Two shapes for a suite: mostly unit tests, or mostly integration tests on a static base. |
+| Test double | A stand-in for a dependency: dummy, stub, spy, mock or fake. |
+| Spy | A double that records its calls so the test can check them afterwards. |
+| Mock | A double given expectations in advance that fails the test if they aren’t met. |
+| Fake | A working, simplified implementation, such as an in-memory store. |
+| Change-detector test | One that breaks on refactors without catching bugs. |
+| Contract test | A test that your wrapper matches the real provider. |
+| Dependency injection | Passing dependencies in rather than creating them. |
+| Testcontainers | Libraries that start real services in Docker containers from test code. |
+| Hermetic test | One that brings and tears down its own environment. |
+| TDD | Red, green, refactor: tests before code. |
+| Flaky test | One that passes and fails on the same code. |
+| Branch coverage | Whether each direction of each decision ran. |
+| Mutation score | The percentage of deliberately broken versions the tests catch. |
+| Cyclomatic complexity | One plus the number of decision points. |
+
+## Check Your Understanding
+
+<MCQ q="A test starts a background job, sleeps 100 ms, then checks the result. It fails about once a week in CI. What is the best fix?" options={["Sleep 500 ms instead", "Retry the test up to three times", "Wait for a signal that the job finished, and inject the clock", "Move the test to the end-to-end suite"]} answer={2}>
+
+The bug is the **clock**, not the logic. A longer sleep only fails on a busier day and slows every run; a retry hides the problem. Waiting for a condition, with an injected clock for any timeouts, makes the test deterministic.
+
+</MCQ>
+
+<MCQ q="A module has 100% line coverage, but mutation testing reports a score of 52%. What does that tell you?" options={["The coverage tool is broken", "Every line runs, but many changes to the code go unnoticed by the tests", "Half of the tests are flaky", "The module needs more end-to-end tests"]} answer={1}>
+
+Coverage shows that code **ran**; the mutation score shows whether the tests **noticed** when it changed. Surviving mutants point to behaviours that no assertion checks.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What is a test, and what is its most important purpose?">
+
+A second program that runs yours and makes claims about it; catching regressions.
+
+</Question>
+
+<Question q="What did `-work` and `-x` reveal about `go test`?">
+
+The tool writes a `_testmain.go` with a main, links it into `board.test`, and runs that binary.
+
+</Question>
+
+<Question q="Define small, medium and large tests. Why prefer this model?">
+
+Small: one process, nothing external. Medium: same machine, no internet. Large: anything. It is machine-checkable and promotes determinism.
+
+</Question>
+
+<Question q="How do the test pyramid and the testing trophy differ?">
+
+The pyramid puts most tests at the unit level because they are cheapest. The trophy puts most weight on integration tests, which give more confidence per test, on a base of static checks. Both keep end-to-end tests few.
+
+</Question>
+
+<Question q="Distinguish a stub, a spy, a mock and a fake.">
+
+Stub: canned answers. Spy: canned answers plus a record of calls, checked afterwards. Mock: expectations set in advance, which fail the test if unmet. Fake: a working non-production implementation.
+
+</Question>
+
+<Question q="Why prefer state verification over interaction verification?">
+
+It survives refactors; interaction checks become change detectors. Use interaction checks only when the interaction is the behaviour, such as sending one email.
+
+</Question>
+
+<Question q="What goes wrong when you mock a payment provider’s client, and what is the fix?">
+
+The mock encodes your assumptions, which production disproves. Wrap the provider in your own interface and add sandbox contract tests.
+
+</Question>
+
+<Question q="Why test against a real database, and how do you make it fast?">
+
+Fakes miss real bugs (columns, constraints, indexes, transactions). Start one container per run with Testcontainers, and isolate tests with a rolled-back transaction or a database cloned from a migrated template.
+
+</Question>
+
+<Question q="Why does `sleep(100ms)` make tests flaky, and what replaces it?">
+
+A busy CI machine can take longer. Wait for a condition, and inject the clock.
+
+</Question>
+
+<Question q="How do you flush out tests that depend on the order they run in?">
+
+Run the suite in a random order on every CI run: `go test -shuffle=on`, or a plugin such as `pytest-randomly`. The seed is printed so a failing order can be replayed.
+
+</Question>
+
+<Question q="When is TDD a good tool, and when not?">
+
+When the expected answer is clear but the implementation isn’t (parsers, pricing rules, state machines); not for exploratory work.
+
+</Question>
+
+<Question q="Why can 100% coverage mean little, and what does mutation testing add?">
+
+Coverage shows execution, not checking, and tools even disagree on what counts as a branch. Mutation testing shows whether tests detect real changes.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Mocks Aren’t Stubs](https://martinfowler.com/articles/mocksArentStubs.html), by Martin Fowler: the classic on test doubles, and on state versus interaction verification.
+- [The Practical Test Pyramid](https://martinfowler.com/articles/practical-test-pyramid.html), by Ham Vocke: the pyramid with real code, contract tests included.
+- [Testcontainers](https://testcontainers.com/): guides and modules for Node.js, Python, Go and more.
+- [Node.js test runner](https://nodejs.org/api/test.html): `node:test`, mocking, timers and coverage.
+- [pytest documentation](https://docs.pytest.org/): fixtures, parametrize and plugins.
+- [Go `testing` package](https://pkg.go.dev/testing): subtests, `TestMain`, benchmarks and fuzzing.
+- [Code Coverage Best Practices](https://testing.googleblog.com/2020/08/code-coverage-best-practices.html), from the Google Testing Blog.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| What | A program that checks your program; regressions caught in CI. |
+| Runners | `node --test`, `pytest`, `go test`: find tests, run them, report file, line, want and got. |
+| Scope | Unit, integration, end-to-end; better, what a test may touch. Pyramid or trophy: few end-to-end tests. |
+| Doubles | Dummy, stub, spy, mock, fake; test state; own what you mock. |
+| Real things | Real Postgres via Testcontainers, a transaction or template per test, real HTTP servers, injected clocks. |
+| Workflow | TDD where the answer is known; quarantine flaky tests; shuffle test order. |
+| Measures | Coverage red lines (know what your tool counts), mutation scores, complexity flags, linters. |

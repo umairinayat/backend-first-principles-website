@@ -1,0 +1,471 @@
+---
+title: "Feature Flags and A/B Testing Platform"
+kind: case
+number: 29
+level: medium
+module: cases-medium
+summary: "Turn features on for chosen users in seconds and measure whether a change really helps: rules evaluated in memory, deterministic hash bucketing that survives ramps, streamed config, exposure logging, and the statistics (sample size, peeking, sample ratio mismatch) that keep results honest."
+---
+
+A feature flag platform answers one question millions of times a second: "for this user, right now, is this feature on, and which variant do they get?" The answer must come back in microseconds, be the same on every server and every device, and change within seconds when someone flips a switch. An experimentation platform adds a second job: record who saw what, join it with what they did, and decide whether the difference is real or noise. The engineering is mostly about the first job; the expensive mistakes are mostly in the second.
+
+<Outcomes>
+
+- Explain why flags are evaluated in process from pushed rules, never by a network call per check.
+- Implement deterministic bucketing with a salted hash, and ramp an experiment without moving anyone between variants.
+- Log exposures at the right moment and join them with metrics.
+- Size an experiment (users per arm) before starting it, and explain peeking and sample ratio mismatch.
+- Keep the platform safe: kill switches, last-known-good config, and flag clean-up.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Create flags with targeting rules (country, plan, user list) and percentage rollouts.
+- Run experiments: assign units to variants, consistently.
+- Turn any flag off instantly (kill switch).
+- Report each experiment's metrics per variant with confidence intervals.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Evaluation in microseconds with **no network call per check**.
+- Changes reach every server within a few seconds.
+- The same user gets the same variant on every server, every device and every day.
+- If the flag service is down, applications keep working.
+
+</div>
+</Columns>
+
+Out of scope: multi-armed bandits and automated optimisation, and the product analytics stack itself (we produce exposure data and read metrics from the existing warehouse).
+
+## 2. Estimates
+
+Assumptions: **50 million daily active users**, **200,000 requests per second** across all services at peak, each request checking **about 10 flags**, and around **20 experiments** touching a typical user each day.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Evaluations   200,000 req/s × 10 flags                 = 2 M evaluations /s
+              a 1 ms network call each would add 10 ms to every request: evaluate locally
+Rules         2,000 flags × ~1 KB                       ≈ 2 MB, held in memory by every process
+Exposures     50 M users × 20 experiments, once a day   = 1 B events a day ≈ 11,600 /s
+              × ~200 bytes                              ≈ 200 GB a day into the warehouse
+Sample size   baseline conversion 5%, detect +5% relative (5.00% → 5.25%),
+              α = 0.05 two-sided, power 80%             ≈ 122,000 users per variant
+              at 20,000 new users per variant per day   ≈ 6–7 days, so run a full week
+```
+
+What the numbers decide:
+
+1. **Evaluation is a library, not a service.** Two million checks a second can only be cheap if they are a hash and a few comparisons in memory. The flag service's job is to distribute rules, not to answer questions.
+2. **Exposure logging is a big-data pipeline.** A billion events a day go through a stream into a columnar warehouse; nothing about them is synchronous.
+3. **Small effects need big samples.** Detecting a 5% relative lift on a 5% conversion rate needs about 122,000 users per arm. Decide this before starting, because it fixes how long the test runs.
+
+## 3. API
+
+There are three audiences: SDKs inside applications, people managing flags, and analysts reading results. SDKs download the full rule set once, then receive changes over a long-lived stream (server-sent events):
+
+```wire http label="GET https://flags.example.com/v1/sdk/stream" dir="flag relay → SDK" title="Changes are pushed, not polled"
+HTTP/1.1 200 OK  # The connection stays open for hours
+Content-Type: text/event-stream  # Server-sent events: one event per change
+Cache-Control: no-cache  # Never cache a live stream
+  # Empty line: headers end
+event: put  # Event type: a flag was created or changed
+data: {"flag":"new_checkout","version":413,"pct":20}  # The new definition, with a version so SDKs drop stale updates
+```
+
+SDKs batch exposure events and upload them in the background:
+
+```wire http label="POST https://events.example.com/v1/exposures" dir="SDK → event collector" title="Exposures, batched and asynchronous"
+POST /v1/exposures HTTP/1.1  # Batches every few seconds, never on the request path
+Host: events.example.com  # A separate, horizontally scaled collector
+Content-Type: application/json  # How to read the body
+Content-Length: 92  # ^
+  # Empty line: headers end
+[{"experiment":"checkout_v2","variant":"control","unit":"u_42","ts":"2026-12-12T09:41:07Z"}]  # Exactly 92 bytes
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/sdk/flags` | Full rule set, with an `ETag` | `200`, `304` | `401` bad SDK key |
+| `GET /v1/sdk/stream` | Server-sent events for changes | `200` (stays open) | `401` |
+| `POST /v1/exposures` | Batched exposure events | `202` | `400`, `413` batch too large |
+| `PUT /admin/v1/flags/{key}` | Create or change a flag (needs the current version) | `200` | `400` invalid rule, `409` stale version |
+| `POST /admin/v1/flags/{key}/kill` | Serve the safe default to everyone, now | `200` | `404` |
+| `GET /admin/v1/experiments/{id}/results` | Per-variant metrics, intervals, health checks | `200` | `404` |
+
+## 4. Data model
+
+Flag definitions are small, versioned documents. Every change is a new version with an author, so "who turned this on at 3 a.m.?" has an answer and any change can be rolled back.
+
+```json title="A flag definition (version 413)"
+{
+  "key": "new_checkout",
+  "version": 413,
+  "salt": "new_checkout",
+  "default": false,
+  "rules": [
+    { "if": { "attr": "email", "endsWith": "@example.com" }, "serve": true },
+    { "if": { "attr": "country", "in": ["PK", "AE"] }, "rollout": { "pct": 20 } }
+  ]
+}
+```
+
+```sql title="schema.sql (flag service in Postgres; exposures in the warehouse)"
+CREATE TABLE flag_versions (
+  flag_key    text        NOT NULL,
+  version     int         NOT NULL,
+  definition  jsonb       NOT NULL,              -- the document above
+  author      text        NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (flag_key, version)                -- append-only: rollback = publish an old version again
+);
+
+CREATE TABLE experiments (
+  id              text PRIMARY KEY,              -- also the salt: a new test gets new buckets
+  flag_key        text NOT NULL,
+  hypothesis      text NOT NULL,                 -- written down before it starts
+  primary_metric  text NOT NULL,
+  guardrails      text[] NOT NULL,               -- metrics that must not get worse (errors, latency)
+  min_users_per_variant int NOT NULL,            -- from the power calculation
+  started_at      timestamptz,
+  stopped_at      timestamptz
+);
+
+-- Warehouse: one row per unit per experiment, the first time they were exposed.
+CREATE TABLE exposures (
+  experiment_id     text,
+  variant           text,
+  unit_id           text,
+  first_exposed_at  timestamp
+);
+```
+
+Assignments are **not stored**. They are recomputed from the hash whenever needed, which is what makes them consistent everywhere without a lookup. The exposures table records only who actually saw an experiment, for analysis.
+
+## 5. Architecture
+
+```arch title="Flags and experiments: rules pushed to SDKs, exposures streamed to the warehouse"
+direction down
+admin: Admin UI [browser] (flags, experiments)
+fs: Flag service [server] (versioned, audited)
+db: Flag store [db] (Postgres)
+relay: Streaming relay [cdn] (SSE fan-out)
+app: App servers + SDK [server] (rules in memory)
+ev: Exposure events [stream] (Kafka)
+wh: Warehouse [db] (exposures + metrics)
+stats: Stats engine [worker] (daily results)
+admin -> fs: edit
+fs -> db
+fs ~> relay: changes
+app -> relay: subscribe (SSE)
+app ~> ev: exposures {main}
+ev -> wh {main}
+stats -> wh: query
+```
+
+The relay exists because thousands of SDK connections should not land on the service that writes flags. It can be a fleet of small stateless servers, or a CDN that supports streaming, each holding the latest rule set and fanning changes out.
+
+<Viz kind="flow" spec={{"nodes":[["adm","Product manager",70,60,"client"],["cfg","Flag service",290,60,"db"],["svc","App server + SDK",290,230,"svc"],["u","User",70,230,"client"],["ev","Event pipeline",520,230,"queue"],["wh","Warehouse + stats",700,230,"db"]],"scenarios":[{"name":"Roll out + measure","steps":[["adm","cfg","new_checkout: 10% of PK users",""],["cfg","svc","push rules (streaming)","SDKs keep rules in memory, so evaluation needs no network call.","async"],["u","svc","GET /checkout",""],["svc","u","variant B page","bucket = hash(flag salt + user ID) mod 100 < 10. The same user always gets the same bucket.","ok"],["svc","ev","exposure: user 42 saw B","","async"],["ev","wh","join with conversions","Compare conversion between A and B with a significance test.","ok"]]}]}} />
+
+### A rollout, step by step
+
+```sequence title="From a click in the admin UI to a user getting the new checkout"
+P: Admin UI [browser]
+F: Flag service [server]
+S: App + SDK [server]
+E: Exposure stream [stream]
+P -> F: PUT new_checkout, 20%
+note over F: validate, version 413, audit
+F ~> S: SSE put v413
+note over S: swap rules in memory
+... a user opens /checkout ...
+note over S: bucket(u_1) = 1,284 < 2,000: on
+S ~> E: exposure u_1, once a day
+```
+
+## 6. Deterministic bucketing
+
+The heart of the platform is a function from `(salt, unit ID)` to a number from 0 to 9,999. It must be **deterministic** (same input, same answer, on every machine and in every language), **uniform** (each bucket equally likely), and **independent across experiments** (being in treatment for one test must not predict your variant in another). A cryptographic hash with a per-experiment salt gives all three. SHA-256 is not the fastest choice, but it exists in every standard library, so the Go server, the Python batch job and the mobile app all agree.
+
+There is one subtlety. If a single bucket decides both "is this user in the experiment?" and "which variant?", then ramping traffic from 10% to 20% re-slices the range and moves users from treatment to control mid-test, contaminating both groups. Two independent hashes, one for each decision, avoid that:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="assign.js"
+import { createHash } from 'node:crypto';
+
+// A stable position 0..9999 for this unit under this salt. SHA-256 exists in every
+// standard library, so every SDK (server, mobile, browser) computes the same bucket.
+export function bucket(salt, unitId) {
+  const digest = createHash('sha256').update(`${salt}:${unitId}`).digest();
+  return digest.readUInt32BE(0) % 10_000;
+}
+
+// Feature flag rollout: raising pct only ever adds units, never removes them.
+export const isEnabled = (flag, unitId) => bucket(flag.salt, unitId) < flag.pct * 100;
+
+// Experiment: one hash decides whether the unit is in the test at all, an independent
+// one decides the variant, so ramping traffic from 10% to 50% never moves anyone
+// between variants. Variant weights are percentages that sum to 100.
+export function assign(exp, unitId) {
+  if (bucket(`${exp.salt}:traffic`, unitId) >= exp.trafficPct * 100) return null;   // not in the test
+  const b = bucket(`${exp.salt}:variant`, unitId);
+  let edge = 0;
+  for (const v of exp.variants) {
+    edge += v.weight * 100;
+    if (b < edge) return v.name;
+  }
+  return exp.variants.at(-1).name;
+}
+
+// bucket('new_checkout', 'u_42') → 9661
+// assign({ salt: 'checkout_v2', trafficPct: 10, variants: [{ name: 'control', weight: 50 },
+//   { name: 'treatment', weight: 50 }] }, 'u_42') → 'control' (traffic bucket 208, variant bucket 3110)
+// 100,000 users at 20%: control 10,131, treatment 9,944; ramping 10% → 20% moved 0 of 9,990 users
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="assign.py"
+import hashlib
+
+def bucket(salt: str, unit_id: str) -> int:
+    """A stable position 0..9999 for this unit under this salt (same result in every SDK)."""
+    digest = hashlib.sha256(f"{salt}:{unit_id}".encode()).digest()
+    return int.from_bytes(digest[:4], "big") % 10_000
+
+def is_enabled(flag: dict, unit_id: str) -> bool:
+    """Feature flag rollout: raising pct only ever adds units."""
+    return bucket(flag["salt"], unit_id) < flag["pct"] * 100
+
+def assign(exp: dict, unit_id: str) -> str | None:
+    """Independent hashes for 'in the test?' and 'which variant?', so ramps never move anyone."""
+    if bucket(f"{exp['salt']}:traffic", unit_id) >= exp["traffic_pct"] * 100:
+        return None                                       # not in the test
+    b, edge = bucket(f"{exp['salt']}:variant", unit_id), 0
+    for v in exp["variants"]:                             # weights are percentages summing to 100
+        edge += v["weight"] * 100
+        if b < edge:
+            return v["name"]
+    return exp["variants"][-1]["name"]
+
+# bucket("new_checkout", "u_42") → 9661, the same as the Node.js SDK
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="assign.go"
+package flags
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+)
+
+type Variant struct {
+	Name   string
+	Weight float64 // percent; weights sum to 100
+}
+
+type Experiment struct {
+	Salt       string
+	TrafficPct float64
+	Variants   []Variant
+}
+
+// Bucket returns a stable position 0..9999 for this unit under this salt.
+// Bucket("new_checkout", "u_42") == 9661, as in the other SDKs.
+func Bucket(salt, unitID string) uint32 {
+	sum := sha256.Sum256([]byte(salt + ":" + unitID))
+	return binary.BigEndian.Uint32(sum[:4]) % 10_000
+}
+
+// IsEnabled: raising pct only ever adds units.
+func IsEnabled(salt string, pct float64, unitID string) bool {
+	return float64(Bucket(salt, unitID)) < pct*100
+}
+
+// Assign returns "" when the unit is not in the experiment.
+func Assign(e Experiment, unitID string) string {
+	if float64(Bucket(e.Salt+":traffic", unitID)) >= e.TrafficPct*100 {
+		return ""
+	}
+	b := float64(Bucket(e.Salt+":variant", unitID))
+	edge := 0.0
+	for _, v := range e.Variants {
+		edge += v.Weight * 100
+		if b < edge {
+			return v.Name
+		}
+	}
+	return e.Variants[len(e.Variants)-1].Name
+}
+```
+
+</Tab>
+</Tabs>
+
+Two small facts behind the code. Taking 32 bits modulo 10,000 is very slightly uneven (2³² is not a multiple of 10,000, so some buckets get one extra value in about 430,000), which is far below anything an experiment can detect. And every SDK must ship with shared **test vectors** (`bucket("new_checkout", "u_42") = 9661`), checked in CI, because one SDK that hashes a different string format silently splits your users in two.
+
+### Choosing the unit
+
+The unit is whatever ID goes into the hash. **User ID** gives consistency across devices but exists only after login. **Device or cookie ID** covers logged-out traffic but changes when the cookie is cleared, and a user who logs in mid-session may switch variant. Pick the most stable ID the experiment's metric depends on, and for experiments that span login, carry the anonymous ID into the account so assignment does not flip.
+
+## 7. Deep dives
+
+### Where to evaluate
+
+<Compare left="Server-side SDK" right="Client-side (browser, mobile)">
+<div>
+
+- Rules, including targeting lists, stay on servers you control.
+- Evaluation is in memory; changes arrive by stream.
+- Natural for anything rendered or decided on the server.
+
+</div>
+<div>
+
+- Shipping all rules to a browser leaks targeting (customer lists, internal emails) and unreleased flag names.
+- Common approach: the server evaluates for this user and sends only the **results**, embedded in the first page or fetched once, so the UI does not flicker from old to new variant.
+- Mobile apps cache results on disk so they work offline and on cold start.
+
+</div>
+</Compare>
+
+### Propagation and failure
+
+SDKs load the full rule set on start, then apply streamed changes in version order, ignoring any version older than what they have. If the stream drops, they poll with `If-None-Match` until it reconnects. If the flag service is completely down, they keep the rules they have; a process that **starts** during the outage loads the last-known-good copy from local disk or a file in object storage, and failing that uses the defaults compiled into the code. A flag platform outage must never become an application outage, which is why every flag has a safe default.
+
+### Logging exposures at the right moment
+
+An exposure means "this user experienced the variant", not "this user was assigned". If you log assignments for every user on every page, the analysis includes people who never reached the checkout, and the effect is diluted toward zero. Log when the code path actually branches on the variant, and deduplicate to one exposure per unit per experiment per day in the SDK.
+
+### Reading results honestly
+
+The analysis joins exposures with the metric, counting only behaviour **after** first exposure:
+
+```sql title="Conversions per variant"
+SELECT e.variant,
+       count(DISTINCT e.unit_id) AS users,
+       count(DISTINCT o.user_id) AS converters
+FROM exposures e
+LEFT JOIN orders o
+  ON o.user_id = e.unit_id AND o.created_at >= e.first_exposed_at
+WHERE e.experiment_id = 'checkout_v2'
+GROUP BY e.variant;
+```
+
+```text title="A worked result (illustrative numbers)"
+control     200,000 users   10,000 converters   5.00%
+treatment   200,000 users   10,520 converters   5.26%   lift +5.2%
+two-proportion z-test: z = 3.73, p = 0.0002
+95% interval for the difference: +0.12 to +0.40 percentage points
+```
+
+Three checks make that number trustworthy:
+
+- **Sample ratio mismatch (SRM).** A 50/50 test that shows 200,000 versus 201,900 users has a chi-square p-value of about 0.003: the split itself is broken, typically because one variant crashes before logging, redirects lose users, or bots behave differently. Results from a test with SRM are not trusted until the cause is found.
+- **No peeking.** Checking the p-value every day and stopping at the first value under 0.05 inflates false positives far above 5%. Either fix the sample size in advance (here, 122,000 per arm) and read once, or use a sequential method designed for continuous monitoring.
+- **Guardrails.** Error rates, latency and revenue per user must not get worse, even if the primary metric improves. A guardrail breach stops the test.
+
+### Kill switches and flag debt
+
+Every risky change ships behind a flag whose default is the safe path, and `POST /kill` serves that default to everyone within seconds. The opposite problem is accumulation: a codebase with 2,000 flags, half of them fully rolled out a year ago, has 2,000 untested code paths. Give every flag an owner and an expiry date, report flags that have served one value to everyone for 30 days, and remove them.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Flag service down | No changes can be made or delivered | SDKs keep current rules; new processes use the last-known-good file, then code defaults |
+| Bad rule published | A broken feature for many users at once | Validation, staged rollout of config, one-click rollback to the previous version, kill switch |
+| Two SDKs hash differently | Users flip variants between web and app | Shared test vectors in every SDK's CI |
+| Ramp re-slices buckets | Users move between variants mid-test | Separate hashes for traffic and variant |
+| Sample ratio mismatch | Biased results | Automatic SRM check on every result; investigate before reading metrics |
+| Daily peeking | False winners | Pre-computed sample size or sequential tests |
+| Logged-out user logs in | Variant changes mid-session | Carry the anonymous ID into the account; choose the unit per experiment |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the two halves early: "Evaluation is a library with rules in memory, because two million checks a second cannot each be a network call; the service only distributes versioned rules over a stream." Then write the bucketing function out loud, a salted hash mod 10,000, and point out the ramp problem and its fix. For experiments, mention exposure logging at the point of use, a power calculation before starting, and sample ratio mismatch as the first health check. That combination is what separates people who have run experiments from people who have read about them.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="An experiment uses one bucket for both decisions: a user is in the test if the bucket is below the traffic threshold, and in control if it is in the lower half of that range. Traffic is raised from 10% to 20%. What happens?" options={["Nothing: existing users keep their variants", "Some users who were in treatment move to control, contaminating both groups", "All users are reassigned randomly", "New users cannot enter the experiment"]} answer={1}>
+
+At 10%, control is buckets 0 to 499 and treatment 500 to 999. At 20%, control becomes 0 to 999, so everyone in 500 to 999 moves from treatment to control. Hashing traffic and variant independently keeps every existing user's variant when the ramp changes.
+
+</MCQ>
+
+<MCQ q="A 50/50 test reports 200,000 users in control and 201,900 in treatment. What should you do first?" options={["Declare treatment the winner: it attracted more users", "Nothing: random splits are never exact", "Treat it as a sample ratio mismatch (p ≈ 0.003) and find the cause before trusting any metric", "Run the test for another week"]} answer={2}>
+
+Random splits wobble, but a difference this large has a chi-square p-value of about 0.003 under a true 50/50 split. Something is dropping or adding users in one variant, such as a crash before logging or a redirect, and any metric comparison is biased until it is fixed.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why must flag evaluation not call the flag service over the network?">
+
+At 2 million evaluations per second, even a 1 ms call would add about 10 ms to every request with 10 flags, and the flag service would become a dependency of every endpoint. Rules are small (a few MB), so every process keeps them in memory and evaluates with a hash and a few comparisons.
+
+</Question>
+
+<Question q="How many users per variant do you need to detect a lift from 5.00% to 5.25% conversion?">
+
+With α = 0.05 two-sided and 80% power, the two-proportion formula gives about 122,000 users per variant. At 20,000 new users per variant per day that is just over 6 days, so you would run a full week to cover weekday effects.
+
+</Question>
+
+<Question q="Why log exposures when the variant is used rather than when it is assigned?">
+
+Assignment can be computed for everyone, including users who never reach the changed feature. Including them adds people who could not be affected, diluting the measured effect toward zero and reducing power. Log at the branch point, deduplicated per unit per experiment per day.
+
+</Question>
+
+<Question q="The flag service is down and a new app server starts. Which rules does it use?">
+
+It cannot download rules, so it loads the last-known-good rule set from a local file or object storage; if none exists, it uses each flag's default compiled into the code. The application must start and serve traffic either way.
+
+</Question>
+
+<Question q="Why give every experiment its own salt?">
+
+With a shared salt, the same users would be in treatment for every experiment, so effects would be confounded and one test's change would leak into another's results. A per-experiment salt makes assignments independent across experiments.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Evaluate in process from rules pushed by stream; the service distributes, it does not answer.
+- Bucket with a salted hash mod 10,000; hash traffic and variant separately so ramps move no one.
+- Never store assignments: recompute them, and test every SDK against shared vectors.
+- Log exposures at the point of use; size the test first; check sample ratio mismatch before metrics.
+- Safe defaults, last-known-good config and kill switches make the platform fail safe; expiry dates keep flags from piling up.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Pete Hodgson, Feature Toggles (aka Feature Flags)](https://martinfowler.com/articles/feature-toggles.html): kinds of toggles, how long each should live, and how to manage them.
+- [Ron Kohavi, Diane Tang, Ya Xu: Trustworthy Online Controlled Experiments](https://experimentguide.com/): the standard book on running experiments, including sample ratio mismatch.
+- [Evan Miller: How Not To Run an A/B Test](https://www.evanmiller.org/how-not-to-run-an-ab-test.html): why peeking inflates false positives.
+- [OpenFeature](https://openfeature.dev/): a vendor-neutral specification for flag evaluation APIs.
+- [MDN: Server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events): the streaming format used to push changes.
+
+</Reading>

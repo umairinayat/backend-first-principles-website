@@ -1,0 +1,481 @@
+---
+title: "Spotify (Music Streaming)"
+kind: case
+number: 18
+level: medium
+module: cases-medium
+summary: "Start any of 100 million tracks in about 200 ms for 300 million daily listeners: estimates, API, catalogue and rights schema, signed CDN URLs, range requests, prefetching, offline licences and the play-event pipeline behind royalties."
+---
+
+A music service looks like a file server with a nice app: a track is a few megabytes, and the player downloads it. The interesting parts are around that download. Terabits per second of audio must come from caches near listeners, never from your own servers. Every play must pass a licence check that differs by country and plan, without putting your API in the audio path. And every play is also a financial event: it feeds royalty payments, so it has to be counted exactly once.
+
+<Outcomes>
+
+- Derive plays per second, concurrent streams, egress and catalogue size from a few assumptions.
+- Separate the control path (search, rights, playlists) from the data path (audio from a CDN).
+- Authorise CDN downloads with signed URLs that the edge verifies without calling anyone.
+- Hide startup latency with small first ranges and prefetching of the next track.
+- Count plays reliably for royalties, and keep offline downloads licensed.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Search the catalogue; play tracks; skip and seek.
+- Playlists (including collaborative ones), saved library, following artists.
+- Offline downloads for Premium users.
+- Recommendations (for example a weekly personalised playlist).
+
+</div>
+<div>
+
+#### Non-functional
+
+- Playback starts in **about 200 ms**; the next track starts with no gap.
+- Global, highly available playback; a regional failure must not stop music.
+- Licensing: availability differs by country and plan, and every play is reported for royalties.
+- Audio bytes come from caches near the listener.
+
+</div>
+</Columns>
+
+Out of scope: podcasts and video, the recommendation models themselves (we design where their output goes), artist uploads and ingestion, and payments.
+
+## 2. Estimates
+
+Assumptions, rounded (not Spotify's real figures):
+
+```text title="Back of the envelope"
+Assume    300 M daily listeners, about 33 plays each   ≈ 10 B plays a day
+          average track 3.5 min (210 s); 160 kbit/s typical; 100 M tracks
+
+Plays     10 B ÷ 86,400 s                             ≈ 116,000 track starts /s
+Streams   116,000 /s × 210 s                          ≈ 24 M concurrent streams
+Egress    24 M × 160 kbit/s                           ≈ 3.9 Tbit/s on average
+          10 B × 210 s × 20 KB/s                      ≈ 42 PB a day
+Catalogue 100 M × 210 s × (96 + 160 + 320) kbit/s ÷ 8 ≈ 1.5 PB of audio
+Events    10 B plays × 200 bytes                      ≈ 2 TB of play events a day
+```
+
+What the numbers say:
+
+1. **Audio is the whole bandwidth bill, and it must not touch the API.** 3.9 terabits a second is CDN territory. The API hands out permission to download; caches near the user serve the bytes.
+2. **116,000 starts a second is the API's real load.** Each start is a rights check and a signed URL: small, cacheable work, but it is on the critical path to the first sound.
+3. **The catalogue is modest; popularity is not.** 1.5 PB fits comfortably in object storage. Plays are heavily skewed towards a small fraction of tracks, which is exactly what makes CDN caching effective; the long tail falls through to the origin.
+
+## 3. API
+
+Pressing play asks the playback API for one thing: a short-lived URL for the right file.
+
+```wire http label="GET https://api.example.com/v1/tracks/t_42/playback?quality=high" dir="server → player" title="Rights checked, URL signed"
+HTTP/1.1 200 OK  # Allowed in this country, on this plan
+Content-Type: application/json  # How to read the body
+Cache-Control: private, max-age=300  # The player may reuse it for a few minutes
+Content-Length: 215  # ^
+  # Empty line: headers end
+{"trackId":"t_42","codec":"vorbis","kbps":160,"durationMs":214000,  # High quality ≈ 160 kbit/s
+ "url":"https://cdn.example.com/a/9f1c/160.ogg?exp=1797073200&sig=mUZm-BGMBq2FCLMTLKrZe9ezQYk2K-B1ohjnIH_MdVM",  # Valid for one hour, for this file only
+ "expiresAt":"2026-12-12T11:00:00Z"}  # 215 bytes in all
+```
+
+The player then fetches audio from the CDN in byte ranges. The first range is small so sound starts quickly:
+
+```wire http label="GET https://cdn.example.com/a/9f1c/160.ogg?exp=…&sig=…" dir="edge → player" title="206 Partial Content: the first 128 KB"
+HTTP/1.1 206 Partial Content  # Only the range that was asked for
+Content-Type: audio/ogg  # The encoded file
+Content-Range: bytes 0-131071/4280000  # First 128 KB of a 4.28 MB file
+Content-Length: 131072  # Exactly 128 × 1,024 bytes: about 6.5 s at 160 kbit/s
+Accept-Ranges: bytes  # Seeking is just another range
+Cache-Control: public, max-age=31536000, immutable  # Files never change: new audio gets a new file ID
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/search?q=&type=` | Search tracks, artists, albums | `200` | `400` |
+| `GET /v1/tracks/{id}/playback?quality=` | Rights check, signed file URL | `200` | `403` not available here or on this plan, `404` |
+| `POST /v1/me/plays` | A batch of play events | `202` | `400` |
+| `POST /v1/playlists/{id}/tracks` | Add tracks at a position | `201` | `403`, `412` stale version |
+| `PUT /v1/me/library/tracks/{id}` | Save a track | `204` | `404` |
+| `POST /v1/me/offline/{trackId}` | Licence for a download | `200` | `403` device limit or plan |
+
+## 4. Data model
+
+```sql title="catalogue.sql (read-mostly, heavily cached)"
+CREATE TABLE tracks (
+  track_id    text PRIMARY KEY,
+  album_id    text NOT NULL,
+  title       text NOT NULL,
+  duration_ms int  NOT NULL,
+  isrc        char(12) NOT NULL               -- the recording's industry code, used in royalty reports
+);
+
+CREATE TABLE track_files (
+  track_id  text,
+  codec     text,                             -- 'vorbis', 'aac'
+  kbps      int,                              -- 24, 96, 160, 320
+  file_id   text NOT NULL,                    -- content hash: the object-storage key, never reused
+  bytes     bigint NOT NULL,
+  PRIMARY KEY (track_id, codec, kbps)
+);
+
+CREATE TABLE track_rights (
+  track_id   text,
+  country    char(2),                         -- 'PK', 'DE', …
+  plans      text[] NOT NULL,                 -- {'free','premium'}
+  valid_from date NOT NULL,
+  valid_to   date,                            -- licences end; NULL means open-ended
+  PRIMARY KEY (track_id, country)
+);
+
+CREATE TABLE playlist_tracks (
+  playlist_id  text,
+  position     text COLLATE "C",              -- fractional key: insert between 'a0' and 'a1' as 'a0V'
+  track_id     text NOT NULL,
+  added_by     bigint NOT NULL,
+  PRIMARY KEY (playlist_id, position)
+);
+```
+
+Why these shapes:
+
+- **Files are immutable and named by content.** A re-encode produces a new `file_id`, so CDN copies never need invalidating and can be cached for a year.
+- **Rights are a lookup by (track, country).** The playback API reads one row (cached) to decide, and the answer is baked into the signed URL it returns, so the CDN never needs to know about licensing.
+- **Playlist positions are fractional keys.** Inserting a track between two others writes one row instead of renumbering the rest, and concurrent inserts in different places do not conflict.
+
+Play events do not go in a database: they are appended to a log (Kafka or similar), partitioned by user, and consumed by royalty accounting, analytics and recommendations.
+
+## 5. Architecture
+
+```arch title="Music streaming: a small control path and a very large data path"
+direction down
+app: Player [mobile]
+api: API × N [server] (search, playback, playlists)
+cdn: CDN edge [cdn] (audio, cached by file)
+meta: Catalogue + rights [db] (cached)
+pl: Playlists + library [db]
+store: Audio files [storage] (object storage)
+k: Play events [stream] (Kafka)
+batch: Royalties + recs [worker] (batch jobs)
+app -> api: playback, search
+app -> cdn: GET audio (signed) {main}
+cdn -> store: miss {main}
+api -> meta: rights
+api -> pl
+api ~> k: plays
+k ~> batch
+```
+
+The player talks to two systems. The **API** is the control path: search, rights checks, playlists, play reports; it handles kilobytes. The **CDN** is the data path: it serves audio files from edge caches and falls back to object storage for the long tail; it handles the terabits. Signed URLs are the only link between them.
+
+<Viz kind="flow" spec={{"nodes":[["u","Player",70,190,"client"],["api","Playback API",270,190,"svc"],["meta","Catalogue DB",470,60,"db"],["cdn","CDN edge",270,40,"cdn"],["s3","Audio storage",470,300,"db"],["k","Event stream",650,190,"queue"],["rec","Recs / royalties",650,330,"svc"]],"scenarios":[{"name":"Play a song","steps":[["u","api","play track 42",""],["api","meta","rights in PK? best bitrate?","Check licensing for the user’s country and plan."],["api","u","signed URLs","","ok"],["u","cdn","GET first segment","The first few seconds come quickly from the edge; the client may prefetch the next track."],["cdn","s3","miss (rare)","Long-tail tracks fetch from origin."],["cdn","u","audio","","ok"],["u","k","play event after 30 s","A play counts for royalties after 30 seconds.","async"],["k","rec","consume","Feeds Discover Weekly and royalty accounting.","async"]]}]}} />
+
+### Pressing play, step by step
+
+```sequence title="Play: rights and a signed URL from the API, bytes from the edge"
+P: Player [mobile]
+A: Playback API [server]
+C: CDN edge [cdn]
+O: Storage [storage] (origin)
+P -> A: GET /v1/tracks/t_42/playback
+note over A: PK + Premium: allowed
+A --> P: signed URL, valid 1 h {ok}
+P -> C: GET 160.ogg (first 128 KB)
+alt edge miss (long-tail track)
+C -> O: GET 160.ogg
+O --> C: 4.28 MB
+end
+C --> P: 206 Partial Content {ok}
+note over P: Sound starts
+... 30 s of listening ...
+P ~> A: play event (30 s reached)
+```
+
+Where the startup time goes, as illustrative targets:
+
+```timeline title="Time to first sound: a cold start vs a prefetched next track" unit="ms"
+Playback API (cold start) | 0-60 wait "rights + signed URL"
+First 128 KB (cold start) | 60-170 recv "edge RTT + transfer"
+Decode (cold start) | 170-190 cpu
+Decode (prefetched) | 0-20 cpu "bytes already local"
+mark 200 "target" {warn}
+```
+
+A cold start fits the 200 ms target only if the API is fast and the edge is close. The next track in a playlist does not need either: the player fetches its signed URL and first range while the current track is still playing, so it starts in the time it takes to decode.
+
+## 6. Signed URLs: authorisation without a round trip
+
+This is the heart of the design. The CDN must refuse audio to anyone not entitled to it, yet it serves millions of requests a second and cannot call the API for each one. The answer is to let the API decide once and hand the player a URL that carries proof of the decision.
+
+<Compare left="CDN asks the API on every request" right="Signed URLs (what we built)">
+<div>
+
+The edge forwards each request's token to an authorisation service before serving.
+
+- Simple to reason about: one place decides, always fresh.
+- Adds a round trip to every range request, and puts the API on the data path at millions of requests a second.
+- An API outage stops all music, even cached tracks.
+
+</div>
+<div>
+
+The playback API checks rights, then returns `path?exp=…&sig=HMAC(key, path + exp)`.
+
+- The edge verifies with one hash and a shared key: no network call.
+- The API is off the data path; an API outage stops new plays but not tracks already started.
+- A leaked URL works for one file until it expires (an hour), not forever.
+- Revocation is not instant: a URL remains valid until `exp`, so keep the TTL short.
+
+</div>
+</Compare>
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="signing.js"
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+// Shared by the playback service and the CDN edge; clients never see it. Rotate it.
+const KEY = Buffer.from('demo-key-not-for-production');
+
+const mac = (path, exp) => createHmac('sha256', KEY).update(`${path}\n${exp}`).digest();
+
+// Playback service: after the rights check, a URL for this one file, valid for ttl seconds.
+export function signUrl(path, nowSec, ttl = 3600) {
+  const exp = nowSec + ttl;
+  return `${path}?exp=${exp}&sig=${mac(path, exp).toString('base64url')}`;
+}
+
+// CDN edge: reject expired or altered URLs locally, without calling anyone.
+export function verify(url, nowSec) {
+  const u = new URL(url, 'https://cdn.example.com');
+  const exp = Number(u.searchParams.get('exp'));
+  if (!Number.isInteger(exp) || exp <= nowSec) return 'expired';
+  const got = Buffer.from(u.searchParams.get('sig') ?? '', 'base64url');
+  const want = mac(u.pathname, exp);
+  return got.length === want.length && timingSafeEqual(got, want) ? 'ok' : 'bad signature';
+}
+
+const now = Date.UTC(2026, 11, 12, 10, 0, 0) / 1000;   // 1797069600
+const url = signUrl('/a/9f1c/160.ogg', now);
+// '/a/9f1c/160.ogg?exp=1797073200&sig=mUZm-BGMBq2FCLMTLKrZe9ezQYk2K-B1ohjnIH_MdVM'
+verify(url, now + 60);                        // 'ok'
+verify(url, now + 7200);                      // 'expired'
+verify(url.replace('/160.', '/320.'), now);   // 'bad signature': no upgrading yourself to 320 kbit/s
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="signing.py"
+import base64
+import hashlib
+import hmac
+from urllib.parse import parse_qs, urlsplit
+
+KEY = b"demo-key-not-for-production"   # shared by the playback service and the CDN edge
+
+def _mac(path: str, exp: int) -> bytes:
+    return hmac.new(KEY, f"{path}\n{exp}".encode(), hashlib.sha256).digest()
+
+def _b64url(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def sign_url(path: str, now: int, ttl: int = 3600) -> str:
+    """Playback service: after the rights check, a URL for this one file, valid for ttl seconds."""
+    exp = now + ttl
+    return f"{path}?exp={exp}&sig={_b64url(_mac(path, exp))}"
+
+def verify(url: str, now: int) -> str:
+    """CDN edge: reject expired or altered URLs locally, without calling anyone."""
+    parts = urlsplit(url)
+    q = parse_qs(parts.query)
+    try:
+        exp = int(q["exp"][0])
+    except (KeyError, ValueError):
+        return "expired"
+    if exp <= now:
+        return "expired"
+    want = _b64url(_mac(parts.path, exp))
+    return "ok" if hmac.compare_digest(q.get("sig", [""])[0], want) else "bad signature"
+
+now = 1797069600                      # 2026-12-12 10:00 UTC
+url = sign_url("/a/9f1c/160.ogg", now)
+# '/a/9f1c/160.ogg?exp=1797073200&sig=mUZm-BGMBq2FCLMTLKrZe9ezQYk2K-B1ohjnIH_MdVM'
+verify(url, now + 60)                          # 'ok'
+verify(url, now + 7200)                        # 'expired'
+verify(url.replace("/160.", "/320."), now)     # 'bad signature'
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="signing.go"
+package playback
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"net/url"
+	"strconv"
+)
+
+// Shared by the playback service and the CDN edge; clients never see it. Rotate it.
+var key = []byte("demo-key-not-for-production")
+
+func mac(path string, exp int64) []byte {
+	m := hmac.New(sha256.New, key)
+	fmt.Fprintf(m, "%s\n%d", path, exp)
+	return m.Sum(nil)
+}
+
+// SignURL runs in the playback service, after the rights check.
+// SignURL("/a/9f1c/160.ogg", 1797069600, 3600) ==
+// "/a/9f1c/160.ogg?exp=1797073200&sig=mUZm-BGMBq2FCLMTLKrZe9ezQYk2K-B1ohjnIH_MdVM"
+func SignURL(path string, now, ttl int64) string {
+	exp := now + ttl
+	return fmt.Sprintf("%s?exp=%d&sig=%s", path, exp, base64.RawURLEncoding.EncodeToString(mac(path, exp)))
+}
+
+// Verify runs at the CDN edge: no network call, just a hash.
+func Verify(raw string, now int64) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "bad signature"
+	}
+	exp, err := strconv.ParseInt(u.Query().Get("exp"), 10, 64)
+	if err != nil || exp <= now {
+		return "expired"
+	}
+	got, err := base64.RawURLEncoding.DecodeString(u.Query().Get("sig"))
+	if err != nil || !hmac.Equal(got, mac(u.Path, exp)) {
+		return "bad signature"
+	}
+	return "ok"
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="warning" title="Sign the URL, cache the file">
+
+Every listener gets a different `exp` and `sig`, so if the CDN used the full URL as its cache key, no two listeners would ever share a cached copy and the hit rate would collapse. Configure the edge to verify the signature and then **cache by path only**. Managed CDNs support this pattern directly (for example CloudFront signed URLs).
+
+</Callout>
+
+## 7. Deep dives
+
+### Startup and gapless playback
+
+Three habits keep music instant. **Small first ranges**: 128 KB is about six seconds at 160 kbit/s, enough to start while the rest downloads. **Prefetch**: as a track nears its end, fetch the next track's signed URL and first range, so the next track starts from local bytes. **Warm connections**: keep an HTTP/2 or HTTP/3 connection open to the edge so no request pays for a new TLS handshake. The player can also start a cold track at a lower bitrate and switch up once the network proves fast.
+
+### Quality levels
+
+Spotify's own support pages describe quality settings of roughly 24, 96, 160 and 320 kbit/s. Unlike video, a song is small enough to keep each quality as one file and use byte ranges; there is no need for a segmented adaptive-bitrate manifest. The player picks a file from the user's setting and the measured network, and changes quality at track boundaries.
+
+### Counting plays for royalties
+
+Royalties depend on accurate counts, so play events are treated like payments. The player generates a `playId` when a track starts and reports the play when it passes the threshold the licences define (our design uses 30 seconds), in batches, with retries. Consumers deduplicate by `playId`, so a retried batch is never counted twice. A batch pipeline aggregates plays per track, country and rights holder each day, after fraud filtering removes bot farms that loop tracks to collect royalties.
+
+### Offline
+
+A download is an encrypted file plus a licence bound to the device, with an expiry. The player must check in to renew it; Spotify's support pages say downloads are kept only if the app goes online at least once every 30 days, and limit downloads to five devices. Plays made offline are queued and reported on the next connection.
+
+### Playlists and recommendations
+
+Playlists are small documents read far more than written: cache them, version them, and require `If-Match` with the version on edits so two editors of a collaborative playlist do not silently overwrite each other (a stale version gets `412`). Recommendations are computed in batch from play history and written to a key-value store per user, so serving them is a single lookup.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A CDN region degrades | Slow or failed audio for some listeners | Multiple CDNs or PoPs; the player retries another host with the same signed path |
+| A huge album drops at midnight | Millions request the same new files | Pre-warm edge caches; an origin shield so one miss per region reaches storage |
+| Playback API down | New tracks cannot start | Tracks already playing continue; cache rights; prefetched URLs still work |
+| Play-event pipeline down | Plays not counted yet | Player buffers and retries; dedupe by `playId`; royalties computed later |
+| A signed URL leaks | Others fetch one file | It expires within the hour and covers one file; add a user ID to the signed string to trace leaks |
+| A licence ends in a country | Track must stop being playable | New playback requests refused; offline licences expire at their next check |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Split the system in two: "The API is the control path, kilobytes per play; the CDN is the data path, terabits a second. Signed URLs connect them, so the edge authorises with a hash and the API is never in the audio path." Then show the numbers (116,000 starts a second, 24 million concurrent streams, about 4 Tbit/s), explain how prefetching makes the next track instant, and treat play events as financial records: idempotent, deduplicated, counted in batch. Interviewers listen for the cache-key trap with signed URLs and for royalties being exact.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why does the CDN verify signed URLs instead of calling the API to authorise each request?" options={["Signed URLs are encrypted, so nobody can read them", "The edge can check an HMAC locally, so authorisation adds no round trip and the API stays off the audio path", "CDNs cannot make outbound requests", "Signed URLs never expire, so they are cheaper"]} answer={1}>
+
+The API decides once when it signs, and the signature carries that decision. Verifying it at the edge is one hash with a shared key, so millions of range requests a second need no call to anyone, and an API outage does not stop tracks that are already playing. Signed URLs are not encrypted, and they must expire.
+
+</MCQ>
+
+<MCQ q="The CDN uses the full URL, including exp and sig, as its cache key. What happens?" options={["Nothing changes", "Every listener's URL differs, so cached copies are never shared and the hit rate collapses", "Signatures stop verifying", "Files are cached forever, even after expiry"]} answer={1}>
+
+Each signed URL is unique to its expiry and signature, so each one looks like a new object. Verify the signature first, then cache by the path, which is the same for every listener of that file.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive concurrent streams and average egress from the assumptions.">
+
+10 B plays a day ÷ 86,400 s ≈ 116,000 starts a second. Each lasts about 210 s, so about 24 M streams are playing at any moment. At 160 kbit/s each, that is about 3.9 Tbit/s on average, which is why audio must come from a CDN.
+
+</Question>
+
+<Question q="How does prefetching make the next track start instantly?">
+
+Near the end of the current track, the player asks for the next track's signed URL and downloads its first range. When the track changes, the bytes are already local, so starting takes only decode time, about 20 ms, with no network on the critical path.
+
+</Question>
+
+<Question q="How do you avoid counting a play twice when the player retries a batch of play events?">
+
+Each play has a `playId` created when it starts. Consumers keep the IDs they have seen (or upsert by ID), so a retried batch adds nothing. The royalty pipeline aggregates only deduplicated plays.
+
+</Question>
+
+<Question q="Why are audio files immutable and named by content?">
+
+So CDN copies never need invalidating: a re-encoded track gets a new file ID and a new URL, and the old copies simply age out. That allows year-long cache lifetimes and makes every edge copy safe to serve.
+
+</Question>
+
+<Question q="A track's licence in Pakistan ends tonight. What stops it from playing there?">
+
+From then on the playback API refuses to sign URLs for listeners in Pakistan. URLs already handed out expire within the hour, and offline licences stop working at their next check-in. That delay is the price of not putting the API on the data path.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Control path (API, kilobytes) and data path (CDN, terabits) are separate systems.
+- Signed URLs carry the API's rights decision to the edge: verified with a hash, short-lived, one file each.
+- Verify the signature, then cache by path; immutable, content-named files cache for a year.
+- Small first ranges, prefetching and warm connections make playback instant.
+- Play events are financial records: an ID per play, deduplicated, aggregated in batch.
+- Offline downloads are encrypted files with expiring, device-bound licences.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Spotify support: Audio quality](https://support.spotify.com/us/article/audio-quality/): the quality levels and their approximate bitrates.
+- [Spotify support: Listen offline](https://support.spotify.com/us/article/listen-offline/): the 30-day check-in and device limit for downloads.
+- [RFC 9110, section 14: Range requests](https://www.rfc-editor.org/rfc/rfc9110#name-range-requests): `Range`, `206 Partial Content` and `Content-Range`.
+- [Amazon CloudFront: signed URLs](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-signed-urls.html): the same pattern in a managed CDN.
+- [Content delivery networks](/system-design/edge/#content-delivery-networks), in this course.
+
+</Reading>

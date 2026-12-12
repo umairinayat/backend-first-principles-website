@@ -1,0 +1,257 @@
+---
+title: "Epilogue:"
+subtitle: "The Path, Walked"
+kind: chapter
+number: 0
+module: architecture-and-delivery
+summary: "In which we look back over the whole road, follow one tap from a phone in Tokyo through every chapter of the book, draw the threads that tie the chapters together, and talk about where you go from here, with a capstone project to prove it to yourself."
+epigraph:
+  quote: "The tools change every few years. The principles under them barely move."
+  cite: "what I hope you take with you"
+legacyId: 31
+---
+
+<Outcomes>
+
+- Follow one request through every layer of a production system, and name the chapter behind each step.
+- Tell which parts of that request happen while the user waits, and which happen afterwards in the background.
+- Recognise the six ideas that kept returning throughout the book, and use them as questions in any design review.
+- Know where this book stops, and which primary sources to read next.
+- Plan a capstone project that exercises every module of the course.
+
+</Outcomes>
+
+## Where We Started
+
+On the first page of this book I wrote on the board: **this journey is about the story and the philosophy.** I promised you would not learn a framework here, but the things beneath every framework: why a request is shaped the way it is, why a database behaves the way it does, why production fails at three in the morning and how to make it fail less. Thirty chapters later, let me show you how the pieces fit, because the real lesson of this book is that they **are** one piece.
+
+## One Request, End to End
+
+Follow a single request through everything we have built. A user in Tokyo taps "Move task." Their browser resolves your domain and reaches the nearest **CDN edge** (Chapter 22), which terminates **TLS** with a certificate obtained through **ACME** (Chapter 30) and forwards an **HTTP** POST (Chapter 5) to your **load balancer**. It picks a healthy, **stateless** instance (Chapters 21–22), a **pod** behind a **Service** (Chapter 30), running in a **container** that is just a process with namespaces and cgroups.
+
+Inside, the **router** matches the path (Chapter 6). **Middleware** attaches a request ID, logs, and checks the session against **Redis** (Chapters 8, 10 and 13). The body is **deserialized** (Chapter 7) and **validated** (Chapter 9) against a shape that your **OpenAPI** contract also describes (Chapter 28). The **controller** calls a **service**, which enforces the business rule, `canMove`, a pure function you wrote test-first (Chapter 26). The **repository** opens a **transaction** in **Postgres** (Chapter 12), updates the task, and writes an **outbox** row for the webhook (Chapter 29), all or nothing.
+
+Here is that path drawn out, with the chapter behind each box:
+
+```arch title="One tap, thirty chapters: where each piece lives"
+direction down
+user: Browser in Tokyo [browser] (taps Move task)
+edge: CDN edge [cdn] (TLS via ACME · ch. 22, 30)
+lb: Load balancer [lb] (healthy pods · ch. 21–22)
+mw: Router + middleware [gateway] (ch. 6, 8, 10)
+ctl: Controller [code] (deserialise, validate · ch. 7, 9)
+svc: Service [service] (canMove() · ch. 26)
+repo: Repository [code] (one transaction · ch. 12)
+redis: Redis [cache] (sessions, board cache · ch. 13)
+obs: Logs, metrics, traces [monitor] (ch. 18)
+pg: Postgres [db] (task + outbox row · ch. 12, 29)
+w: Queue workers [worker] (webhook, search · ch. 14, 15, 29)
+user => edge {main}
+edge -> lb {main}
+lb -> mw {main}
+mw -> ctl {main}
+mw -> redis
+mw ~> obs
+ctl -> svc {main}
+svc -> repo {main}
+repo -> pg {main}
+pg ~> w: outbox
+```
+
+Notice where the line between *now* and *later* falls. Everything up to the commit happens while the user waits; everything after it does not. That split is the most important design decision in the whole picture:
+
+```sequence title="The part the user waits for, and the part they don’t"
+B: Browser [browser] (Tokyo)
+E: Edge + LB [cdn]
+A: API pod [server]
+D: Postgres [db]
+B => E: POST /tasks/42/move
+    {"to": "doing"}
+E -> A: forwards it
+note over A: session, validate, canMove()
+A -> D: one transaction
+    BEGIN
+    UPDATE tasks …
+    INSERT INTO outbox …
+    COMMIT
+D --> A: COMMIT {ok}
+A --> E: 200 OK {ok}
+E => B: 200 OK {ok}
+== afterwards, in the background ==
+note over A,D: Workers read the outbox row
+  webhook, search index, cache invalidation
+```
+
+The handler **awaits** each query without blocking the **event loop** (Chapter 23), and responds in a few milliseconds with the right **status code** and a **REST**-shaped body (Chapter 11). Behind it, a **queue** worker (Chapter 14) delivers the webhook with backoff and jitter, another refreshes the **search index** (Chapter 15), and the cache for that board is invalidated. Every step emitted structured **logs**, **metrics** and a **trace** (Chapter 18), so if anything had failed, a **typed error** (Chapter 16) would have been caught, recorded and returned safely, without leaking a stack trace (Chapter 20).
+
+That request was possible because the app reads its **configuration** from the environment (Chapter 17), shuts down **gracefully** when its pod is replaced (Chapter 19), stores files in **object storage** rather than on disk (Chapters 24–25), follows the **twelve factors** (Chapter 27), and reached production through a **pipeline** that tested, built, scanned and rolled it out with zero downtime (Chapter 30). Thirty chapters, one tap.
+
+<MCQ q="Why does the repository write an outbox row in the same transaction as the task update, instead of calling the webhook from the handler?" options={["Because webhooks must never be sent over HTTP", "So the event is recorded if and only if the update commits, and a worker can deliver it later with retries", "Because Postgres is faster than any HTTP call", "So the user gets the webhook response in the 200 OK"]} answer={1}>
+
+Call the webhook directly and you can update the task but crash before sending, or send it and then fail to commit. Writing both in **one transaction** makes them succeed or fail together; delivery then happens afterwards, outside the request, where retries with backoff cost the user nothing.
+
+</MCQ>
+
+## The Threads That Tie It Together
+
+Look back, and the same few ideas keep returning in different clothes.
+
+- **Contracts at boundaries.** [HTTP semantics](/backend/http/), [validation](/backend/validation-and-transformation/), [serialization formats](/backend/serialization/), [OpenAPI](/backend/openapi/), [webhook signatures](/backend/webhooks/), [the twelve factors](/backend/twelve-factor-app/), OCI images: each is an agreement that lets two parts change independently. Most production bugs live where a contract was implicit.
+- **State is the hard part.** [Stateless servers](/backend/scaling-part-2/) scale by adding copies; databases, caches, sessions, files and queues are where the difficulty lives. Again and again we pushed state out of processes and into systems built to hold it.
+- **Everything fails, so design for it.** Timeouts, retries with jitter, idempotency keys, at-least-once delivery, [graceful shutdown](/backend/graceful-shutdown/), health probes, error budgets: reliability is not the absence of failure but the habit of expecting it.
+- **Trade-offs, not answers.** Consistency or availability, normalisation or speed, monolith or services, serverless or servers, mocks or real databases. Chapter after chapter ended with "it depends," and the skill is knowing **on what**.
+- **Measure before you change.** Indexes from query plans, scaling from [percentiles](/backend/scaling-part-1/), coverage from red lines, reliability from SLOs. Intuition proposes; measurement decides.
+- **Make the right thing the easy thing.** Generated clients, typed configs, pipelines, infrastructure as code, blameless postmortems: good engineering organisations build systems in which the safe path is also the lazy one.
+
+Turn each thread into a question and you have a design review you can run on any system, in any language:
+
+| Thread | The question to ask |
+| --- | --- |
+| Contracts at boundaries | Where are the boundaries here, and is every one of them written down? |
+| State is the hard part | Where does the state live, and what happens to it when this process dies? |
+| Everything fails | What happens when each dependency is slow, down, or answers twice? |
+| Trade-offs | What are we giving up, and under what conditions would we choose differently? |
+| Measure first | What number tells us this change worked, and what is it today? |
+| The easy path | If a tired engineer does the laziest thing at 3 a.m., is it the safe thing? |
+
+<MCQ q="Pods are replaced on every deploy. Which of these may an instance safely keep only in its own memory?" options={["Logged-in users’ sessions", "Files users upload", "Data that belongs to one request, for the duration of that request", "The queue of webhooks still to be delivered"]} answer={2}>
+
+Request-scoped data lives and dies with the request, so losing the process loses nothing. Sessions belong in Redis or the database, uploads in object storage, and pending work in a durable queue or outbox: exactly the "push state out of processes" thread.
+
+</MCQ>
+
+## What I Did Not Teach You
+
+A book has edges, and I want you to see ours. We barely touched **GraphQL** and **gRPC**, which deserve chapters of their own; **event sourcing** and **CQRS**; deep **database internals** such as storage engines, MVCC and query planners; **distributed consensus** (Raft, Paxos); **stream processing** with Kafka; detailed **cloud networking** (VPCs, subnets, peering); and the operational depth of **Kubernetes** itself. You now have the vocabulary and the mental models to read about all of them without feeling lost, which was always the goal.
+
+## How to Keep Growing
+
+1. **Build something real, end to end.** Take one idea and ship it: auth, a database with migrations, a queue, tests, a pipeline, a domain with HTTPS. You will learn more from one deployed project than from ten tutorials.
+2. **Read postmortems.** Cloudflare, GitHub, Stripe and many others publish them. Each is a free lesson in how real systems fail.
+3. **Read the primary sources.** The HTTP RFCs, the Postgres documentation, the twelve-factor text, the OpenAPI specification, *Designing Data-Intensive Applications*, *Operating Systems: Three Easy Pieces*. They are more readable than their reputation.
+4. **Learn a second language.** If you think in JavaScript, write something in Go, or the reverse. Seeing the same pattern in two languages is how you learn which parts are the pattern.
+5. **Teach it.** Explain a chapter of this book to a friend. Where you stumble is where your understanding is thin.
+
+## Your Capstone
+
+Here is the first item of that list made concrete. Build one small product (a task board, a bookmarking service, a booking system) and tick each step off as it really works, deployed. Every step leans on a module of this book; your progress is saved in this browser.
+
+<ProjectSteps id="backend-capstone">
+  <Step>Design three resources REST-first and describe them in an `openapi.yaml` before writing a handler ([REST API design](/backend/rest-api-design/), [OpenAPI](/backend/openapi/)).</Step>
+  <Step>Store them in Postgres with versioned migrations; every multi-step write runs in one transaction ([Databases](/backend/databases-postgres/)).</Step>
+  <Step>Add sign-up and login, with authorisation checks in the service layer, not the router ([Authentication and authorization](/backend/authentication-and-authorization/)).</Step>
+  <Step>Validate every request at the edge, return one consistent error format, and put a request ID in every log line ([Validation](/backend/validation-and-transformation/), [Error handling](/backend/error-handling/), [Observability](/backend/observability/)).</Step>
+  <Step>Cache one hot read in Redis, and write down exactly when that cache is invalidated ([Caching](/backend/caching/)).</Step>
+  <Step>Move one slow job (an email, a thumbnail) to a queue with retries and backoff ([Task queues](/backend/task-queues/)).</Step>
+  <Step>Accept file uploads straight to object storage with pre-signed URLs ([Object storage](/backend/object-storage-part-1/)).</Step>
+  <Step>Write tests that run against a real Postgres started in a container ([Testing](/backend/testing/)).</Step>
+  <Step>Containerise it, read all configuration from the environment, and deploy through a CI pipeline behind HTTPS, with graceful shutdown ([Configuration](/backend/configuration/), [Graceful shutdown](/backend/graceful-shutdown/), [DevOps](/backend/devops/)).</Step>
+  <Step>Send a signed webhook to another service of yours through an outbox ([Webhooks](/backend/webhooks/)).</Step>
+</ProjectSteps>
+
+<Callout kind="tip" title="Keep it boring">
+
+Choose the most boring stack you know for the capstone. The goal is to exercise the principles, not to learn three new tools at once. When it works end to end, rebuild one module in a second language, and notice how little of what you learned needs to change.
+
+</Callout>
+
+## A Last Word
+
+When I began this series, I said a true backend engineer is not defined by the frameworks on their CV but by how they think: about requests and responses, data and state, failure and recovery, users and the promises we make to them. Frameworks will come and go many times in your career. If this book has done its job, you will meet each new one and recognise, underneath, the shapes you learned here: a router, a validator, a transaction, a queue, a contract.
+
+<PullQuote cite="the whole book, in three sentences">The tools change every few years. The principles under them barely move. Learn the principles, and every tool becomes easy.</PullQuote>
+
+<KeyPoints title="Remember">
+
+- One tap touches every chapter: edge and TLS, load balancer, router, middleware, validation, service, repository, transaction, outbox, queue, telemetry.
+- Decide deliberately what happens **while the user waits** and what happens **afterwards**; commit first, deliver later.
+- **Contracts at boundaries**, **state is the hard part**, **everything fails**, **trade-offs**, **measure first**, **make the safe path the easy path**.
+- Stateless processes, state in systems built to hold it.
+- Keep growing by building, reading postmortems and primary sources, learning a second language, and teaching.
+
+</KeyPoints>
+
+Thank you for walking the path with me. Now go and build something.
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Edge | A CDN location close to users that terminates TLS and serves or forwards requests. |
+| Stateless instance | A server process that keeps nothing between requests, so any copy can serve any request. |
+| Pod | Kubernetes’s smallest deployable unit: one or more containers scheduled together. |
+| Transaction | A group of database writes that succeed or fail together. |
+| Outbox | A table written in the same transaction as the business change, read later by a worker that delivers the event. |
+| Contract | An explicit agreement at a boundary: an HTTP API, a schema, a file format, an environment variable. |
+| Trace | The record of one request’s path through every service and layer, with timings. |
+| SLO | Service level objective: a measurable reliability target, such as 99.9% of requests succeeding. |
+| Error budget | The amount of failure an SLO allows, spent on risk such as deploys. |
+| Postmortem | A written, blameless analysis of an incident: what happened, why, and what changes. |
+
+## Check Your Understanding
+
+<Quiz>
+
+<Question q="Name five chapters the &quot;Move task&quot; request passed through, and what each contributed.">
+
+For example: HTTP (the POST itself), routing (matching the path), validation (checking the body), databases (the transaction), webhooks (the outbox row), task queues (delivering it later), observability (logs, metrics and a trace). Any five, each with its job.
+
+</Question>
+
+<Question q="Which work in the one-tap story happens while the user waits, and which afterwards? Why split it that way?">
+
+While the user waits: edge, load balancer, middleware, validation, the business rule and one transaction that updates the task and writes the outbox row. Afterwards: delivering the webhook, refreshing the search index, invalidating the cache. The user needs a fast, correct answer; slow or unreliable work moves behind the commit, where retries cost them nothing.
+
+</Question>
+
+<Question q="List the six threads that tie the book together.">
+
+Contracts at boundaries; state is the hard part; everything fails, so design for it; trade-offs, not answers; measure before you change; make the right thing the easy thing.
+
+</Question>
+
+<Question q="Why do we keep pushing state out of processes?">
+
+Because processes are replaced, scaled and crash. State held in a process is lost with it and pins users to one instance. Databases, caches, queues and object storage are built to keep state durable and shared, which lets the processes stay stateless and disposable.
+
+</Question>
+
+<Question q="What topics did this book deliberately leave out?">
+
+GraphQL and gRPC in depth, event sourcing and CQRS, database internals (storage engines, MVCC, query planners), distributed consensus (Raft, Paxos), stream processing with Kafka, detailed cloud networking, and the operational depth of Kubernetes.
+
+</Question>
+
+<Question q="Give three ways I suggested to keep growing.">
+
+Any three of: build and deploy something real end to end; read postmortems; read primary sources; learn a second language; teach what you learned.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Designing Data-Intensive Applications](https://dataintensive.net/), by Martin Kleppmann: the best next book on databases, replication, streams and consensus.
+- [Operating Systems: Three Easy Pieces](https://pages.cs.wisc.edu/~remzi/OSTEP/): free online; processes, memory, concurrency and storage from the ground up.
+- [Google SRE books](https://sre.google/books/): free online; SLOs, error budgets, postmortems and on-call, from the team that named them.
+- [A collection of postmortems](https://github.com/danluu/post-mortems), curated by Dan Luu: real incidents from many companies, one paragraph each.
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110) and the [OpenAPI Specification](https://spec.openapis.org/oas/latest.html): two contracts you now know how to read.
+- For the topics this book left out: [gRPC](https://grpc.io/docs/), [GraphQL](https://graphql.org/learn/) and [Raft](https://raft.github.io/).
+
+</Reading>
+
+## Chapter Summary
+
+| Point | In short |
+| --- | --- |
+| Where we started | Story and philosophy: the things beneath every framework. |
+| One tap | Edge, TLS, load balancer, stateless pod, router, middleware, validation, service, repository, transaction and outbox, then queue workers and telemetry: thirty chapters in one request. |
+| Now and later | Commit while the user waits; deliver webhooks, refresh search and invalidate caches afterwards. |
+| The threads | Contracts at boundaries; state is hard; design for failure; trade-offs; measure first; make the safe path easy. |
+| The edges | GraphQL, gRPC, event sourcing, database internals, consensus, stream processing, cloud networking and Kubernetes depth are next. |
+| Keep growing | Build end to end, read postmortems and primary sources, learn a second language, teach. |
+| Capstone | One small product that exercises every module, deployed. |
+| A last word | Learn the principles, and every tool becomes easy. Now go and build something. |

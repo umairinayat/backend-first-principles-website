@@ -1,0 +1,859 @@
+---
+title: "Advanced: Networking and the Edge"
+kind: concepts
+number: 20
+module: building-blocks
+summary: "TCP congestion control, DNS TTLs, QUIC and 0-RTT, anycast, WebSocket scaling, edge compute and DDoS defence."
+concepts:
+  - { id: "congestion-control", title: "TCP Congestion Control", type: interactive }
+  - { id: "dns-ttl", title: "DNS Caching and TTLs", type: interactive }
+  - { id: "quic-http3", title: "QUIC, HTTP/3 and 0-RTT", type: flow }
+  - { id: "anycast", title: "Anycast and BGP Routing", type: flow }
+  - { id: "websocket-scaling", title: "Scaling WebSockets", type: flow }
+  - { id: "edge-compute", title: "Edge Compute and Edge Caching", type: flow }
+  - { id: "ddos", title: "DDoS Defence", type: flow }
+---
+
+<Outcomes>
+
+- Explain slow start, CUBIC and BBR, and count the round trips a response needs on a new connection.
+- Plan a DNS migration hour by hour, and check what public resolvers see.
+- Name QUIC's packet types, and serve 0-RTT safely with a 425 for unsafe requests.
+- Explain how BGP picks an anycast site, and why announcements must follow health.
+- Read a WebSocket handshake and frame header, and size a gateway fleet and its reconnect storm.
+- Decide what belongs at the edge, and where its data lives.
+- Tell volumetric, protocol and application attacks apart, and lock an origin down.
+
+</Outcomes>
+
+## TCP Congestion Control
+
+<Lead>TCP does not know how fast the network path is, so it probes: the congestion window grows until packets are lost, then shrinks. Watch slow start, congestion avoidance and loss recovery, and compare with a model-based approach like BBR.</Lead>
+
+<Viz kind="cwnd" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Slow start: the window doubles every round trip until a threshold or a loss.
+- Congestion avoidance: +1 segment per round trip (additive increase).
+- Loss: shrink the window (multiplicative decrease): Reno halves it, CUBIC cuts it to 70%.
+- BBR estimates bottleneck bandwidth and minimum RTT and paces at that rate instead of reacting to loss.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Shares links fairly; avoids congestion collapse of the internet.</Pro>
+  <Con>Loss-based algorithms fill buffers (bufferbloat) and react badly to random loss on wireless.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A sender may have at most min(cwnd, rwnd) bytes unacknowledged: the congestion window is its own guess at what the network can carry, the receive window is what the receiver can buffer.
+
+- **Start.** A new connection begins with an initial window of 10 segments (RFC 6928), about 14 KB.
+- **Slow start.** Each ACK grows the window by the data it acknowledges, so the window doubles every round trip until it reaches the slow-start threshold or a packet is lost.
+- **Reno** (RFC 5681) then adds one segment per round trip, halves the window on loss detected by duplicate ACKs, and drops back to one segment after a retransmission timeout.
+- **CUBIC** (RFC 9438), the default in Linux, Windows and macOS, grows along a cubic curve centred on the window where the last loss happened: fast when far from it, flat near it. On loss it multiplies the window by 0.7.
+- **BBR** ignores loss as a signal. It measures the highest delivery rate and the lowest round-trip time it has seen, paces packets at that rate, and keeps about one bandwidth-delay product in flight, so queues in routers stay short.
+
+The bandwidth-delay product is how much data must be in flight to fill a path: 1 Gbit/s × 100 ms = 12.5 MB. TCP's original 16-bit window field stops at 65,535 bytes; window scaling multiplies it, and the socket buffers must be big enough too, or a fast long path is capped at window ÷ RTT.
+
+### Worked example: round trips for one response
+
+On a fresh connection with a 10-segment initial window and no loss, the server can send 10, then 20, 40, 80 segments in successive round trips. Counting 1,460-byte segments:
+
+```chart bar unit="round trips" title="Round trips to deliver a response on a new connection (IW10, no loss)"
+14 KB (10 segments): 1 {ok}
+100 KB (71 segments): 4
+1 MB (719 segments): 7 {warn}
+10 MB (7,183 segments): 10 {err}
+```
+
+At a 100 ms round trip, the 1 MB response needs about 700 ms of slow start on a new connection, whatever the bandwidth. On a warm connection whose window has already grown, it needs about one round trip plus transfer time. That is why connection reuse and keeping critical responses under about 14 KB both matter.
+
+On Linux, the congestion control and a few related settings are sysctls:
+
+```sh frame="terminal"
+sysctl net.ipv4.tcp_congestion_control             # usually: cubic
+sysctl net.ipv4.tcp_available_congestion_control   # what this kernel offers
+sudo modprobe tcp_bbr
+sudo sysctl -w net.core.default_qdisc=fq           # fair queueing; recommended with BBR
+sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
+ss -ti dst 203.0.113.10                            # per-connection cwnd, rtt, retransmits
+```
+
+<Callout kind="production" title="Slow start after idle">
+
+By default Linux shrinks the congestion window of a connection that has been idle for longer than its retransmission timeout, so a keep-alive connection that rests between bursts starts slow again every time. For servers that send bursts on long-lived connections (APIs, HTTP/2, gRPC), set `net.ipv4.tcp_slow_start_after_idle=0`.
+
+</Callout>
+
+### Common mistakes
+
+- **Buying bandwidth to fix latency.** A small response on a new connection is bounded by round trips, not by link speed.
+- **Small socket buffers on long paths.** A 64 KB window over a 100 ms path caps a transfer at about 5 Mbit/s, however fast the link.
+
+<UseWhen>Every TCP connection; QUIC implements the same ideas in user space.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+This is why new connections are slow at first, and why connection reuse matters for performance.
+
+</Callout>
+
+<Related>[Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/) · [Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## DNS Caching and TTLs
+
+<Lead>Resolvers cache DNS answers for the record’s TTL. A long TTL means fewer lookups and faster responses, but when you change the IP (failover, migration), clients keep using the old one until their cache expires.</Lead>
+
+<Viz kind="dnsttl" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Each resolver caches independently, starting from when it last asked.
+- After a change, traffic moves gradually as caches expire, over up to one TTL.
+- Before a planned migration, lower the TTL a day ahead, change the record, then raise it again.
+- Some clients and resolvers ignore TTLs, so keep the old server running for a while.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Caching makes DNS fast and keeps authoritative servers lightly loaded.</Pro>
+  <Con>Slow failover with long TTLs.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+- **Every cache counts down on its own.** A resolver that fetched a record 250 seconds ago, with a TTL of 300, hands it out with a TTL of 50; you can watch the number fall by repeating `dig` against the same resolver. Browsers, operating systems and language runtimes keep their own caches on top.
+- **Resolvers bend TTLs.** Many enforce a minimum and a maximum, so a 5-second TTL may be served as 30 or 60. Some keep serving expired answers when the authoritative servers cannot be reached ("serve stale", RFC 8767, which suggests a 30-second TTL on stale answers), trading freshness for availability.
+- **Negative answers are cached too,** for the zone's SOA minimum, so creating a name that someone already looked up is not instant either.
+- **Open connections ignore DNS.** A pooled or keep-alive connection keeps using the address it was opened with, for as long as it lives.
+
+The TTL you choose is a trade between failover speed and query volume: a 60-second TTL makes every resolver ask 60 times an hour per name; a 1-day TTL makes a bad record stick for a day.
+
+### Worked example: a migration, hour by hour
+
+Moving `api.example.com` to a new address, starting from a 1-day TTL:
+
+```timeline title="Moving a record that had an 86,400-second TTL" unit="h"
+Lower TTL to 60 s | 0-24 wait "old 1-day TTLs still cached"
+Short TTL everywhere | 24-48 ok "safe to switch"
+Change the record | 48-49 send "most traffic moves in minutes"
+Old server stays up | 48-72 idle "stragglers, pooled connections"
+Raise TTL to 3,600 s | 72-74 cpu
+mark 48 "switch" {warn}
+```
+
+During the switch, check what the big public resolvers actually return instead of trusting your own laptop's cache:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="check-resolvers.mjs"
+import { Resolver } from 'node:dns/promises';
+
+for (const server of ['1.1.1.1', '8.8.8.8', '9.9.9.9']) {
+  const r = new Resolver({ timeout: 2000, tries: 1 });
+  r.setServers([server]);
+  console.log(server, await r.resolve4('api.example.com', { ttl: true }));
+  // 1.1.1.1 [ { address: '203.0.113.20', ttl: 41 } ] …
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="check_resolvers.py"
+import dns.resolver  # pip install dnspython
+
+for server in ["1.1.1.1", "8.8.8.8", "9.9.9.9"]:
+    r = dns.resolver.Resolver(configure=False)  # ignore the OS settings
+    r.nameservers = [server]
+    answer = r.resolve("api.example.com", "A", lifetime=2.0)
+    print(server, answer.rrset.ttl, [a.address for a in answer])
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="check_resolvers.go"
+for _, server := range []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"} {
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, server)
+	}}
+	addrs, err := r.LookupHost(context.Background(), "api.example.com")
+	fmt.Println(server, addrs, err) // the standard library does not return TTLs
+}
+```
+
+</Tab>
+</Tabs>
+
+### Common mistakes
+
+- **Lowering the TTL at the moment of the switch.** Caches keep the old TTL until it runs out; lower it one full old TTL before.
+- **Turning the old server off when DNS "has propagated".** Check its access log first: pooled connections and caching clients keep arriving for hours.
+- **Using DNS as the only failover.** Even with a 60-second TTL, some clients will be stuck for minutes. Put a stable anycast address or a load balancer in front when failover must be fast.
+
+<UseWhen>Failover planning, migrations, geo routing.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+For fast failover, use anycast or a load balancer behind a stable IP rather than relying on DNS changes.
+
+</Callout>
+
+<Related>[Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/)</Related>
+
+## QUIC, HTTP/3 and 0-RTT
+
+<Lead>QUIC runs over UDP and merges the transport and TLS handshakes, so a new connection is ready in one round trip and a returning client can send data immediately (0-RTT). Streams are independent, so one lost packet does not block the others.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["c","Phone",100,90,"client"],["s","Server",600,90,"svc"]],"scenarios":[{"name":"TCP + TLS 1.3","steps":[["c","s","TCP SYN","Round trip 1: TCP handshake."],["s","c","SYN-ACK",""],["c","s","TLS ClientHello","Round trip 2: TLS 1.3 handshake."],["s","c","ServerHello + cert + Finished",""],["c","s","HTTP GET","Data only in round trip 3."],["s","c","response","","ok"]]},{"name":"QUIC (new)","steps":[["c","s","Initial: QUIC + TLS ClientHello","Transport and crypto handshake together."],["s","c","handshake + cert",""],["c","s","HTTP/3 GET","Data in round trip 2."],["s","c","response","","ok"]]},{"name":"QUIC 0-RTT (returning)","steps":[["c","s","ClientHello + early data: GET /","Using a key from the previous session, the request goes with the first packet."],["s","c","response","Saves a full round trip. Early data can be replayed, so only safe (idempotent) requests use it.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Connection IDs survive network changes (Wi-Fi → mobile) without reconnecting.
+- Per-stream loss recovery removes TCP head-of-line blocking.
+- Encrypted transport headers make middleboxes less able to interfere.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Faster setup, better on lossy mobile networks, connection migration.</Pro>
+  <Con>UDP sometimes blocked; more CPU in user space.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+QUIC (RFC 9000) runs in user space over UDP and carries TLS 1.3 inside its own packets (RFC 9001). Four details explain most of its behaviour:
+
+- **Packet types.** Long-header packets (Initial, 0-RTT, Handshake, Retry) carry the handshake; short-header 1-RTT packets carry everything after it. Each type has its own keys, so a packet is useless to anyone who did not complete the handshake.
+- **Amplification limits.** A client's first Initial is padded to at least 1,200 bytes, and until the server has validated the client's address it may send at most three times the bytes it received. That stops QUIC servers being used to reflect floods at spoofed addresses.
+- **Connection IDs.** Packets are matched to connections by an ID, not by IP and port. When a phone moves from Wi-Fi to mobile data, it keeps sending with the same ID from a new address; the server checks the new path with PATH_CHALLENGE and PATH_RESPONSE, and the connection survives.
+- **Packet numbers are never reused.** A retransmission travels in a new packet with a new number, so every ACK gives a clean round-trip sample, and a lost packet only stalls the streams whose data it carried.
+
+```sequence title="A new QUIC connection: what each packet carries"
+C: Phone [mobile]
+S: Server [server] (UDP 443)
+C => S: Initial: ClientHello
+    padded to at least 1,200 bytes
+S --> C: Initial: ServerHello
+S --> C: Handshake: cert, verify, Finished
+note over S: at most 3× the bytes received so far
+C => S: Handshake: Finished
+C => S: 1-RTT: HTTP/3 GET /
+S --> C: 1-RTT: HEADERS + DATA {ok}
+```
+
+### Worked example: serving 0-RTT safely
+
+Early data can be captured and replayed by an attacker, so the server must only act on it if the request is safe to repeat. RFC 8470 defines the plumbing for HTTP: a proxy that accepted early data adds `Early-Data: 1` when forwarding, and a backend that does not want to risk it answers `425 Too Early`, which makes the client retry after the handshake completes. In nginx:
+
+```nginx title="nginx.conf"
+ssl_early_data on;                                  # accept 0-RTT from returning clients
+proxy_set_header Early-Data $ssl_early_data;        # "1" while the handshake is incomplete
+```
+
+Then reject anything that is not safe to repeat:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="too-early.mjs"
+// Express middleware
+const SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);
+app.use((req, res, next) => {
+  if (req.get('Early-Data') === '1' && !SAFE.has(req.method)) {
+    return res.status(425).send('Too Early'); // the client retries after the handshake
+  }
+  next();
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="too_early.py"
+# Flask
+SAFE = {"GET", "HEAD", "OPTIONS"}
+
+@app.before_request
+def reject_unsafe_early_data():
+    if request.headers.get("Early-Data") == "1" and request.method not in SAFE:
+        return "Too Early", 425  # the client retries after the handshake
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="too_early.go"
+func rejectUnsafeEarlyData(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		safe := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
+		if r.Header.Get("Early-Data") == "1" && !safe {
+			http.Error(w, "Too Early", http.StatusTooEarly) // 425; the client retries
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="Connection migration needs connection-aware routing">
+
+An L4 load balancer that hashes the client's IP and port sends a migrated connection to a different backend, which has never heard of it, and the connection dies. Load balancers in front of QUIC must route on the connection ID instead, which means the servers must encode something routable in the IDs they hand out.
+
+</Callout>
+
+### Common mistakes
+
+- **Treating `GET` as automatically safe.** A `GET` that triggers a side effect (a one-click unsubscribe, a counter) is not safe to replay.
+- **No fallback.** Some networks block UDP 443; clients fall back to TCP, so HTTP/2 over TLS must keep working.
+
+<UseWhen>Browsers and CDNs widely; mobile apps.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Know the round-trip counts: TCP+TLS 1.3 = 2 RTT before data, QUIC = 1, resumption = 0.
+
+</Callout>
+
+<Related>[Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/)</Related>
+
+## Anycast and BGP Routing
+
+<Lead>With anycast, many data centres announce the same IP address. Internet routing (BGP) delivers each user to the nearest one. If a site goes down it stops announcing, and traffic shifts elsewhere automatically.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u1","User in Lahore",80,90,"client"],["u2","User in London",80,290,"client"],["net","Internet (BGP)",320,190,"lb"],["p1","PoP Karachi: 1.1.1.1",600,60,"cdn"],["p2","PoP Frankfurt: 1.1.1.1",600,190,"cdn"],["p3","PoP London: 1.1.1.1",600,320,"cdn"]],"scenarios":[{"name":"Nearest PoP","steps":[["u1","net","packet to 1.1.1.1",""],["net","p1","shortest BGP path","Same IP everywhere; routing picks the closest announcement.","ok"],["u2","net","packet to 1.1.1.1",""],["net","p3","shortest path","","ok"]]},{"name":"PoP outage","steps":[["!","p1","down","Karachi PoP withdraws its BGP announcement."],["u1","net","packet to 1.1.1.1",""],["net","p2","next-best path","Traffic shifts within seconds to minutes, with no DNS change.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Best for UDP and short TCP flows (DNS, CDNs); route changes can break long TCP connections.
+- Also absorbs DDoS: attack traffic is spread across all sites.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Low latency, automatic failover, DDoS absorption.</Pro>
+  <Con>"Nearest" in BGP terms is not always lowest latency; needs your own IP space and network peering.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Each network (an *autonomous system*, AS) tells its neighbours which address blocks it can reach, and passes on what it hears with its own AS number added to the path. For anycast, one operator announces the same prefix from every site. Every router then picks one route per prefix, in roughly this order:
+
+1. Highest **LOCAL_PREF**: the network's own policy. Many prefer routes from paying customers, then from peers, then from transit providers they pay.
+2. Shortest **AS_PATH**: the fewest networks to cross, not the fewest milliseconds.
+3. Then origin type, MED, eBGP over iBGP, the nearest exit inside its own network, and tie-breakers.
+
+So "nearest" means nearest by the networks' policies and AS hops. A user in one country can land on a site on another continent because their ISP has a cheap or preferred route there. A typical routing table entry, in the format of Cisco's `show ip bgp` (illustrative, using documentation prefixes and AS numbers):
+
+```wire title="One anycast prefix as seen by an ISP router: three routes, one chosen"
+   Network          Next Hop          Metric LocPrf Weight Path
+*> 203.0.113.0/24   192.0.2.1              0    150      0 64497 64496 i
+*                   198.51.100.1           0    100      0 64496 i
+*                   198.51.100.9           0    100      0 64498 64499 64496 i
+```
+
+All three routes end at the anycast operator, AS 64496. The direct route (second line) has the shortest path, but the first wins because the ISP gives routes learned from its customer AS 64497 a higher LOCAL_PREF. Two more rules shape anycast: the most specific prefix always wins over any path attribute, and most networks drop IPv4 announcements longer than /24 (IPv6: /48), so the smallest anycast block is a /24.
+
+### Worked example: how long a dead site keeps traffic
+
+```text title="Time until traffic leaves a failed site"
+Router dies; neighbours wait for the BGP hold timer:
+  90 s, the value RFC 4271 suggests; some vendors default to 180 s
+Router dies; BFD runs on the link, 300 ms × 3 missed packets:
+  under 1 s to detect
+Router stays up, but the service behind it is broken:
+  never, unless something withdraws the route
+Health checker every 2 s, withdraw after 3 failures:
+  about 6 s to detect, then BGP needs time to spread the withdrawal
+```
+
+<Callout kind="production" title="Announce only while healthy">
+
+The router does not know whether your service works. A site whose DNS server or proxy has crashed, while its router is fine, keeps attracting every user in its catchment and drops their traffic. Tie the announcement to local health checks (tools such as ExaBGP or BIRD driven by a health checker do this), and wait a while before announcing again, so a flapping site does not drag traffic back and forth.
+
+</Callout>
+
+### Common mistakes
+
+- **Treating anycast as load balancing.** Each site receives whatever its catchment sends. When a neighbour withdraws, its users land on you, so size every site for its own peak plus a failed neighbour's.
+- **Long downloads and WebSockets over anycast.** A route change mid-connection sends packets to a site that has no state for it, and the connection resets. It is rare, but long connections should expect it.
+- **Testing from one place.** Which site you reach depends on your network. Measure from many networks, for example with RIPE Atlas probes.
+
+<UseWhen>DNS resolvers, CDNs, load balancer front doors.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Contrast with geo-DNS, which returns different IPs and depends on resolver location and TTLs.
+
+</Callout>
+
+<Related>[Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Scaling WebSockets
+
+<Lead>Long-lived WebSocket connections pin a user to one server. To send a message to any user, servers need a way to find which server holds their connection, and deploys must handle millions of reconnects gracefully.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["a","User A",80,90,"client"],["b","User B",80,290,"client"],["lb","L4/L7 load balancer",280,190,"lb"],["g1","Gateway 1",480,90,"svc"],["g2","Gateway 2",480,290,"svc"],["ps","Pub/sub (Redis / NATS)",700,190,"queue"]],"scenarios":[{"name":"Message across servers","steps":[["a","lb","WebSocket upgrade",""],["lb","g1","connection lives here","Each gateway can hold hundreds of thousands of idle connections."],["b","g2","connected via LB",""],["g1","ps","publish to user:B","A only knows B’s ID, not B’s server."],["ps","g2","deliver","Gateway 2 subscribed to channels for its connected users.","async"],["g2","b","push","","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Heartbeats detect dead connections; clients reconnect with jittered backoff.
+- Graceful drain on deploy: stop accepting, ask clients to reconnect gradually.
+- Tune file descriptors and memory per connection; prefer an event-loop server.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Real-time bidirectional communication.</Pro>
+  <Con>Stateful servers complicate scaling and deploys.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A WebSocket starts as an ordinary HTTP/1.1 request and then stops being HTTP. The example key and answer below are the ones in RFC 6455:
+
+```wire http title="The opening handshake (RFC 6455)"
+GET /chat HTTP/1.1
+Host: server.example.com
+Upgrade: websocket  # Asks to switch protocols on this connection
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==  # 16 random bytes, base64
+Sec-WebSocket-Version: 13
+HTTP/1.1 101 Switching Protocols  # The response: from here on, frames
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=  # base64(SHA-1(key + a fixed GUID))
+```
+
+After the 101, both sides send frames on the same TCP connection. A frame header is 2 bytes for small server messages; a client adds a 4-byte masking key to every frame, so caches and proxies that do not understand WebSockets cannot be tricked into treating the bytes as HTTP.
+
+```packet bits=16 title="A client frame header for a 126–65,535-byte message (RFC 6455)"
+0-0: FIN
+1-3: RSV
+4-7: Opcode {accent}
+8-8: MASK
+9-15: Length = 126
+16-31: Extended length (16 bits)
+32-63: Masking key (client frames only) {warn}
+```
+
+Opcodes: 1 text, 2 binary, 8 close, 9 ping, 10 pong. A close frame carries a code: 1000 normal, 1001 going away, 1012 service restart, 1013 try again later. Code 1006 is never sent; it is what an application sees when the connection simply died.
+
+### Worked example: a million connections
+
+```text title="Sizing a gateway fleet (the per-gateway figure is an assumption; measure yours)"
+Concurrent connections          1,000,000
+Per gateway (load-tested)       100,000   →  10 gateways, plus spares for a failure and deploys
+File descriptors per gateway    100,000+  (the default soft limit is often 1,024: raise it)
+Pings every 30 s                1,000,000 ÷ 30 ≈ 33,000 pings/s across the fleet
+
+One gateway restarts: 100,000 clients reconnect
+  all within ~1 s                100,000 TLS handshakes + auth checks + subscriptions in that second
+  spread with jitter over 30 s   ≈ 3,300 per second
+```
+
+The fix for the storm is on the client: exponential backoff with *full jitter*, where each client waits a random time between zero and the current cap.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="reconnect.mjs"
+// Browsers and Node.js 22+ have a global WebSocket.
+function connect(url, attempt = 0) {
+  const ws = new WebSocket(url);
+  ws.onopen = () => { attempt = 0; };
+  ws.onmessage = (event) => handle(event.data);
+  ws.onclose = () => {
+    const cap = Math.min(30_000, 500 * 2 ** attempt);           // 0.5 s, 1 s, 2 s … 30 s
+    setTimeout(() => connect(url, attempt + 1), Math.random() * cap); // full jitter
+  };
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="reconnect.py"
+import asyncio, random
+import websockets  # pip install websockets
+
+async def run(url):
+    attempt = 0
+    while True:
+        try:
+            async with websockets.connect(url) as ws:
+                attempt = 0
+                async for message in ws:
+                    handle(message)
+        except (OSError, websockets.exceptions.WebSocketException):
+            pass
+        cap = min(30.0, 0.5 * 2 ** attempt)
+        attempt += 1
+        await asyncio.sleep(random.uniform(0, cap))  # full jitter
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="reconnect.go"
+// github.com/gorilla/websocket; math/rand/v2
+func run(ctx context.Context, url string) {
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		conn, _, err := websocket.DefaultDialer.DialContext(ctx, url, nil)
+		if err == nil {
+			attempt = 0
+			for {
+				_, msg, err := conn.ReadMessage()
+				if err != nil {
+					break
+				}
+				handle(msg)
+			}
+			conn.Close()
+		}
+		limit := min(30*time.Second, 500*time.Millisecond<<min(attempt, 6))
+		time.Sleep(rand.N(limit)) // full jitter
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="Idle timeouts and health checks">
+
+Every hop has an idle timeout: an AWS Application Load Balancer closes connections with no traffic for 60 seconds by default, and nginx's `proxy_read_timeout` is also 60 seconds. Send pings more often than the shortest timeout on the path. Also, ALB health checks do not support WebSockets, so give each gateway a plain HTTP health endpoint.
+
+</Callout>
+
+### Common mistakes
+
+- **Forgetting the upgrade headers in the proxy.** nginx forwards `Upgrade` and `Connection` only if told to: `proxy_http_version 1.1`, `proxy_set_header Upgrade $http_upgrade` and `proxy_set_header Connection "upgrade"`.
+- **Assuming delivery.** A message published while a client is reconnecting is lost. Give messages sequence numbers and let clients resume from the last one they saw.
+- **Killing every connection at once on deploy.** Drain in batches with close code 1012.
+
+<UseWhen>Chat, live dashboards, multiplayer games, collaboration.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention the thundering-herd reconnect after a gateway restart and how jitter prevents it.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Edge Compute and Edge Caching
+
+<Lead>Running code in CDN locations near users (Cloudflare Workers, Lambda@Edge) cuts round trips for personalisation, auth checks, A/B routing and API caching, while the origin handles writes and heavy logic.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u","User",80,190,"client"],["edge","Edge function (PoP)",330,190,"cdn"],["kv","Edge KV / cache",330,50,"cache"],["o","Origin (one region)",640,190,"svc"]],"scenarios":[{"name":"Personalised page","steps":[["u","edge","GET /home (cookie)","~10 ms away instead of ~150 ms."],["edge","kv","cached page shell + feature flags","Verify the JWT at the edge; pick the A/B variant."],["edge","o","fetch only user-specific fragment","Only the dynamic part travels to the origin."],["edge","u","assembled page","","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Good for: redirects, auth checks, header rewrites, image resizing, caching API responses.
+- Data at the edge is eventually consistent (KV replicated globally).
+- Strongly consistent writes still go to a primary region.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Lower latency worldwide; offloads the origin.</Pro>
+  <Con>Limited runtime (CPU time, APIs); data locality problems.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Edge platforms differ in how much they let code do:
+
+- **Cloudflare Workers** run JavaScript (or WebAssembly) in V8 isolates: many customers' code shares one process, so a new instance starts without booting a container.
+- **CloudFront Functions** run small JavaScript functions (at most 10 KB of code and 2 MB of memory, submillisecond run times) on viewer requests and responses only: rewrites, redirects, header changes, token checks.
+- **Lambda@Edge** runs Node.js or Python for up to 30 seconds, can call any destination and read request bodies, but scales to fewer requests per second.
+
+The data the code reads decides the latency, and each store makes a different promise:
+
+| Store | Scope | Consistency |
+| --- | --- | --- |
+| Cache API (Workers) | One data centre; not replicated | Whatever you put there, locally |
+| Workers KV | Global, read-optimised | A write can take 60 seconds or more to show up elsewhere |
+| Durable Objects | One object lives in one place | Strongly consistent; every request for that object goes to it |
+| Your origin database | One region | Whatever it promises, but every call pays the round trip |
+
+### Worked example: where the milliseconds go
+
+Assume a user 10 ms (round trip) from the nearest PoP, and an origin 150 ms from that PoP. New connections need two round trips (TCP and TLS 1.3) before the request:
+
+```timeline title="Time to a response, by where the work happens" unit="ms"
+Origin only | 0-300 tls "TCP + TLS: 2 × 150", 300-450 wait "request"
+Edge cache hit | 0-20 tls, 20-30 ok
+Edge, one origin call | 0-20 tls, 20-180 wait "10 + 150 on a warm pool"
+Edge, 3 origin calls | 0-20 tls, 20-480 err "10 + 3 × 150"
+```
+
+The edge wins big when it can answer alone, and still wins when it makes one call over an already-open connection to the origin. Edge code that makes three sequential calls to the origin is slower than no edge at all, because the origin would have made those calls to its own database in a millisecond each. A Worker that answers from its local cache and only goes to the origin on a miss:
+
+```js title="worker.js"
+export default {
+  async fetch(request, env, ctx) {
+    const cache = caches.default;                    // this data centre only
+    const hit = await cache.match(request);
+    if (hit) return hit;
+
+    const origin = await fetch(request);             // one call, over a pooled connection
+    const response = new Response(origin.body, origin);
+    response.headers.set('Cache-Control', 'public, max-age=60');
+    ctx.waitUntil(cache.put(request, response.clone())); // store after responding
+    return response;
+  },
+};
+```
+
+<Callout kind="production" title="A personalised page in a shared cache">
+
+The worst edge bug is caching a response that belongs to one user and serving it to others: a page with someone's name, or a response that sets their session cookie. In December 2015 a caching change made during an attack on Steam showed some users other people's account pages. Never cache responses that depend on a cookie or `Authorization` header unless they are part of the cache key, and mark them `Cache-Control: private` by default.
+
+</Callout>
+
+### Common mistakes
+
+- **Chatty edge code.** Every call back to the origin costs the full long round trip; make one call or none.
+- **Reading your own writes from KV.** A value written a second ago may still be old in other locations. Send reads that must be fresh to the primary.
+
+<UseWhen>Global sites, API gateways, personalisation.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Compute at the edge is only fast if the data it needs is also at the edge.
+
+</Callout>
+
+<Related>[Ch. 13: Caching for Backend Engineers](/backend/caching/)</Related>
+
+## DDoS Defence
+
+<Lead>Distributed denial-of-service attacks flood a target from many machines. Defence is layered: absorb volume at a big network edge, filter bad packets, challenge suspicious clients, and rate-limit expensive endpoints.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["bot","Botnet (100k IPs)",80,90,"ext"],["u","Real users",80,290,"client"],["edge","Anycast scrubbing edge",330,190,"cdn"],["waf","WAF + bot detection",560,190,"lb"],["o","Origin (allow-listed)",760,190,"svc"]],"scenarios":[{"name":"Attack absorbed","steps":[["bot","edge","SYN flood 1 Tbps (L3/L4)","Spread across hundreds of anycast PoPs; SYN cookies, packet filtering.","err"],["bot","edge","HTTP flood on /search (L7)",""],["edge","waf","requests","Fingerprinting, rate limits per IP/ASN, JavaScript challenges for suspicious clients."],["waf","bot","blocked / challenged","","err"],["u","edge","normal traffic",""],["waf","o","clean traffic only","The origin only accepts connections from the edge, so attackers cannot bypass it.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Volumetric (L3/L4): needs more bandwidth than the attacker; buy it via a CDN/scrubbing provider.
+- Application (L7): looks like real requests; needs rate limits, caching, challenges, and cheap failure modes.
+- Hide the origin IP; allow only the provider’s ranges.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Keeps the service up during attacks.</Pro>
+  <Con>False positives can block real users.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Attacks fall into three classes, each measured in a different unit:
+
+| Class | Example | Measured in | Exhausts |
+| --- | --- | --- | --- |
+| Volumetric | UDP floods, reflection | bits per second | Your links and your provider's |
+| Protocol | SYN floods, fragments | packets per second | Connection tables in servers, firewalls, load balancers |
+| Application | HTTP floods on `/search` or `/login` | requests per second | CPU, database, third-party APIs |
+
+**Reflection and amplification** make volumetric attacks cheap. UDP has no handshake, so the attacker sends small requests to thousands of open servers with the *victim's* address as the source, and the servers send their larger answers to the victim. CISA lists amplification factors of 28–54 for DNS, 556.9 for NTP and 10,000–51,000 for memcached; the 1.35 Tbit/s attack on GitHub in 2018 used memcached.
+
+```sequence title="Reflection: the attacker never sends to the victim"
+A: Attacker [attacker]
+R: Open DNS resolvers [dns] (thousands)
+V: Victim [server]
+A -> R: 60-byte query
+    source address forged: the victim's
+R -> V: about 3,000-byte answer {err}
+note over A,V: 50× more bytes arrive than were sent
+```
+
+Networks could stop forged source addresses at their edge (BCP 38, RFC 2827), but not all do, so reflection keeps working. **SYN floods** fill the queue of half-open connections. SYN cookies answer them without keeping any state: the server encodes what it needs in the sequence number of its SYN-ACK and only allocates memory when a real ACK comes back. Linux turns them on automatically when the queue overflows (`net.ipv4.tcp_syncookies = 1`, the default).
+
+### Worked example: why you cannot out-provision alone
+
+```text title="The arithmetic of a flood"
+DNS reflection   10 Gbit/s of forged queries × 50          = 500 Gbit/s at the victim
+SYN flood        a 10 Gbit/s link carries 10e9 ÷ (84 × 8)   ≈ 14.9 million minimum-size packets/s
+                 (64-byte frame + 20 bytes of preamble and gap)
+HTTP flood       100,000 bots × 1 request/s on /search      = 100,000 searches/s
+                 at 50 ms of CPU each                       = 5,000 CPU cores busy
+```
+
+No single data centre can absorb the first line; a large anycast network can, because the flood splits across hundreds of sites. The last needs almost no bandwidth, so it is fought with caching, rate limits and challenges.
+
+<Callout kind="production" title="The origin is the weak point">
+
+A shield only helps if the attacker cannot go around it. Origins leak through old DNS records kept by history services, mail servers on the same host, outbound webhooks and internet-wide scans that find a server presenting your certificate. Accept traffic only from your provider at the cloud firewall, so packets are dropped before your servers see them. An IP allow-list still admits anyone else using the same CDN, so add authenticated origin pulls (mutual TLS) or a tunnel.
+
+</Callout>
+
+### Common mistakes
+
+- **Expensive endpoints with no limit.** Search, login, password reset and PDF export cost far more than a page view. Rate-limit them per account and per IP, and cache what can be cached.
+- **Failing expensively.** A server that spends 2 seconds before returning an error helps the attacker. Reject early: shed load at the edge, cap queue lengths.
+- **Running open resolvers, NTP or memcached on the internet.** Your servers become someone else's amplifier.
+
+<UseWhen>Any public-facing service.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Make expensive endpoints (search, login) cacheable or strictly rate-limited: they are the L7 targets.
+
+</Callout>
+
+<Related>[Ch. 20: Backend Security](/backend/security/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A 1 MB response on a brand-new TCP connection with a 100 ms round trip takes about 700 ms, on a 1 Gbit/s link. What limits it?" options={["The link bandwidth", "Slow start: the window starts at 10 segments and doubles each round trip, so 1 MB needs about 7 round trips", "The TLS handshake", "DNS resolution"]} answer={1}>
+
+At 1 Gbit/s the bytes themselves take 8 ms. Slow start sends 10, 20, 40… segments per round trip, so 719 segments need 7 round trips. A warm, reused connection avoids most of that.
+
+</MCQ>
+
+<MCQ q="One anycast site's router is healthy, but the DNS server behind it has crashed. What happens to users routed to that site?" options={["BGP notices within the hold time and moves them", "Nothing changes: the route is still announced, so their queries are dropped until something withdraws it", "Their resolvers switch to unicast", "The site's neighbours detect it with BFD"]} answer={1}>
+
+BGP and BFD only see the router and the links. Announcements must be tied to a health check of the service, or a broken site keeps attracting its whole catchment.
+
+</MCQ>
+
+<MCQ q="A gateway holding 100,000 WebSocket connections restarts. What keeps the reconnects from overloading the rest of the fleet?" options={["A longer TCP keep-alive", "Clients waiting a random time between zero and an exponentially growing cap before reconnecting (full jitter)", "Sticky sessions on the load balancer", "Larger socket buffers"]} answer={1}>
+
+Without jitter, all 100,000 clients reconnect in the same second, each costing a TLS handshake, authentication and subscriptions. Spread over 30 seconds, that is about 3,300 per second.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="You must move a record with a 1-day TTL. What is the plan?">
+
+Lower the TTL to about 60 seconds at least a day before; switch once the old TTL has expired everywhere; keep the old server running until its logs go quiet; raise the TTL again afterwards.
+
+</Question>
+
+<Question q="Why must a client's first QUIC packet be at least 1,200 bytes?">
+
+Until the server has validated the client's address it may send at most three times what it received. Padding the first packet gives the server room to answer, while preventing QUIC servers from being used as large amplifiers against spoofed addresses.
+
+</Question>
+
+<Question q="What should a backend do with a POST that arrives with `Early-Data: 1`?">
+
+Reply `425 Too Early`. The request came in 0-RTT data, which an attacker could replay; the client retries automatically once the handshake has finished.
+
+</Question>
+
+<Question q="Why can edge code that calls the origin three times be slower than no edge at all?">
+
+Each call pays the long edge-to-origin round trip (say 150 ms), so three sequential calls add 450 ms. Code at the origin would make the same calls to its local database in about a millisecond each.
+
+</Question>
+
+<Question q="Why does an IP allow-list for your CDN's ranges not fully protect the origin?">
+
+Every other customer of that CDN sends traffic from the same ranges, so they could point their own configuration at your origin. Authenticated origin pulls (mutual TLS) or a tunnel prove the traffic is yours.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Slow start costs round trips, not bandwidth: reuse connections and keep critical responses small. CUBIC backs off to 70%, Reno to 50%; BBR paces to measured bandwidth.
+- Every DNS cache counts down on its own. Lower TTLs one old TTL ahead, and keep the old server up for stragglers.
+- QUIC carries TLS inside, limits amplification to 3×, and survives address changes through connection IDs. Only accept idempotent requests in 0-RTT.
+- BGP picks routes by policy and AS hops, not latency. Announce an anycast prefix only while the service behind it is healthy.
+- WebSockets need ping intervals shorter than every idle timeout, and clients that reconnect with full jitter.
+- Edge code is fast only if its data is local; one origin call at most.
+- Absorb volume with a big anycast network, answer SYN floods with cookies, make expensive endpoints cheap, and never let traffic reach the origin around the shield.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [RFC 5681: TCP Congestion Control](https://www.rfc-editor.org/rfc/rfc5681), [RFC 9438: CUBIC](https://www.rfc-editor.org/rfc/rfc9438) and [RFC 6928: Increasing TCP's Initial Window](https://www.rfc-editor.org/rfc/rfc6928).
+- [BBR: Congestion-Based Congestion Control](https://research.google/pubs/bbr-congestion-based-congestion-control-2/): the paper behind BBR.
+- [RFC 8767: Serving Stale Data to Improve DNS Resiliency](https://www.rfc-editor.org/rfc/rfc8767).
+- [RFC 9000: QUIC](https://www.rfc-editor.org/rfc/rfc9000), [RFC 9001: Using TLS to Secure QUIC](https://www.rfc-editor.org/rfc/rfc9001) and [RFC 8470: Using Early Data in HTTP](https://www.rfc-editor.org/rfc/rfc8470).
+- [RFC 4271: BGP-4](https://www.rfc-editor.org/rfc/rfc4271) and [RFC 4786: Operation of Anycast Services](https://www.rfc-editor.org/rfc/rfc4786).
+- [RFC 6455: The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455) and [Exponential Backoff and Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/) (AWS Architecture Blog).
+- [How Workers KV works](https://developers.cloudflare.com/kv/concepts/how-kv-works/) and [CloudFront Functions versus Lambda@Edge](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/edge-functions-choosing.html).
+- [CISA: UDP-Based Amplification Attacks](https://www.cisa.gov/news-events/alerts/2014/01/17/udp-based-amplification-attacks) and [RFC 2827 (BCP 38): Network Ingress Filtering](https://www.rfc-editor.org/rfc/rfc2827).
+
+</Reading>

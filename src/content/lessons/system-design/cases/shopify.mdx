@@ -1,0 +1,482 @@
+---
+title: "Multi-Tenant SaaS (Shopify)"
+kind: case
+number: 59
+level: hard
+module: cases-hard
+summary: "Host millions of independent shops on shared infrastructure without letting one tenant hurt another: shop-scoped schemas, pods of isolated datastores behind shared stateless compute, routing by domain, per-tenant cost-based rate limits, flash-sale inventory without a hot row, and moving shops between pods with no downtime."
+---
+
+A multi-tenant platform runs thousands or millions of customers' businesses on the same machines. Sharing is what makes it cheap: a small shop pays a few dollars a month because it uses a sliver of a server. Sharing is also the danger: one merchant's sneaker drop, a buggy app hammering the API, or a runaway query can slow everyone else down. The design is a series of walls of different strengths: every row belongs to a shop, groups of shops live on **isolated datastores** (Shopify calls these groups **pods**), every request is routed to exactly one pod, and every tenant has its own **rate limits**. Then there is the hardest local problem: selling 10,000 pairs of sneakers to 500,000 people in a minute without overselling.
+
+<Outcomes>
+
+- Compare tenancy models (shared tables, schema per tenant, database per tenant) and choose one.
+- Design pods: isolated datastores behind shared, stateless compute, with routing by domain.
+- Write a per-tenant, cost-based rate limiter, and explain why cost beats request counts.
+- Sell scarce inventory in a flash sale without overselling or a single hot row.
+- Rebalance tenants by moving a shop between pods with copy, binlog tailing and a short cutover.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Each merchant has a storefront, products, inventory, orders and an admin.
+- Custom domains (`kicks.pk`) and platform subdomains.
+- Third-party apps use an API and receive webhooks.
+- Checkout that keeps working during huge sales.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **No noisy neighbours**: one merchant's spike or one app's abuse must not slow others.
+- Strict **data isolation**: a shop can never read another shop's data.
+- Scale by adding identical capacity units.
+- Never oversell limited stock.
+
+</div>
+</Columns>
+
+Out of scope: payments processing (see the [payments](/system-design/cases/payments/) case), themes and the storefront rendering engine, search and the app marketplace.
+
+## 2. Estimates
+
+Shopify does not publish all of these, so the numbers are assumptions for the exercise. Assume **5 million shops**, a platform peak of **2 million requests per second** on the biggest sales day, **95%** of them storefront reads cacheable at the edge, and one merchant's **flash sale**: 500,000 buyers in the first minute for 10,000 pairs.
+
+```text title="Back of the envelope"
+Pods         5 M shops ÷ 100 pods                  = 50,000 shops per pod (a whale may get one alone)
+Origin load  2 M req/s × 5% not cached             = 100,000 req/s ≈ 1,000 per pod on average
+Flash sale   500,000 buyers ÷ 60 s                 ≈ 8,300 checkout attempts/s, all on ONE shop
+Hot row      one inventory row, lock held ~2 ms    ≤ 500 updates/s, whatever the hardware
+Buckets      split stock into 16 rows              ≤ 8,000 updates/s
+```
+
+The conclusions:
+
+1. **Tenants are wildly unequal.** Most shops are tiny; a few are larger than whole platforms. Any design that treats them the same either wastes money on the small ones or melts under the big ones, so capacity must be movable: shops between pods, and whales into pods of their own.
+2. **Isolation is about blast radius.** With 100 pods, a database failure or a runaway query hurts 1% of shops, not all of them.
+3. **A flash sale is a single-row problem.** Adding servers does not help when every buyer is updating the same inventory row. You need to admit buyers at a rate the stock can handle and spread the stock over several rows.
+
+## 3. API
+
+Storefront requests arrive at the merchant's own domain. The `Host` header is the tenant ID:
+
+```wire http label="GET https://kicks.pk/products/air-max-97" dir="client → server" title="A storefront request: the domain names the tenant"
+GET /products/air-max-97 HTTP/1.1  # Product page
+Host: kicks.pk  # Custom domain → shop 42 → pod 2
+Accept: text/html  # A page, usually served from the edge cache
+```
+
+The admin API is used by the merchant's own tools and by third-party apps. Each (shop, app) pair has a budget measured in **cost**, not requests, because a query for 250 orders with line items costs the database far more than fetching one product. When the budget is spent:
+
+```wire http label="Response to POST https://kicks.pk/admin/api/graphql" dir="server → client" title="429: this app's budget for this shop is spent"
+HTTP/1.1 429 Too Many Requests  # Only this app, only this shop
+Content-Type: application/json  # How to read the body
+Retry-After: 4  # Seconds until enough budget refills
+Content-Length: 137  # ^
+  # Empty line: headers end
+{"errors":[{"code":"THROTTLED","message":"Query cost 600, available 400"}],"cost":{"requested":600,"available":400,"refillPerSecond":50}}  # Exactly 137 bytes
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /products/{handle}` (storefront) | Product page, by shop domain | `200` (often from the edge) | `404` |
+| `POST /cart` and `POST /checkout` | Cart and checkout | `200`, `303` to the next step | `409` out of stock, `429` waiting room |
+| `POST /admin/api/graphql` | Admin API for merchants and apps | `200` with the query's cost | `401`, `429` budget spent |
+| Webhook `POST {app URL}` | Events (order created, inventory changed) to apps | app returns `2xx` | retried with backoff on failure |
+
+Shopify's own admin GraphQL API documents calculated query costs and a bucket that refills over time; the field names above are this design's, not Shopify's.
+
+## 4. Data model
+
+There are three ways to separate tenants in a database:
+
+| Model | Isolation | Cost per tenant | Operations at millions of tenants |
+| --- | --- | --- | --- |
+| Shared tables with a `shop_id` column | Logical: every query must filter | Lowest | One schema to migrate; tenants movable by rows |
+| Schema per tenant | Stronger: separate tables | Medium | Millions of schemas to migrate and back up |
+| Database per tenant | Strongest | Highest | Impractical for millions of small tenants |
+
+This design uses shared tables, with `shop_id` leading every primary key:
+
+```sql title="shop-scoped tables (MySQL, InnoDB)"
+CREATE TABLE products (
+  shop_id     BIGINT       NOT NULL,
+  id          BIGINT       NOT NULL,
+  handle      VARCHAR(255) NOT NULL,
+  title       VARCHAR(255) NOT NULL,
+  PRIMARY KEY (shop_id, id),               -- InnoDB clusters rows by primary key: a shop's rows sit together
+  UNIQUE KEY by_handle (shop_id, handle)   -- handles are unique per shop, not globally
+);
+
+CREATE TABLE inventory_buckets (            -- one variant's stock, split over several rows
+  shop_id     BIGINT NOT NULL,
+  variant_id  BIGINT NOT NULL,
+  bucket      TINYINT NOT NULL,             -- 0 … 15 for hot items, just 0 for normal ones
+  available   INT    NOT NULL CHECK (available >= 0),
+  PRIMARY KEY (shop_id, variant_id, bucket)
+);
+
+CREATE TABLE orders (
+  shop_id     BIGINT NOT NULL,
+  id          BIGINT NOT NULL,
+  status      VARCHAR(20) NOT NULL,
+  created_at  DATETIME(6) NOT NULL,
+  PRIMARY KEY (shop_id, id),
+  KEY recent (shop_id, created_at)
+);
+```
+
+And a small global directory that maps domains to shops and shops to pods:
+
+```sql title="directory (global, read through a cache)"
+CREATE TABLE shops   (shop_id BIGINT PRIMARY KEY, pod_id INT NOT NULL, plan VARCHAR(20) NOT NULL);
+CREATE TABLE domains (host VARCHAR(255) PRIMARY KEY, shop_id BIGINT NOT NULL);
+```
+
+Leading every key with `shop_id` does three jobs. Every index lookup is naturally scoped to one shop, so a forgotten filter is far less likely to leak data (the data-access layer also adds the filter automatically). A shop's rows are clustered together on disk, so a page of its orders is a few contiguous reads. And a shop can be moved to another database by selecting `WHERE shop_id = ?` from every table.
+
+## 5. Architecture
+
+```arch title="Pods: shared stateless compute, isolated datastores, one pod per request"
+direction down
+buyer: Buyers and apps [user]
+edge: Edge [cdn] (cache, TLS, waiting room)
+router: Router [gateway] (domain → shop → pod)
+map: Shop directory [cache] (shop_id → pod)
+app: App servers × N [server] (stateless, shared)
+jobs: Job workers × N [worker] (shared)
+pod1: Pod 1 [db] (MySQL, Redis: 50k shops)
+pod2: Pod 2 [db] (one whale merchant)
+buyer -> edge {main}
+edge -> router {main}
+router -> map
+router -> app: request + pod header {main}
+app -> pod1
+app -> pod2 {main}
+jobs -> pod1
+```
+
+Shopify has described this architecture on its engineering blog: a **pod** is a set of shops living on a fully isolated set of datastores (its own MySQL, Redis and so on), while app servers, job workers and load balancers are shared, and every unit of work, a web request or a background job, is assigned to exactly **one pod** and never reaches across pods. A routing layer (Shopify's is called Sorting Hat) matches each request to its pod and adds a header saying which. The consequences are the design's whole point: a pod's failure affects only its shops, adding a pod adds capacity without disturbing existing ones, and no query can join across tenants in different pods.
+
+Press Play to follow a request being routed, and a flash sale staying inside its pod:
+
+<Viz kind="flow" spec={{"nodes":[["b","Buyer",80,190,"client"],["edge","Edge (CDN + routing)",280,190,"cdn"],["rt","Shop → pod map",280,40,"db"],["p1","Pod 1 (small shops)",520,80,"svc"],["p2","Pod 2",520,190,"svc"],["p3","Pod 3 (whale merchant)",520,300,"svc"],["q","Checkout queue",740,300,"queue"]],"scenarios":[{"name":"Route to pod","steps":[["b","edge","GET mystore.com",""],["edge","rt","which pod?","Domain → shop_id → pod."],["edge","p2","request","All of this shop’s data is in one pod: no cross-pod joins.","ok"]]},{"name":"Flash sale","steps":[["b","edge","500k buyers hit a sneaker drop","Storefront pages are cached at the edge."],["edge","p3","checkouts","Only pod 3 sees the load; other pods are isolated."],["p3","q","admit via checkout queue","Buyers wait in a throttled queue instead of overwhelming inventory and payments."],["q","p3","steady rate","","ok"],["p1","b","other shops unaffected","","ok"]]}]}} />
+
+### A flash-sale checkout
+
+```sequence title="A flash-sale checkout"
+B: Buyer [user]
+E: Edge [cdn]
+C: Checkout [server]
+P: Pod 2 MySQL [db]
+B -> E: POST /checkout
+alt over the shop's admission rate
+E --> B: waiting room {warn}
+end
+E -> C: admitted (signed pass)
+C -> P: reserve 1 from a bucket
+P --> C: 1 row updated {ok}
+note over C: Hold 10 min, take payment
+C --> B: order confirmed {ok}
+```
+
+The edge admits checkouts for this shop at a rate its pod can sustain and parks the rest in a **waiting room**, exactly as in the [ticket booking](/system-design/cases/ticket-booking/) case. Admitted buyers reserve stock with a conditional update; the reservation is held while they pay and released if they do not.
+
+## 6. Per-tenant, cost-based rate limits
+
+Pods limit the blast radius of a shop's problems to its pod, but within a pod, 50,000 shops still share one database. Rate limits are the next wall in. The key is the **(shop, app)** pair, so one misbehaving app cannot exhaust another app's budget, and one shop's traffic cannot use another shop's. The unit is **cost**, estimated from the query before running it, so that one huge query and many tiny ones are charged fairly:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="cost-limiter.js"
+// A cost-based token bucket per (shop, app): expensive requests use more of the budget.
+export class CostLimiter {
+  buckets = new Map();                       // "shopId:appId" -> { tokens, at }
+
+  constructor({ capacity = 1000, refillPerSec = 50, now = () => Date.now() / 1000 } = {}) {
+    Object.assign(this, { capacity, refillPerSec, now });
+  }
+
+  // Returns { ok, remaining } or { ok: false, retryAfter } in seconds.
+  take(shopId, appId, cost) {
+    const key = `${shopId}:${appId}`, t = this.now();
+    const b = this.buckets.get(key) ?? { tokens: this.capacity, at: t };   // new clients start full
+    b.tokens = Math.min(this.capacity, b.tokens + (t - b.at) * this.refillPerSec);   // lazy refill
+    b.at = t;
+    this.buckets.set(key, b);
+    if (cost > this.capacity) return { ok: false, retryAfter: null };       // can never fit: reject
+    if (b.tokens >= cost) { b.tokens -= cost; return { ok: true, remaining: Math.floor(b.tokens) }; }
+    return { ok: false, retryAfter: Math.ceil((cost - b.tokens) / this.refillPerSec) };
+  }
+}
+
+let clock = 0;
+const limiter = new CostLimiter({ capacity: 1000, refillPerSec: 50, now: () => clock });
+console.log(limiter.take(42, 'erp', 600));   // { ok: true, remaining: 400 }
+console.log(limiter.take(42, 'erp', 600));   // { ok: false, retryAfter: 4 }  (needs 200 more at 50/s)
+console.log(limiter.take(7, 'erp', 600));    // { ok: true, remaining: 400 }  another shop: its own bucket
+clock = 4;
+console.log(limiter.take(42, 'erp', 600));   // { ok: true, remaining: 0 }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="cost_limiter.py"
+import math, time
+
+# A cost-based token bucket per (shop, app): expensive requests use more of the budget.
+class CostLimiter:
+    def __init__(self, capacity=1000, refill_per_sec=50, now=time.monotonic):
+        self.capacity, self.refill_per_sec, self.now = capacity, refill_per_sec, now
+        self.buckets = {}                        # (shop_id, app_id) -> [tokens, at]
+
+    # Returns {"ok": True, "remaining": n} or {"ok": False, "retry_after": seconds}.
+    def take(self, shop_id, app_id, cost):
+        t = self.now()
+        b = self.buckets.setdefault((shop_id, app_id), [self.capacity, t])   # new clients start full
+        b[0] = min(self.capacity, b[0] + (t - b[1]) * self.refill_per_sec)   # lazy refill
+        b[1] = t
+        if cost > self.capacity:
+            return {"ok": False, "retry_after": None}                       # can never fit: reject
+        if b[0] >= cost:
+            b[0] -= cost
+            return {"ok": True, "remaining": math.floor(b[0])}
+        return {"ok": False, "retry_after": math.ceil((cost - b[0]) / self.refill_per_sec)}
+
+
+clock = 0
+limiter = CostLimiter(capacity=1000, refill_per_sec=50, now=lambda: clock)
+print(limiter.take(42, "erp", 600))   # {'ok': True, 'remaining': 400}
+print(limiter.take(42, "erp", 600))   # {'ok': False, 'retry_after': 4}  (needs 200 more at 50/s)
+print(limiter.take(7, "erp", 600))    # {'ok': True, 'remaining': 400}  another shop: its own bucket
+clock = 4
+print(limiter.take(42, "erp", 600))   # {'ok': True, 'remaining': 0}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="cost_limiter.go"
+package limits
+
+import (
+	"math"
+	"sync"
+	"time"
+)
+
+type key struct {
+	shop int64
+	app  string
+}
+
+type bucket struct {
+	tokens float64
+	at     time.Time
+}
+
+// CostLimiter is a cost-based token bucket per (shop, app): expensive requests use more budget.
+type CostLimiter struct {
+	mu           sync.Mutex
+	Capacity     float64
+	RefillPerSec float64
+	Now          func() time.Time
+	buckets      map[key]*bucket
+}
+
+func New(capacity, refillPerSec float64) *CostLimiter {
+	return &CostLimiter{Capacity: capacity, RefillPerSec: refillPerSec, Now: time.Now, buckets: map[key]*bucket{}}
+}
+
+// Take reports whether the request may run; if not, how many seconds until it could (-1: never).
+func (l *CostLimiter) Take(shop int64, app string, cost float64) (ok bool, remaining int, retryAfter int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	t := l.Now()
+	b, found := l.buckets[key{shop, app}]
+	if !found {
+		b = &bucket{tokens: l.Capacity, at: t} // new clients start full
+		l.buckets[key{shop, app}] = b
+	}
+	b.tokens = math.Min(l.Capacity, b.tokens+t.Sub(b.at).Seconds()*l.RefillPerSec) // lazy refill
+	b.at = t
+	if cost > l.Capacity {
+		return false, 0, -1 // can never fit: reject
+	}
+	if b.tokens >= cost {
+		b.tokens -= cost
+		return true, int(math.Floor(b.tokens)), 0
+	}
+	return false, 0, int(math.Ceil((cost - b.tokens) / l.RefillPerSec))
+}
+```
+
+</Tab>
+</Tabs>
+
+On one machine this is a map; across a fleet the buckets live in the pod's Redis, updated atomically with a small script (see the [rate limiter](/system-design/cases/rate-limiter-service/) case). Two more limits sit beside it: a per-shop cap on concurrent heavy work (exports, bulk edits) in the job system, and database-side query timeouts so a single slow query cannot hold locks for long.
+
+## 7. Deep dives
+
+### Flash-sale inventory without overselling
+
+The rule that prevents overselling is a **conditional decrement**: the database only subtracts if stock remains, and the number of rows changed says whether you got one.
+
+```sql title="reserve.sql"
+-- Normal items: one row per variant. 1 row changed = reserved; 0 = sold out.
+UPDATE inventory_buckets
+   SET available = available - 1
+ WHERE shop_id = 42 AND variant_id = 9001 AND bucket = 0 AND available >= 1;
+
+-- Hot items: stock spread over 16 rows. Start at a random bucket so buyers spread out;
+-- on 0 rows changed, try the next bucket. Sold out only when all 16 say 0.
+UPDATE inventory_buckets
+   SET available = available - 1
+ WHERE shop_id = 42 AND variant_id = 9001 AND bucket = 7 AND available >= 1;
+
+-- What is left, for the product page (slightly stale is fine there):
+SELECT SUM(available) FROM inventory_buckets WHERE shop_id = 42 AND variant_id = 9001;
+```
+
+<Compare left="One inventory row" right="Stock split into buckets">
+<div>
+
+Every reservation updates the same row.
+
+- Simple and exact.
+- Every update waits for the row lock, so throughput is capped at roughly one over the lock time, a few hundred per second, however many servers you add.
+
+</div>
+<div>
+
+10,000 pairs become 16 rows of 625; each buyer decrements one.
+
+- Up to 16 reservations proceed in parallel.
+- Near the end, some buckets are empty while others still have stock, so buyers may need a second or third try; "sold out" requires checking all buckets.
+
+</div>
+</Compare>
+
+Stock is reserved when checkout starts, not when the buyer browses, and the reservation has an **expiry** (say 10 minutes): if payment does not complete, a job adds the unit back to its bucket. Payment happens after reservation, so a buyer is never charged for something that turns out to be gone. Combined with the waiting room, the pod sees a steady, bounded rate of checkouts regardless of how many people are refreshing.
+
+### Moving a shop between pods
+
+Shops grow, and pods fill unevenly, so shops must move with no downtime. Shopify has written about doing this with Ghostferry, its open-source tool for copying data between MySQL instances:
+
+```state title="Moving a shop between pods"
+serving: Serving on pod 1
+copy: Copying {accent}
+cut: Cutover {warn}
+moved: Serving on pod 2 {ok}
+serving -> copy: start
+copy -> cut: binlog caught up
+cut -> moved: directory updated
+```
+
+1. **Copy and tail.** Copy the shop's rows from every table in batches (`WHERE shop_id = 42`), while also reading the source database's binary log and replaying any change to this shop's rows on the target. The shop keeps serving from pod 1 the whole time.
+2. **Cutover.** When replay is nearly real-time, briefly stop writes for this shop, replay the last events up to a final binlog position, and verify.
+3. **Switch.** Update the directory so the router sends the shop's requests to pod 2, resume writes, and later delete the stale rows from pod 1.
+
+Only the moving shop sees a pause, measured in seconds. Because every table is keyed by `shop_id`, "the shop's data" is a well-defined set of rows, which is what makes the move possible at all.
+
+### Isolation beyond the database
+
+Data isolation is enforced in several places, because a single missed filter is a breach: the ORM adds `shop_id` to every query from the request's context, tests fail on unscoped queries, caches and job payloads include the shop in their keys, and each pod's datastores are only reachable from code that has been told which pod it is serving. Shared resources need limits too: the edge caches storefront pages per shop and domain, job queues give each shop a fair share, and webhooks to slow apps are queued per app so one slow receiver does not delay deliveries to others.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A pod's primary database fails | That pod's shops are down | Failover to a replica; Shopify also describes moving whole pods to a recovery data centre; other pods unaffected |
+| One merchant's sale saturates its pod | Its neighbours slow down | Waiting room at the edge; move the merchant to a dedicated pod ahead of known events |
+| An app floods the API | Database load for that shop | Cost-based bucket per (shop, app); `429` with `Retry-After` |
+| A query forgets `shop_id` | Cross-tenant data leak | Scoping in the data layer, linting and tests; `shop_id`-leading keys make unscoped queries slow and visible |
+| Overselling during a drop | Angry buyers, refunds | Conditional decrements; reservations with expiry; payment after reservation |
+| A shop move stalls in cutover | That shop pauses writes | Time-limited cutover; abort and resume serving from the source |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Name the tenancy model and why: "Shared tables with `shop_id` leading every key, because millions of tenants rule out a database each." Then add walls of increasing strength: pods of isolated datastores behind shared stateless compute, routing by domain to exactly one pod, per-(shop, app) cost-based rate limits, and a waiting room for flash sales. Show you see the single hot row in a sneaker drop and fix it with conditional decrements over split stock. Interviewers listen for blast radius, how big tenants are handled, and how a shop moves between pods without downtime.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="500,000 buyers try to check out the same sneaker in one minute. Why doesn't adding app servers fix it?" options={["App servers cannot handle HTTPS", "Every reservation updates the same inventory row, so throughput is capped by that row's lock, not by servers", "The CDN blocks the extra servers", "MySQL limits the number of connections to 100"]} answer={1}>
+
+The bottleneck is a single row: each update holds its lock for a short time, and updates run one after another. More servers only queue more updates behind it. The fixes are admitting buyers at a sustainable rate and splitting the stock into several rows.
+
+</MCQ>
+
+<MCQ q="Why does every table's primary key start with shop_id?" options={["To make IDs globally unique", "So a shop's rows are clustered together, every lookup is scoped to one shop, and a shop can be moved by selecting its rows", "Because MySQL requires it", "To sort shops alphabetically"]} answer={1}>
+
+With InnoDB the primary key decides the physical order of rows, so a shop's data sits together. Every index lookup includes the shop, which helps isolation and performance, and the set of rows to copy when moving a shop is simply everything with that `shop_id`.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What is a pod, and what does it buy you?">
+
+A set of shops whose data lives on its own isolated datastores, while stateless app servers and workers are shared. Every request and job touches exactly one pod. A failure or overload in one pod affects only its shops, capacity grows by adding pods, and no work crosses between pods.
+
+</Question>
+
+<Question q="Why charge API clients by cost instead of by request count?">
+
+Requests vary enormously in what they cost the database. With a request count, an app making a few huge queries could overload a shop while staying under its limit, and an app making many tiny ones would be throttled unfairly. Cost-based budgets charge each request by its estimated work.
+
+</Question>
+
+<Question q="How do you avoid overselling 10,000 pairs?">
+
+Reserve with a conditional decrement that only succeeds while stock is at least one, and check the number of rows changed. Spread hot stock over several bucket rows to allow parallel updates, hold reservations with an expiry, and take payment only after the reservation succeeds.
+
+</Question>
+
+<Question q="Describe how a shop moves to another pod without downtime.">
+
+Copy its rows in batches while tailing the source's binary log and replaying changes to its rows on the target. When the target is nearly caught up, pause the shop's writes briefly, replay to a final position, update the directory to point at the new pod, and resume. Stale rows on the old pod are deleted later.
+
+</Question>
+
+<Question q="Why choose shared tables over a database per tenant?">
+
+With millions of mostly tiny tenants, a database each would mean millions of schemas to migrate, back up and connect to, and most would sit idle. Shared tables with a tenant key are cheapest and easiest to operate; isolation comes from scoping every query and grouping tenants into pods.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Shared tables with the tenant ID leading every key: scoped lookups, clustered rows, movable tenants.
+- Pods: isolated datastores per group of tenants, shared stateless compute, one pod per request.
+- Route by domain to shop to pod; keep the directory small and cached.
+- Rate-limit per (tenant, client) by cost, not request count.
+- Flash sales: waiting room, conditional decrements, stock split over rows, reservations with expiry.
+- Rebalance by copying, tailing the binlog and a short cutover; give whales their own pods.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Shopify: A Pods Architecture To Allow Shopify To Scale](https://shopify.engineering/a-pods-architecture-to-allow-shopify-to-scale): isolated datastores, shared compute and request routing.
+- [Shopify: Shard balancing, moving shops with zero downtime](https://shopify.engineering/mysql-database-shard-balancing-terabyte-scale): batch copy, binlog tailing and cutover.
+- [Ghostferry](https://github.com/Shopify/ghostferry): the open-source tool behind those moves.
+- [Shopify API rate limits](https://shopify.dev/docs/api/usage/rate-limits): calculated query costs and leaky buckets in a real API.
+- [Azure: Architect multitenant solutions](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/overview): tenancy models and noisy neighbours, compared in depth.
+
+</Reading>

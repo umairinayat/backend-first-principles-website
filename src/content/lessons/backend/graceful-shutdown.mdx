@@ -1,0 +1,533 @@
+---
+title: "Graceful"
+subtitle: "Shutdown"
+navTitle: "Graceful Shutdown"
+kind: chapter
+number: 19
+module: production-readiness
+summary: "In which a payment is caught in the middle of a deployment, and we learn how operating systems ask processes to stop, who sends which signal and how long they wait, how a server drains its connections, exactly what Kubernetes does when it deletes a pod, and how to clean up in the right order, with correct shutdown code in Node.js, Python and Go."
+epigraph:
+  quote: "Teach your backend good manners: don’t slam the door on the way out."
+  cite: "from this chapter"
+legacyId: 19
+---
+
+<Outcomes>
+
+- Explain how operating systems ask a process to stop, and the difference between SIGTERM, SIGINT and SIGKILL.
+- Say which signal Kubernetes, Docker, systemd and PM2 send, and how long each waits before SIGKILL.
+- Drain an HTTP server: fail readiness, stop accepting, finish in-flight requests, then exit.
+- Walk through what Kubernetes does when it deletes a pod, second by second, and where preStop hooks fit.
+- Write correct shutdown code in Node.js, Python and Go, releasing resources in reverse order.
+- Avoid the classic traps: a shell as PID 1, a drain longer than the grace period, and keep-alive connections that never close.
+
+</Outcomes>
+
+## A Payment in the Middle of a Deploy
+
+Imagine your server is processing a **critical payment**, and at that very moment it has to restart because someone pushed a **deployment** to production. **Zero-downtime deployment** keeps the old server running until the new one is ready, but sooner or later the **old server must stop**, and traffic moves to the new one.
+
+That is the critical moment. What happens to a purchase that is halfway through, on **Amazon** or **Flipkart**? Is the payment **lost**? Is the customer **charged twice** because of a race condition? This isn’t a new problem, and its solution has a name: **graceful shutdown**. Stop the server **gracefully**, not **abruptly**.
+
+## Good Manners
+
+Think of it as teaching your backend **good manners**. When it is time to leave, don’t **slam the door**. **Politely finish** the work in progress, wrap up conversations, **say goodbye to your guests**, **tidy up**, and then close the door. If you were hosting guests at nine in the evening, you wouldn’t shove them out and slam the door. The rewards are a better **user experience**, and no **corrupted data**, **double charges**, **lost transactions** or refunds to process.
+
+And this isn’t a rare event. Every deploy, every scale-down, every node upgrade and every crash-and-restart stops a process. A team that deploys ten times a day stops its servers hundreds of times a month.
+
+## The Life of a Process
+
+Every application runs as a **process** in the operating system, and like a living thing, a process has a **life cycle**: it is **born** (starts), **lives** (runs), and **dies** (is terminated). When the operating system decides your app must stop, it doesn’t just pull the plug. It follows an established **protocol**, a little conversation: "It’s time for you to stop." "Give me a few seconds, and I will." That conversation happens through **signals**.
+
+## Unix Signals
+
+Signals are a core concept of **Unix** systems: **Linux** (Ubuntu, Arch and the rest) and **macOS**, which descends from Unix. Servers almost always run Linux; Windows appears only in special cases such as Windows Server. Signals are a form of **IPC (inter-process communication)**: an agreed way for processes to talk.
+
+Your application **registers handlers**: code waiting in the background for specific signals. It is like telling the operating system, "when you want me to stop, send me this signal, and I will handle it properly." If you register nothing, each signal has a **default action**; for SIGTERM and SIGINT, the default is to terminate immediately, with no cleanup.
+
+## SIGTERM, SIGINT and SIGKILL
+
+### SIGTERM: the polite request
+
+A gentle tap on the shoulder: "Excuse me, could you please finish up and leave?" The app gets a **window** of a few seconds to **finish its current requests** (ten of them, or six hundred in a busy app), **clean up**, and **exit**. It is what orchestrators and service managers send: **Kubernetes**, **Docker**, **systemd**.
+
+### SIGINT: the interrupt
+
+Its famous use is **Ctrl+C** in a terminal. Run a Go backend locally and press Ctrl+C, and it logs "signal received: interrupt," followed by its graceful-shutdown messages. SIGINT is mostly used by **developers**, a **user-initiated** shutdown, though some tools send it too: **PM2**, the Node.js process manager, stops apps with SIGINT by default. **Handle it exactly like SIGTERM.** Whether a developer presses Ctrl+C locally, PM2 sends SIGINT on an EC2 instance, or Kubernetes sends SIGTERM to a pod, the **intention** is the same: shut down cleanly.
+
+### SIGKILL: the nuclear option
+
+SIGKILL **kills the process instantly**. It **cannot be caught or ignored**: you can’t register a handler for it, and the process gets no chance to clean up. It is like **pulling the power cord** instead of clicking "Shut down." And that is exactly why graceful shutdown matters: if you don’t respond to the polite signals in time, you receive SIGKILL.
+
+| Signal | Sent by | Can you catch it? | Meaning |
+| --- | --- | --- | --- |
+| SIGTERM | Kubernetes, Docker, systemd, Heroku, deploy tools | Yes | Please finish and leave |
+| SIGINT | A developer pressing Ctrl+C; PM2 | Yes | User-initiated stop: treat like SIGTERM |
+| SIGKILL | The system, forcefully | **No** | Stop now |
+
+### Who sends what, and how long they wait
+
+Every platform follows the same pattern: a polite signal, a **grace period**, then SIGKILL. What differs is the signal and the length of the wait, and the defaults are worth knowing by heart:
+
+| Who stops your process | Polite signal | Waits this long before SIGKILL |
+| --- | --- | --- |
+| Kubernetes | SIGTERM | `terminationGracePeriodSeconds`: **30 s** by default |
+| `docker stop` | SIGTERM (or the image’s `STOPSIGNAL`) | **10 s** by default (change it with `--time`) |
+| systemd | SIGTERM | `TimeoutStopSec`: **90 s** by default |
+| PM2 | **SIGINT** | `kill_timeout`: **1.6 s** by default, so raise it |
+| Heroku | SIGTERM | **30 s** |
+
+## Step One: Draining Connections
+
+**In-flight requests** are the ones your server is already handling when the shutdown begins: ten, hundreds or thousands of them. Think of a **restaurant** closing at 11 p.m. It doesn’t switch off the lights and throw everyone out. First, it tells the door to **stop letting new customers in**. Then it tells the diners, "We’re closing; you have fifteen or twenty minutes." They finish, **pay**, tip, and leave.
+
+A backend does the same when it receives SIGTERM or SIGINT:
+
+1. **Stop accepting new connections and requests.** New work would only make things messier.
+2. **Let the in-flight requests finish.**
+3. **Close.**
+
+In practice "stop accepting" has two halves: first tell the **load balancer** to stop sending traffic (by failing the **readiness** check), and only then close the **listening socket**. Here is one server doing it while a payment is in flight:
+
+```sequence title="Draining one server: stop new work, finish old work, then close"
+O: Orchestrator [container] (Kubernetes, systemd)
+L: Load balancer [lb]
+S: Your server [server]
+D: Postgres [db]
+L -> S: POST /payments
+note over S: Payment in progress
+O -> S: SIGTERM {warn}
+note over S: 1. Fail readiness
+L -> S: GET /readyz
+S --> L: 503 Service Unavailable {warn}
+note over L: Stops routing new requests here
+note over S: 2. Close the listener
+S -> D: COMMIT
+D --> S: COMMIT ok
+S --> L: 201 Created {ok}
+note over S: 3. Close the pool, flush logs
+S -> D: close connections
+note over S: 4. exit 0 {ok}
+```
+
+The payment that was already running **finished**: committed in the database, and answered with a 201. Nothing new arrived after the load balancer saw the 503. Only then did the server close its connections and exit.
+
+The details depend on the kind of server. An **HTTP server** stops accepting new requests and lets current ones complete; with HTTP keep-alive, it also **closes idle connections** and tells busy ones to close after their current response (`Connection: close`), or clients would keep sending requests down a connection that is about to disappear. A **database** finishes its queries and transactions, refuses new ones, and then closes its connections. A **WebSocket server** **notifies its clients** that it is closing, then closes the sockets, never abruptly.
+
+## Choosing a Timeout
+
+You can’t wait forever. Production systems set a **hard limit**, commonly **30 seconds** (sometimes 60). With no new requests coming in, 30 seconds is usually plenty. If some blocking operation runs past it, the process is **forcefully stopped**: that is the backup plan.
+
+It is a trade-off. **Too short**, and you interrupt legitimate work. **Too long**, and shutdowns are sluggish, **deployments slow down**, and the system responds less quickly. Choose based on your app’s **typical request duration**: 30 seconds for an ordinary backend; think harder for **WebSockets** and more complex architectures.
+
+Set **two** numbers, and keep them in the right order: your app’s own **drain deadline** must be **shorter** than the platform’s **grace period**. If Kubernetes waits 30 seconds, give your drain 25, so that if requests are still running at the deadline, **your code** decides what to log and abort, rather than SIGKILL deciding for you.
+
+Draining also has to cooperate with the rest of the system: **load balancers** must stop sending traffic, **health checks** must start failing, and **service discovery**, the mechanism deployed components use to find each other (backend, database, Elasticsearch…), must deregister the instance.
+
+## Step Two: Cleaning Up
+
+Before you leave the office, you tidy your desk: the coffee cup goes to the sink, the cables are put away. A process has its own mess: **file handles**, **network connections**, **database connections**, **temporary files**, **caches** and other resources it acquired while running.
+
+- **File handles**: to use the filesystem, you ask the operating system, which gives your process a **handle**. Unreleased handles keep using memory until, eventually, you run out.
+- **Network connections**: every request passes through the **operating system**, which drives the network card. Operating systems **limit** how many handles and connections a process may hold, so leaking them leads to exhaustion and slowdowns.
+- **Database connections**: before closing, every in-progress **transaction must be committed or rolled back explicitly**. Otherwise it may be left **inconsistent**, leading to **deadlocks** or **corrupted data**. (If the process dies anyway, Postgres rolls back its open transactions when the connection drops, so committed data stays safe; the risk is work spread over several transactions, or several systems, that stops halfway.)
+- **Buffered telemetry**: logs, metrics and traces are often sent in **batches**. Flush them before exiting (OpenTelemetry SDKs have a `shutdown` call for this), or the last, most interesting seconds before a crash never reach your dashboards.
+
+And one rule: **release resources in the reverse order you acquired them.** If you connected to Redis and then to the database, close the database first, then Redis. That way you never tear down something that a later resource still **depends on**.
+
+```stack title="Acquire top to bottom, release bottom to top" flow="Start up|Shut down"
+1 | Config and logger | loaded first, flushed and closed last
+2 | Redis client | cache and sessions
+3 | Database pool | needs the config
+4 | Job workers | need the pool and Redis
+5 | HTTP server | needs everything above {accent}
+```
+
+## Watching It Happen
+
+Here is the shape of the Go code (you don’t need to understand it, just follow the story):
+
+1. **Register a handler**, through a Go **context**, that waits for the **interrupt** and **terminate** signals.
+2. When one arrives, call the **graceful-shutdown function**, which **shuts down the HTTP server** (frameworks provide a method that stops accepting connections, finishes the current ones and cleans up); **closes the database** (stop new queries, finish current ones, then close each pooled TCP connection); and **shuts down the background-job server**, which uses Redis and closes its own connections.
+
+In the terminal, the server starts: "connected to database," "starting background job server," "starting server." I press **Ctrl+C**, and in about **a second** (there are no in-flight requests locally) we see: "database connection closed"; then the job library, **Asynq**: "starting graceful shutdown," "waiting for all workers to finish," "all workers have finished," "exiting"; and finally, "server exited properly." That is the **process life cycle** (start, run, stop), and the stop is our graceful shutdown.
+
+You don’t need to memorise any of this code. Nearly every framework, in Node.js, Go, Rust or Python, provides a ready-made snippet. What matters is understanding **what happens, and why**.
+
+<Ornament />
+
+## Graceful Shutdown in Kubernetes
+
+Most backends today stop because Kubernetes told them to, so it is worth knowing exactly what happens when a pod is deleted, during a rolling update or a scale-down:
+
+1. The API server marks the pod **Terminating**. The **grace period** clock (`terminationGracePeriodSeconds`, 30 s by default) starts **now**.
+2. Two things then happen **at the same time**, independently of each other:
+   - The pod is removed from the Service’s **ready endpoints**, and every **kube-proxy**, **ingress controller** and **cloud load balancer** updates its routing. That takes a moment to propagate: often a second or two, sometimes more.
+   - The **kubelet** on the node runs the container’s **preStop hook**, if there is one, and when it finishes, sends **SIGTERM** to the main process (PID 1) of each container.
+3. Your app **fails readiness**, **stops accepting**, **drains** in-flight requests, **closes** its resources, and **exits**.
+4. If a container is still running when the grace period ends, the kubelet sends **SIGKILL**. The grace period **includes** the time spent in the preStop hook.
+
+```timeline title="Kubernetes deletes a pod: the default 30-second budget" unit="s"
+API server | 0-0.5 send "Terminating"
+Endpoints, load balancers | 0.5-4 wait "stop routing"
+preStop hook | 0.5-5 idle "sleep 5"
+Your app (graceful) | 5-13 io "drain in-flight", 13-14.5 cpu "close", 14.5-15 ok "exit 0"
+Your app (ignores SIGTERM) | 5-30 idle "keeps running", 30-35 err "SIGKILL"
+mark 5 "SIGTERM" {warn}
+mark 30 "30 s" {err}
+```
+
+Look at the second step closely, because it hides a **race**. Nothing makes the load balancers finish updating **before** SIGTERM arrives. If your app closes its listening socket the instant it gets SIGTERM, a load balancer that hasn’t caught up yet sends it a few more requests, which get "connection refused", and your users see a handful of **502s on every deploy**. The fix is to **wait a few seconds first**: a **preStop hook** that sleeps, or a short delay in your own code after SIGTERM, before you close the listener.
+
+Failing **readiness** is still worth doing, even though Kubernetes already takes a terminating pod out of its Service endpoints whatever your probe says. Anything that learns about your instance only from **health checks** (a cloud load balancer, a service mesh, a platform outside Kubernetes) needs it, and it costs one line.
+
+```yaml title="deployment.yaml (excerpt)"
+spec:
+  template:
+    spec:
+      terminationGracePeriodSeconds: 30        # the default, written down on purpose
+      containers:
+        - name: api
+          image: registry.example.com/api:2026.12.3
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5                     # Kubernetes 1.30+; on older clusters: exec: { command: ["sleep", "5"] }
+```
+
+With these numbers your app gets SIGTERM at about 5 seconds, so it has roughly **25 seconds** to drain before SIGKILL at 30. That is where the 25-second drain deadline in the code below comes from. (The `exec` form of the hook needs a `sleep` binary in the image, which minimal "distroless" images don’t have; the built-in `sleep` action doesn’t.)
+
+<MCQ q="A pod has `terminationGracePeriodSeconds: 30` and a preStop hook that sleeps 10 seconds. How long does the app have after SIGTERM before SIGKILL?" options={["30 seconds: the grace period starts at SIGTERM", "About 20 seconds: the grace period includes the preStop hook", "40 seconds: the hook time is added to the grace period", "10 seconds"]} answer={1}>
+
+The grace period starts when the pod is marked Terminating, and the preStop hook runs inside it. SIGTERM arrives only after the hook finishes, at about 10 seconds, leaving about 20. Keep your drain deadline below that.
+
+</MCQ>
+
+## The Code in Three Languages
+
+Here is the same recipe in three stacks. On SIGTERM or SIGINT: **fail readiness**, optionally **wait** a few seconds for load balancers (set `DRAIN_DELAY` when nothing like a preStop hook does it for you), **stop accepting and drain** with a deadline, **release resources in reverse order**, and **exit**.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js (Node.js 22, Express 5)"
+import express from 'express';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { pool } from './db.js';        // a pg Pool, created after Redis
+import { redis } from './redis.js';    // an ioredis client, created first
+
+const DRAIN_DELAY_MS = Number(process.env.DRAIN_DELAY_MS ?? 0);  // e.g. 5000 without a preStop hook
+const DEADLINE_MS = 25_000;                                       // stays under the 30 s grace period
+
+const app = express();
+let shuttingDown = false;
+
+app.use((req, res, next) => {
+  if (shuttingDown) res.set('Connection', 'close');  // don't keep this socket alive afterwards
+  next();
+});
+app.get('/livez', (req, res) => res.sendStatus(200));
+app.get('/readyz', (req, res) => res.sendStatus(shuttingDown ? 503 : 200));
+// ...your routes
+
+const server = app.listen(3000, () => console.log('listening on :3000'));
+
+async function shutdown(signal) {
+  if (shuttingDown) return;                  // a second signal must not start a second shutdown
+  shuttingDown = true;                       // 1. readiness now fails
+  console.log(`${signal} received, shutting down`);
+  setTimeout(() => {                         // the safety net
+    console.error('drain deadline passed, exiting anyway');
+    process.exit(1);
+  }, DEADLINE_MS).unref();                   // unref: this timer alone won't keep the process alive
+
+  await sleep(DRAIN_DELAY_MS);               // 2. let load balancers notice
+  await new Promise((resolve) => server.close(resolve));  // 3. stop accepting, wait for in-flight requests
+  await pool.end();                          // 4. release in reverse order: the pool first...
+  await redis.quit();                        //    ...then Redis
+  console.log('clean shutdown');
+  process.exit(0);
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+```
+
+`server.close()` stops accepting connections and calls back once every open connection has closed. Since Node.js 19 it also closes **idle** keep-alive connections straight away; the `Connection: close` header makes busy ones close after their current response.
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI)"
+import os
+from contextlib import asynccontextmanager
+
+import asyncpg
+import redis.asyncio as redis
+from fastapi import FastAPI
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.redis = redis.from_url(os.environ["REDIS_URL"])                 # acquired first
+    app.state.db = await asyncpg.create_pool(os.environ["DATABASE_URL"])      # acquired second
+    yield                                                                    # serving requests
+    # Uvicorn has stopped accepting and finished in-flight requests by now.
+    await app.state.db.close()                                               # released in reverse order
+    await app.state.redis.aclose()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/livez")
+async def livez():
+    return {"status": "ok"}
+```
+
+```sh title="Run it with a drain deadline"
+uvicorn main:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 25
+```
+
+Here the server does the signal handling for you. On SIGTERM or SIGINT, Uvicorn stops accepting new connections, closes idle keep-alive connections, waits for in-flight requests (up to the 25 seconds you allowed), and then runs the code after `yield`. Because it closes its listener straight away, there is no window to fail a readiness check, so on Kubernetes rely on a **preStop sleep** to cover the load-balancer race.
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (Go 1.22+)"
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func main() {
+	// Open Redis, then the database pool, then start job workers: in that order.
+
+	var shuttingDown atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if shuttingDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	// ...your routes
+
+	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+
+	// ctx is cancelled by the first SIGINT or SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("server failed", "err", err)
+			os.Exit(1)
+		}
+	}()
+	slog.Info("listening", "addr", srv.Addr)
+
+	<-ctx.Done()
+	stop() // from now on, a second Ctrl+C kills the process immediately
+	slog.Info("shutdown signal received")
+	shuttingDown.Store(true) // 1. readiness fails
+
+	delay, _ := time.ParseDuration(os.Getenv("DRAIN_DELAY")) // e.g. "5s"; unset means 0
+	time.Sleep(delay)                                         // 2. let load balancers notice
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	// 3. Close the listener, close idle connections, wait for active requests to finish.
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Error("requests still running at the deadline", "err", err)
+	}
+	// 4. Release in reverse order: stop job workers, close the pool, close Redis.
+	slog.Info("server exited properly")
+}
+```
+
+`srv.Shutdown` closes the listeners, closes idle connections, and waits for active ones until the context’s deadline. It does **not** wait for **hijacked** connections such as WebSockets; register a function with `srv.RegisterOnShutdown` to tell those to close.
+
+</Tab>
+</Tabs>
+
+And here is the Go version stopped with Ctrl+C:
+
+```text frame="terminal" title="go run .  then Ctrl+C"
+$ go run .
+2026/12/12 09:41:07 INFO listening addr=:8080
+^C2026/12/12 09:41:12 INFO shutdown signal received
+2026/12/12 09:41:12 INFO server exited properly
+```
+
+<Callout kind="warning" title="Is your app even receiving the signal?">
+
+Orchestrators send SIGTERM to the container’s **PID 1**. Two common mistakes mean your carefully written handler never runs, and your app is SIGKILLed at the end of every grace period:
+
+- **A shell in the way.** In a Dockerfile, `CMD node server.js` (the *shell form*) runs your app under `/bin/sh -c`; the shell can end up as PID 1 and does not pass SIGTERM on. Use the *exec form*: `CMD ["node", "server.js"]`. The same goes for wrapper scripts: end them with `exec node server.js`.
+- **PID 1 is special.** The Linux kernel does not apply a signal’s default action to PID 1. If your app is PID 1 and registers **no** handler for SIGTERM, SIGTERM does nothing at all. Register a handler, or run a tiny init process such as `tini` (or `docker run --init`) as PID 1, which forwards signals to your app.
+
+A quick test: `docker stop` your container and time it. If it always takes exactly 10 seconds, the signal is not getting through.
+
+</Callout>
+
+<MCQ q="A Node.js app runs as PID 1 in its container and registers no SIGTERM handler. Kubernetes deletes the pod. What happens?" options={["Node exits immediately, the default action for SIGTERM", "Node drains its requests and exits cleanly", "Nothing happens on SIGTERM; the app is SIGKILLed when the 30-second grace period ends", "Kubernetes restarts the container instead"]} answer={2}>
+
+The kernel skips default signal actions for PID 1, so an unhandled SIGTERM is simply ignored. Every deploy then waits the full grace period and ends with SIGKILL, cutting off whatever was in flight.
+
+</MCQ>
+
+## Long-Lived Work: Jobs, Streams and WebSockets
+
+Not everything in flight is a short HTTP request.
+
+- **Background workers** should **stop pulling new jobs**, let current jobs finish within the deadline, and put back (or let time out) the ones that can’t. Asynq’s "waiting for all workers to finish" in the demo above is exactly this. Since a job can still be killed halfway, make jobs **idempotent**, so running one twice is harmless; the [task queues chapter](/backend/task-queues/) covers how.
+- **WebSockets and server-sent events** never "finish" on their own. Tell clients you are leaving: WebSocket servers send a close frame with status code **1001 (Going Away)**, then close. Clients should reconnect to another instance, **with jitter**, so that thousands of them don’t reconnect in the same second (the same idea as retries in the [error-handling chapter](/backend/error-handling/)).
+- **Long uploads and exports** that can take minutes don’t fit in a 30-second window. Either make them resumable, or move them to a background job, or raise the grace period for that workload specifically.
+
+## Looking Back
+
+Graceful shutdown is a small amount of code that runs at the most dangerous moment in a process’s life. Write it once, test it with a real `kill -TERM` or `docker stop` while requests are running, and every deploy after that is a non-event.
+
+<KeyPoints title="Remember">
+
+- Handle **SIGTERM** and **SIGINT** identically; **SIGKILL** can’t be handled. Know your platform’s signal and grace period: Kubernetes 30 s, Docker 10 s, systemd 90 s, PM2 sends SIGINT and waits only 1.6 s.
+- **Drain**: fail readiness, wait for load balancers, stop accepting, finish in-flight work, close keep-alive connections, exit.
+- Keep your **drain deadline shorter than the grace period**, which in Kubernetes **includes** the preStop hook.
+- In Kubernetes, SIGTERM and endpoint removal happen **in parallel**: a short **preStop sleep** prevents 502s on every deploy.
+- **Clean up** connections (committing or rolling back), temporary files, caches and buffered telemetry, **in reverse order** of acquisition.
+- Make sure the signal **reaches** your app: exec-form `CMD`, no shell as PID 1, or an init such as `tini`.
+- Graceful shutdown prevents **lost or duplicated payments** and **corrupted data** during deployments.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Graceful shutdown | Stopping a process after finishing work and cleaning up. |
+| Signal | A message from the operating system to a process (IPC). |
+| SIGTERM / SIGINT | Polite requests to stop; can be handled. |
+| SIGKILL | Immediate termination; cannot be handled. |
+| PID 1 | The first process in a container; the kernel skips default signal actions for it. |
+| In-flight request | A request already being processed. |
+| Connection draining | Refusing new connections while finishing existing ones. |
+| Readiness check | A health check that tells load balancers whether to send traffic to an instance. |
+| preStop hook | A command or sleep Kubernetes runs in a container before sending it SIGTERM. |
+| Service discovery | How components find each other in a deployment. |
+| Grace period | How long a process may take to stop before being killed. |
+
+## Check Your Understanding
+
+<Quiz>
+
+<Question q="What can go wrong if a server stops abruptly during a payment?">
+
+The payment could be lost, or the customer charged twice; data could be corrupted.
+
+</Question>
+
+<Question q="Who sends SIGTERM, and who sends SIGINT? How should you handle each?">
+
+SIGTERM comes from Kubernetes, Docker, systemd and deploy tools; SIGINT from a developer pressing Ctrl+C, and from PM2 by default. Handle both the same way: shut down cleanly.
+
+</Question>
+
+<Question q="Why can’t you write a handler for SIGKILL, and why does that matter?">
+
+The operating system doesn’t allow it to be caught; the process dies instantly. If you don’t finish within the grace period after the polite signal, you lose the chance to clean up.
+
+</Question>
+
+<Question q="List the three steps of connection draining, using the restaurant analogy.">
+
+Stop letting new customers in (new connections); let diners finish (in-flight requests); close.
+
+</Question>
+
+<Question q="What are the risks of a drain timeout that is too short, or too long, and how should it relate to the platform’s grace period?">
+
+Too short interrupts legitimate work; too long makes shutdowns and deployments sluggish. It must be shorter than the grace period, so your code finishes or gives up before SIGKILL arrives.
+
+</Question>
+
+<Question q="Describe, in order, what Kubernetes does when it deletes a pod.">
+
+It marks the pod Terminating and starts the grace period. In parallel, it removes the pod from Service endpoints (load balancers update over the next moments) and runs the preStop hook, then sends SIGTERM. The app drains and exits; if it is still running when the grace period ends, it gets SIGKILL.
+
+</Question>
+
+<Question q="Why do many services sleep for a few seconds before closing their listener?">
+
+Because SIGTERM can arrive before load balancers have stopped routing to the pod. Closing immediately would refuse those last requests, causing 502s on every deploy.
+
+</Question>
+
+<Question q="Why must database transactions be committed or rolled back before closing?">
+
+Otherwise they may be left inconsistent, causing deadlocks or corrupted data.
+
+</Question>
+
+<Question q="In what order should you release resources, and why?">
+
+In reverse order of acquisition, so nothing is torn down while something else still depends on it.
+
+</Question>
+
+<Question q="Your container always takes exactly 10 seconds to stop with docker stop. What is the likely cause?">
+
+The app never receives or never handles SIGTERM, so Docker waits its 10-second default and sends SIGKILL. Typical causes: the shell form of CMD putting a shell at PID 1, or an app at PID 1 with no SIGTERM handler.
+
+</Question>
+
+<Question q="What does Go’s http.Server.Shutdown not do for you?">
+
+It doesn’t wait for hijacked connections such as WebSockets; use RegisterOnShutdown to notify them.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Kubernetes: Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination): the official step-by-step description.
+- [Kubernetes: Container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/): preStop and postStart.
+- [Go: http.Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown): exactly what it does, and doesn’t.
+- [Node.js: server.close()](https://nodejs.org/api/http.html#serverclosecallback): and its friends `closeIdleConnections` and `closeAllConnections`.
+- [FastAPI: Lifespan events](https://fastapi.tiangolo.com/advanced/events/): startup and shutdown code around `yield`.
+- [signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html): the Linux manual page for every signal and its default action.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Why | Deployments must not lose, duplicate or corrupt work. |
+| Signals | SIGTERM and SIGINT: handle identically. SIGKILL: unstoppable. |
+| Platforms | Kubernetes 30 s, Docker 10 s, systemd 90 s, PM2 SIGINT and 1.6 s; then SIGKILL. |
+| Draining | Fail readiness, wait, stop accepting, finish in-flight work, close keep-alives; drain deadline under the grace period. |
+| Kubernetes | Terminating → endpoints removed and preStop in parallel → SIGTERM → SIGKILL at the end of the grace period. |
+| Cleanup | Files, connections, transactions, temp files, caches, telemetry; reverse order. |
+| In practice | Framework helpers (`server.close`, Uvicorn, `Server.Shutdown`); exec-form CMD; test with a real SIGTERM. |

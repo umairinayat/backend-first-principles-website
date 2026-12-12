@@ -1,0 +1,544 @@
+---
+title: "Metrics and Logging Platform (Datadog / ELK)"
+kind: case
+number: 23
+level: medium
+module: cases-medium
+summary: "Collect metrics and logs from 50,000 hosts without slowing them down: size points and bytes, buffer through Kafka, compress time series, control cardinality, compute fleet percentiles with mergeable sketches, roll up for long retention, and alert without paging people for noise."
+---
+
+An observability platform is a write-heavy database with unusual readers. Millions of numbers arrive every second, almost none of them will ever be looked at individually, and yet when something breaks at 3 a.m. an engineer needs the right ones in under a second. Two kinds of data dominate. **Metrics** are small numbers on a regular beat (request counts, latencies, queue depths), cheap per point but enormous in count. **Logs** are text events, few per request but heavy in bytes. The design is mostly about making each one cheap to write, and about the handful of mathematical traps (percentiles, cardinality, averages of averages) that make dashboards lie.
+
+<Outcomes>
+
+- Size metric points, active series, log bytes and retention from the fleet size.
+- Ingest without ever blocking applications: agents, batching, Kafka and backpressure.
+- Explain why averaging percentiles is wrong, and compute fleet-wide percentiles with mergeable sketches or histograms.
+- Store time series compactly, roll them up for long retention, and keep cardinality under control.
+- Choose how to index logs, and design alerts that page for symptoms, not noise.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Ingest metrics (counters, gauges, histograms) with labels, and structured logs.
+- Dashboards and ad-hoc queries over metrics; search and filter over logs.
+- Alert rules on thresholds and on error budgets, routed to on-call.
+- Link a log line to its trace and to the metrics of the same service.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Never block or slow the application**, even when the platform is down.
+- Absorb bursts (a fleet-wide incident produces many more logs).
+- Recent data queryable within seconds; dashboards over hours in under a second.
+- Cheap long retention: raw data for days, summaries for a year.
+
+</div>
+</Columns>
+
+Out of scope: distributed tracing storage in depth, application performance profiling, and the dashboard UI. They reuse the same ingestion pipeline.
+
+## 2. Estimates
+
+Assumptions: **50,000 hosts**, each exposing **1,000 time series** reported every **10 seconds**; each host writes **25 log lines a second** of about **250 bytes**; logs compress about **10:1**. Gorilla-style time-series compression stores a point in about **1.37 bytes**, the average reported in Facebook's Gorilla paper.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Active series  50,000 hosts × 1,000 series                     = 50 M series
+Points         50 M series ÷ 10 s                              = 5 M points/s
+  raw          5 M × 16 bytes (8-byte time + 8-byte value)     = 80 MB/s
+  compressed   5 M × 1.37 bytes                                ≈ 6.9 MB/s ≈ 590 GB/day
+  15 days raw                                                  ≈ 8.9 TB
+Rollups        50 M series × 8,760 hourly points               ≈ 440 B points for a year
+Logs           50,000 hosts × 25 lines/s × 250 B               ≈ 310 MB/s ≈ 27 TB/day raw
+  compressed   ÷ 10                                            ≈ 2.7 TB/day
+  7 days hot (indexed) ≈ 19 TB;  90 days in object storage     ≈ 240 TB
+```
+
+Three conclusions:
+
+1. **Metrics are a count problem; logs are a bytes problem.** Five million tiny points a second need batching and compression to be cheap. Logs are fewer events but a hundred times the bytes, so what you index and how long you keep it is the cost lever.
+2. **Series, not points, drive memory.** Every active series needs an entry in the index and a chunk being filled in memory. Fifty million series is a lot; a single careless label can make it fifty billion (section 7).
+3. **Old data must shrink.** Keeping 10-second raw points for a year would be 365 days of 590 GB. Hourly rollups are a 360th of the points.
+
+## 3. API
+
+Agents on each host batch locally and push every few seconds. Here is a batch in the Prometheus text exposition format, uncompressed for readability (agents normally compress the body):
+
+```wire http label="POST https://ingest.metrics.internal/v1/metrics" dir="agent → ingest" title="One histogram, pushed by a host's agent"
+POST /v1/metrics HTTP/1.1  # Push a batch
+Host: ingest.metrics.internal  # Ingest gateway, behind a load balancer
+Authorization: Bearer ak_…  # Per-team key: quotas and cardinality limits
+Content-Type: text/plain; version=0.0.4  # Prometheus text exposition format
+Content-Length: 359  # ^
+  # Empty line: headers end
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{route="/cart",le="0.1"} 9620  # 9,620 requests took ≤ 100 ms
+http_request_duration_seconds_bucket{route="/cart",le="0.5"} 9981  # Buckets are cumulative
+http_request_duration_seconds_bucket{route="/cart",le="+Inf"} 10000  # Everything
+http_request_duration_seconds_sum{route="/cart"} 412.7  # Total seconds: the mean is sum ÷ count
+http_request_duration_seconds_count{route="/cart"} 10000  # Body: 359 bytes, each line ending in \n
+```
+
+The gateway answers `202 Accepted`: the batch is safely in Kafka, not yet queryable. Logs are shipped as structured JSON, one event per line, with the trace ID that links them to everything else:
+
+```wire label="One log event" title="Structured, with a trace ID to join on"
+{"ts":"2026-12-12T09:41:07.312Z","level":"error",  # When, how bad
+ "service":"checkout","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736",  # Who, and which request
+ "msg":"payment provider timeout","duration_ms":3012}  # What, with fields instead of prose
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/metrics` | Push a batch of points | `202` | `400` unparsable, `413` batch too large, `429` over quota |
+| `POST /v1/logs` | Push a batch of log events | `202` | `413`, `429` |
+| `GET /v1/query?expr=&start=&end=&step=` | Metric query over a time range | `200` | `400` bad expression, `422` too many series |
+| `GET /v1/logs/search?q=&from=&to=` | Search logs | `200` | `400`, `422` range too wide |
+| `POST /v1/alert-rules` | Create an alert rule | `201` | `400` |
+
+`429` is the platform protecting itself: a team that suddenly sends ten times its usual series is throttled before it can hurt everyone else.
+
+<Compare left="Push (agents send)" right="Pull (server scrapes)">
+<div>
+
+- Works through NAT, for short-lived jobs and serverless functions.
+- The agent controls batching and buffers to disk when the network fails.
+- The platform cannot easily tell "host is down" from "host is quiet".
+
+</div>
+<div>
+
+- The server knows exactly which targets exist and when one stops answering.
+- Each target just serves `/metrics`; no client configuration of where to send.
+- Needs network reach to every target. This is Prometheus's model.
+
+</div>
+</Compare>
+
+## 4. Data model
+
+**Metrics** are stored as an inverted index from labels to series IDs, plus compressed chunks of points per series:
+
+```text title="Time-series storage: an index of series, then compressed chunks"
+series 912 = http_requests_total{service="checkout", status="500", region="eu"}
+
+label index (inverted):
+  __name__ = http_requests_total   →  [17, 18, 912, 4410, …]
+  service  = checkout              →  [912, 913, 4410, …]
+  status   = 500                   →  [912, 7781, …]
+
+chunks for series 912 (one per 2 hours, append-only):
+  10:00–12:00   720 points   delta-of-delta timestamps + XOR-encoded values   ~1 KB
+```
+
+A query such as "5xx rate for checkout" intersects posting lists to find series, then reads only their chunks for the time range. Points arrive in time order per series, so chunks are append-only and compress well: timestamps that arrive every 10 seconds have a delta-of-delta of zero almost always, and consecutive values often share most of their bits.
+
+**Logs** go to a column store partitioned by day, ordered by the fields queries filter on:
+
+```sql title="logs.sql (ClickHouse-style)"
+CREATE TABLE logs (
+  ts        DateTime64(3),
+  service   LowCardinality(String),      -- few distinct values: dictionary-encoded
+  level     LowCardinality(String),
+  host      LowCardinality(String),
+  trace_id  String,
+  message   String,
+  attrs     Map(String, String)          -- the rest of the structured fields
+)
+ENGINE = MergeTree
+PARTITION BY toDate(ts)                  -- a day is dropped in one operation
+ORDER BY (service, level, ts)            -- "errors in checkout, last hour" reads a narrow range
+TTL toDateTime(ts) + INTERVAL 7 DAY;     -- hot retention; the archive lives in object storage
+```
+
+Ordering by `(service, level, ts)` fits how people search during an incident: one service, errors first, recent first. A day per partition makes retention a matter of dropping whole partitions rather than deleting rows.
+
+## 5. Architecture
+
+```arch title="Agents push to a gateway; Kafka decouples ingestion from storage"
+direction down
+h: Hosts + agents [server] (batch, buffer to disk)
+in: Ingest gateway × N [gateway] (auth, quotas)
+k: Kafka [stream] (partitioned by series)
+tsdb: Time-series DB [db] (recent raw points)
+logs: Log store [db] (7 days hot)
+roll: Rollup jobs [worker] (1 min, 1 h)
+s3: Object storage [storage] (archive)
+q: Query + alerting [service]
+h -> in {main}
+in -> k {main}
+k ~> tsdb
+k ~> logs
+tsdb -> roll
+roll -> s3
+logs ~> s3: age out
+q -> tsdb
+q -> logs
+```
+
+Kafka is the shock absorber. When a fleet-wide incident triples log volume, Kafka's backlog grows while consumers catch up, and nothing upstream notices. Partitioning metrics by series keeps each series' points in order for its consumer. If the platform is unreachable, agents buffer to local disk up to a limit and then drop the oldest data: losing telemetry is bad, but slowing the application is worse. Press Play for ingestion and an alert:
+
+<Viz kind="flow" spec={{"nodes":[["h","Hosts + agents",80,190,"client"],["in","Ingest gateway",270,190,"lb"],["k","Kafka",460,190,"queue"],["tsdb","Time-series DB",660,70,"db"],["idx","Log index",660,190,"db"],["s3","Cold storage",660,310,"db"],["al","Alert evaluator",460,330,"svc"],["pg","On-call pager",270,330,"ext"]],"scenarios":[{"name":"Ingest","steps":[["h","in","batched points + logs","Agents pre-aggregate locally and buffer to disk if the network fails."],["in","k","append","Kafka absorbs bursts and decouples consumers."],["k","tsdb","metrics consumer","","async"],["k","idx","log consumer","","async"],["idx","s3","age out after 7 days","","async"]]},{"name":"Alert","steps":[["al","tsdb","p99 latency over 5 min","Rules are evaluated every minute."],["tsdb","al","1.8 s > 1 s threshold","","err"],["al","pg","page on-call","Deduplicated and grouped to avoid alert storms.","ok"]]}]}} />
+
+### An alert, from rule to page
+
+```sequence title="Evaluate, wait out blips, then group and page"
+E: Evaluator [cron]
+T: TSDB [db]
+A: Alerts [service]
+P: Pager [external]
+loop every 30 s
+E -> T: p99, last 5 min
+T --> E: 1.8 s (limit 1 s) {warn}
+end
+note over E: 5 min over limit: firing
+E -> A: checkout p99 high
+A -> A: group, dedupe
+A -> P: page on-call {err}
+... the fix ships ...
+E -> A: resolved
+A -> P: resolved {ok}
+```
+
+The `for 5 minutes` condition keeps a single slow scrape from waking anyone. Grouping turns fifty alerts from fifty hosts of one service into one page.
+
+## 6. Percentiles that add up
+
+This is the trap at the centre of every metrics system. Each host can compute its own p99 latency, but **percentiles cannot be averaged or added**. The fleet's p99 is a property of all requests together, and a host with a slow tail dominates it in a way an average hides.
+
+The fix is to ship something **mergeable** instead of a percentile: a histogram (counts per bucket, as in the `wire` example above) or a sketch. Merging is just adding counts, so per-host summaries can be combined into per-service, per-region and per-hour summaries in any order, and a percentile is computed only at the end. The sketch below uses buckets whose boundaries grow by a constant factor, the idea behind DDSketch, so every quantile it returns is within a chosen relative error:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="sketch.mjs"
+// A mergeable quantile sketch with relative-error buckets (the DDSketch idea).
+// Bucket i holds values in (γ^(i-1), γ^i]; any quantile comes back within ±alpha.
+class Sketch {
+  constructor(alpha = 0.01) {
+    this.gamma = (1 + alpha) / (1 - alpha);
+    this.lnGamma = Math.log(this.gamma);
+    this.buckets = new Map();    // bucket index → count
+    this.count = 0;
+  }
+  add(x) {                       // x > 0, e.g. a latency in ms
+    const i = Math.ceil(Math.log(x) / this.lnGamma);
+    this.buckets.set(i, (this.buckets.get(i) ?? 0) + 1);
+    this.count++;
+  }
+  merge(other) {                 // merging is adding counts: exact, in any order
+    for (const [i, c] of other.buckets) this.buckets.set(i, (this.buckets.get(i) ?? 0) + c);
+    this.count += other.count;
+  }
+  quantile(q) {
+    const rank = q * (this.count - 1);
+    let seen = 0;
+    for (const i of [...this.buckets.keys()].sort((a, b) => a - b)) {
+      seen += this.buckets.get(i);
+      if (seen > rank) return (2 * this.gamma ** i) / (this.gamma + 1);
+    }
+  }
+}
+
+// Four hosts, 10,000 requests each, 10–60 ms; host 3 also has a slow tail (5% at 400–900 ms).
+const latency = (h, i) =>
+  h === 3 && i % 20 === 0 ? 400 + ((i * 31) % 500) : 10 + ((i * 7919 + h * 104729) % 5000) / 100;
+
+const all = [], perHost = [];
+for (let h = 0; h < 4; h++) {
+  const s = new Sketch(0.01);
+  for (let i = 0; i < 10_000; i++) { const v = latency(h, i); s.add(v); all.push(v); }
+  perHost.push(s);
+}
+all.sort((a, b) => a - b);
+const exact = all[Math.floor(0.99 * (all.length - 1))];
+const avgOfP99s = perHost.reduce((t, s) => t + s.quantile(0.99), 0) / perHost.length;
+const merged = new Sketch(0.01);
+for (const s of perHost) merged.merge(s);
+console.log('exact p99      ', exact.toFixed(1));                   // 480.0
+console.log('merged sketch  ', merged.quantile(0.99).toFixed(1));   // 478.3, within 1%
+console.log('average of p99s', avgOfP99s.toFixed(1));               // 238.0, wrong by half
+console.log('buckets kept   ', merged.buckets.size, 'for', merged.count, 'values');  // 115 for 40000
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="sketch.py"
+import math
+
+
+class Sketch:
+    """A mergeable quantile sketch with relative-error buckets (the DDSketch idea).
+    Bucket i holds values in (gamma**(i-1), gamma**i]; quantiles come back within +-alpha."""
+
+    def __init__(self, alpha=0.01):
+        self.gamma = (1 + alpha) / (1 - alpha)
+        self.ln_gamma = math.log(self.gamma)
+        self.buckets = {}            # bucket index -> count
+        self.count = 0
+
+    def add(self, x):                # x > 0, e.g. a latency in ms
+        i = math.ceil(math.log(x) / self.ln_gamma)
+        self.buckets[i] = self.buckets.get(i, 0) + 1
+        self.count += 1
+
+    def merge(self, other):          # merging is adding counts: exact, in any order
+        for i, c in other.buckets.items():
+            self.buckets[i] = self.buckets.get(i, 0) + c
+        self.count += other.count
+
+    def quantile(self, q):
+        rank = q * (self.count - 1)
+        seen = 0
+        for i in sorted(self.buckets):
+            seen += self.buckets[i]
+            if seen > rank:
+                return 2 * self.gamma ** i / (self.gamma + 1)
+
+
+def latency(h, i):
+    # Four hosts, 10-60 ms; host 3 also has a slow tail (5% at 400-900 ms).
+    if h == 3 and i % 20 == 0:
+        return 400 + (i * 31) % 500
+    return 10 + ((i * 7919 + h * 104729) % 5000) / 100
+
+
+all_values, per_host = [], []
+for h in range(4):
+    s = Sketch(0.01)
+    for i in range(10_000):
+        v = latency(h, i)
+        s.add(v)
+        all_values.append(v)
+    per_host.append(s)
+all_values.sort()
+exact = all_values[math.floor(0.99 * (len(all_values) - 1))]
+avg_of_p99s = sum(s.quantile(0.99) for s in per_host) / len(per_host)
+merged = Sketch(0.01)
+for s in per_host:
+    merged.merge(s)
+print("exact p99      ", f"{exact:.1f}")                   # 480.0
+print("merged sketch  ", f"{merged.quantile(0.99):.1f}")   # 478.3, within 1%
+print("average of p99s", f"{avg_of_p99s:.1f}")             # 238.0, wrong by half
+print("buckets kept   ", len(merged.buckets), "for", merged.count, "values")  # 115 for 40000
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="sketch.go"
+package metrics
+
+import (
+	"math"
+	"slices"
+)
+
+// Sketch is a mergeable quantile sketch with relative-error buckets (the DDSketch idea).
+// Bucket i holds values in (γ^(i-1), γ^i]; any quantile comes back within ±alpha.
+type Sketch struct {
+	gamma, lnGamma float64
+	buckets        map[int]int // bucket index → count
+	count          int
+}
+
+func NewSketch(alpha float64) *Sketch {
+	g := (1 + alpha) / (1 - alpha)
+	return &Sketch{gamma: g, lnGamma: math.Log(g), buckets: map[int]int{}}
+}
+
+// Add records x > 0, for example a latency in milliseconds.
+func (s *Sketch) Add(x float64) {
+	i := int(math.Ceil(math.Log(x) / s.lnGamma))
+	s.buckets[i]++
+	s.count++
+}
+
+// Merge adds another sketch's counts: exact, in any order.
+func (s *Sketch) Merge(o *Sketch) {
+	for i, c := range o.buckets {
+		s.buckets[i] += c
+	}
+	s.count += o.count
+}
+
+func (s *Sketch) Quantile(q float64) float64 {
+	keys := make([]int, 0, len(s.buckets))
+	for i := range s.buckets {
+		keys = append(keys, i)
+	}
+	slices.Sort(keys)
+	rank, seen := q*float64(s.count-1), 0
+	for _, i := range keys {
+		seen += s.buckets[i]
+		if float64(seen) > rank {
+			return 2 * math.Pow(s.gamma, float64(i)) / (s.gamma + 1)
+		}
+	}
+	return math.NaN() // empty sketch
+}
+```
+
+</Tab>
+</Tabs>
+
+With equal traffic on four hosts, three have a p99 of 59.7 ms and the fourth, with its slow tail, 772.9 ms. Their average is 238.0 ms. The true fleet p99 is 480.0 ms, and the merged sketch says 478.3 ms, within its 1% guarantee, using 115 counters for 40,000 values. A dashboard that averaged per-host p99s would have understated the tail by half.
+
+Fixed-bucket histograms (like the Prometheus example in section 3) are mergeable too and cheaper still, but their accuracy depends on where you put the bucket boundaries; relative-error sketches choose boundaries for you.
+
+### Rollups: keep what can be combined
+
+Long retention means summarising 10-second points into 1-minute and 1-hour points. The rule is the same as for percentiles: store **components that add up**, never derived values.
+
+| Keep in each rollup | Why |
+| --- | --- |
+| `count` and `sum` | The mean of any combination is total sum ÷ total count; an average of averages is wrong when counts differ |
+| `min` and `max` | Combine with `min` and `max` |
+| A histogram or sketch | Percentiles of any combination; a stored p99 cannot be combined |
+| For counters: the increase | Rates over any window, robust to counter resets on restart |
+
+## 7. Deep dives
+
+### Cardinality: the cost nobody sees coming
+
+Every distinct combination of label values is its own series. `http_requests_total` with 50 services × 40 routes × 8 status codes × 5 regions is 80,000 series: fine. Add a `user_id` label with a million users and the possible series count becomes 80 billion: every one needs an index entry and an in-memory chunk, and the platform falls over or the bill explodes. Defences:
+
+- **Rules:** labels must have bounded values. User IDs, request IDs and raw URLs belong in logs and traces, not metric labels.
+- **Limits:** cap series per metric and per team at ingest, answer `429`, and show teams their top series by count.
+- **Aggregation at the agent:** drop or rewrite high-cardinality labels before sending, for example `/users/123` → `/users/:id`.
+
+### Compression
+
+Gorilla-style encoding exploits regularity. Timestamps are stored as the difference between consecutive deltas, usually zero, which fits in one bit. Values are XORed with the previous value; slowly changing metrics share sign, exponent and most of the mantissa, so only the few differing bits are written. Logs compress with general-purpose codecs (zstd, LZ4) and compress better in a column store, where similar values sit next to each other.
+
+### How much to index logs
+
+<Compare left="Full-text index (Elasticsearch / OpenSearch)" right="Index labels only (Loki-style), or columns (ClickHouse-style)">
+<div>
+
+- Every word is searchable instantly.
+- The index can be as large as the data, and indexing costs CPU at ingest.
+- Great for unpredictable searches over a few days.
+
+</div>
+<div>
+
+- Index only a few labels (service, level); store compressed chunks in object storage and scan them, or rely on sorted columns.
+- Far cheaper to ingest and keep.
+- Searching for a rare word across all services scans more data.
+
+</div>
+</Compare>
+
+Most platforms combine them: index recent data richly, archive older data cheaply, and keep queries that need old data (audits) slower but possible. Volume itself is controllable: keep every error, sample debug and info logs, and drop health-check noise at the agent.
+
+### Alerting that people trust
+
+- **Alert on symptoms users feel** (error rate, latency, saturation of the thing users wait on), not on every cause (a single CPU spike).
+- **Require duration** (`for 5m`) and **group** related alerts, so one incident is one page.
+- **Alert on error-budget burn**: page when the service is consuming its monthly budget fast over both a short and a long window, as the Google SRE workbook describes; open a ticket when it burns slowly.
+- **Watch the watcher**: an always-firing "heartbeat" alert sent to an external service. If it stops arriving, the monitoring system itself is down, and someone is paged by a system that does not depend on it.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Platform unreachable | Telemetry delayed or lost | Agents buffer to disk, then drop oldest; never block the app |
+| Incident triples log volume | Ingest backlog | Kafka absorbs; scale consumers; sample info and debug logs |
+| A label with user IDs | Series count explodes | Ingest limits, `429`, label rewrite at the agent |
+| Dashboard averages p99s | Tail latency hidden | Store histograms or sketches; compute percentiles after merging |
+| Query over a year of raw data | Slow, expensive | Serve long ranges from rollups; limit series per query |
+| TSDB node lost | Recent points for some series missing | Replicate ingestion (two copies), or replay from Kafka |
+| Alert storm | On-call drowns | Grouping, inhibition, `for` durations, symptom-based alerts |
+| The monitoring system is down | Silent | Heartbeat alert to an independent service |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Size both halves separately: "5 million points a second is a count problem solved by batching and compression; 27 TB of logs a day is a bytes problem solved by indexing less and archiving." Put Kafka between agents and storage and say the application must never block on telemetry. Then show the two traps: you cannot average percentiles (ship mergeable histograms or sketches) and labels multiply series (control cardinality). Close with alerting on symptoms and error-budget burn, and with who monitors the monitoring.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Four hosts with equal traffic report p99 latencies of 60, 60, 60 and 773 ms. What is the p99 across all their requests?" options={["About 238 ms, the average of the four", "773 ms, the maximum", "It cannot be computed from these four numbers; merge their histograms or sketches instead", "60 ms, the median of the four"]} answer={2}>
+
+A percentile is a property of the whole distribution, and four summary numbers do not contain it. In the example above the true value was 480 ms: neither the average nor the maximum. Shipping mergeable histograms or sketches lets you combine hosts first and compute the percentile afterwards.
+
+</MCQ>
+
+<MCQ q="A developer adds user_id as a label on http_requests_total, for a service with a million users. What happens?" options={["Nothing: labels are free", "The number of series multiplies by up to a million, blowing up the index, memory and cost", "Queries get faster because they are more specific", "Only storage grows; memory is unaffected"]} answer={1}>
+
+Each distinct label combination is a separate series with its own index entry and in-memory chunk. A label with unbounded values multiplies the series count. Per-user detail belongs in logs and traces; metrics labels must have a small, bounded set of values.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the metric ingest rate and daily compressed storage for 50,000 hosts with 1,000 series every 10 seconds.">
+
+50,000 × 1,000 = 50 M series; ÷ 10 s = 5 M points per second. At about 1.37 bytes per point after Gorilla-style compression, that is about 6.9 MB/s, roughly 590 GB a day, or about 9 TB for 15 days of raw data.
+
+</Question>
+
+<Question q="Why do rollups store sum and count instead of the average?">
+
+Averages of averages are wrong whenever the groups have different counts. With sum and count, any combination of rollups gives the exact mean: total sum ÷ total count. The same logic is why percentiles are stored as histograms or sketches.
+
+</Question>
+
+<Question q="Why put Kafka between the ingest gateways and the storage systems?">
+
+It decouples them. Bursts build up as backlog instead of overloading the time-series database or log store; consumers can be restarted, scaled or replaced without losing data; and several consumers (metrics, logs, archive) read the same stream independently.
+
+</Question>
+
+<Question q="Why should an agent drop telemetry rather than block when the platform is unreachable?">
+
+Observability exists to protect the application. If logging calls block or memory fills with unsent data, an outage of the monitoring platform becomes an outage of the product. Agents buffer to disk up to a limit, then drop the oldest data.
+
+</Question>
+
+<Question q="What does a for: 5m clause on an alert rule do?">
+
+The condition must hold continuously for five minutes before the alert fires. A single slow scrape or brief blip resolves itself without paging anyone, at the cost of a few minutes' delay on real incidents.
+
+</Question>
+
+<Question q="How do you find out that the monitoring system itself is down?">
+
+Send an always-firing heartbeat alert to an independent external service. If the heartbeats stop arriving, that service pages on-call. A monitoring system cannot reliably report its own death.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Metrics: millions of tiny points, so batch, compress (about 1.37 bytes a point) and partition by series.
+- Logs: bytes dominate, so index less, sort by what people filter on, archive to object storage.
+- Never average percentiles: ship mergeable histograms or sketches and compute quantiles last.
+- Rollups keep sum, count, min, max and sketches, never derived values.
+- Cardinality is the hidden cost: bounded label values, limits at ingest.
+- Kafka absorbs bursts; agents never block the application.
+- Alert on symptoms and budget burn, group and delay, and monitor the monitor.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Pelkonen et al., Gorilla: A Fast, Scalable, In-Memory Time Series Database (VLDB 2015)](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf): delta-of-delta timestamps and XOR value compression.
+- [Masson, Rim and Lee, DDSketch: A Fast and Fully-Mergeable Quantile Sketch with Relative-Error Guarantees (VLDB 2019)](https://www.vldb.org/pvldb/vol12/p2195-masson.pdf): the sketch used in section 6.
+- [Prometheus: histograms and summaries](https://prometheus.io/docs/practices/histograms/): why summaries cannot be aggregated and histograms can.
+- [Google SRE Workbook: alerting on SLOs](https://sre.google/workbook/alerting-on-slos/): burn-rate alerts over multiple windows.
+
+</Reading>

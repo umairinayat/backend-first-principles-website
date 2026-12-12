@@ -1,0 +1,5 @@
+---
+interface Props { title?: string }
+const { title = 'Key points' } = Astro.props;
+---
+<aside class="keypoints"><div class="kp-title">{title}</div><slot /></aside>

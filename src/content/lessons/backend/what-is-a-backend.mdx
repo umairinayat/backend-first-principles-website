@@ -1,0 +1,680 @@
+---
+title: "What Is a Backend,"
+subtitle: "and Why Do We Need One?"
+navTitle: "What Is a Backend?"
+kind: chapter
+number: 2
+module: foundations
+summary: "In which I follow one request from a browser to a server on the other side of the internet (DNS, firewall, reverse proxy, process), show you where a frontend actually runs, and explain why the backend’s job can never simply be moved into the browser."
+epigraph:
+  quote: "Strip the backend down to a single word, and that word is data."
+  cite: "from this chapter"
+legacyId: 2
+---
+
+<Outcomes>
+
+- Define a backend as a program listening on a port, and say which ports and protocols you will meet most.
+- Trace one request through DNS, a cloud firewall, a reverse proxy and finally your process on localhost.
+- Read a minimal Nginx reverse-proxy configuration and explain each line.
+- Explain why your application should listen on `127.0.0.1` when a proxy sits in front of it.
+- Describe what a backend does between a user’s tap and a notification on someone else’s phone.
+- Give six reasons backend logic cannot live in the browser.
+
+</Outcomes>
+
+## A First Definition
+
+Let’s picture it. In its traditional definition, a **backend** is a **computer that is listening for requests**: HTTP requests, WebSocket connections, gRPC calls, or any other kind. It listens through an **open port**, usually port **80** or port **443**, and that port is **reachable over the internet**. Clients and frontends connect to it to **send it data** or **receive data from it**, depending on the kind of request.
+
+We call it a **server** because it *serves* something. Sometimes that is **static files**: images, JavaScript files, HTML files. Sometimes it is **JSON**. And it does not only give: when a client sends something, the server **accepts that data** too.
+
+That is a fair definition of what a backend is and how it works. But a definition is not enough for me. I want you to have a **holistic view**, to actually *see* the components, physically, doing their work behind the scenes. So let’s walk through the whole flow together.
+
+## Going deeper: Protocols and Ports
+
+I named three protocols and two port numbers in that definition. Here they are, side by side.
+
+| Protocol | What it is good for | Shape of the conversation |
+| --- | --- | --- |
+| HTTP | Web pages, REST APIs, almost everything on the web | The client asks, the server answers, the exchange is over |
+| WebSocket | Chat, live dashboards, multiplayer games | One long-lived connection; either side can send at any time |
+| gRPC | Fast calls between services inside a company’s system | Structured, typed remote function calls over HTTP/2 |
+
+A **port** is a number that tells the machine *which program* should receive incoming traffic. One computer can run many servers at once; the port number is how the operating system knows which one a message is for. A few numbers come up again and again:
+
+| Port | Conventionally used for |
+| --- | --- |
+| 22 | SSH: logging in to a remote machine from a terminal |
+| 80 | HTTP: unencrypted web traffic |
+| 443 | HTTPS: encrypted web traffic |
+| 3000, 3001, 8080 | Common choices for application servers during development |
+| 5432 | PostgreSQL |
+| 6379 | Redis |
+
+On Linux, ports below 1024 are **privileged**: only root (or a program granted that specific capability) may listen on them. That is one practical reason you rarely see a Node.js or Python server bound to port 443 directly. A reverse proxy such as Nginx takes the public ports, and your application sits on a high port such as 3001 behind it, as you are about to see.
+
+## Following a Request Across the Internet
+
+I have a backend server deployed on **AWS**. It serves some sample data, a list of demo users, at a `/users` address on a subdomain of my own domain. Open it in the browser and you get the list back.
+
+Now let’s do it one more time, but this time with the browser’s **Network** tab open. I tick **Disable cache** so that we see a real round trip and the proper status code, and I refresh. There it is: a **request** that starts in the browser, reaches my server, and comes back as a **response**. We will dissect requests and responses properly in the [HTTP chapter](/backend/http/). For now, I want you to see the *route* that request travelled. Let’s trace it, stop by stop. (In the examples below I have replaced my real domain and IP address with the reserved documentation names `example.com` and `203.0.113.10`.)
+
+## Stop One: DNS
+
+The first thing you see in that request is the **domain name**, and in my case a **subdomain**. A browser cannot send anything to a name; it needs an address. So the first place we look is my **DNS** settings, where I have defined different types of **records**.
+
+DNS is a huge topic on its own, so I will give you only the basics here. To oversimplify: there are different kinds of records. An **A record** points a name to a particular **IP address**. A **CNAME record** points a name to **another domain name or subdomain**.
+
+Among my other domains and subdomains, there are two A records I want you to focus on. One of them is the backend demo subdomain, and it points to a particular IP address. You can ask DNS the same question your browser asks with `dig`:
+
+```text title="dig: ask DNS for the A record" frame="terminal"
+$ dig +noall +answer backend-demo.example.com
+backend-demo.example.com. 300	IN	A	203.0.113.10
+```
+
+Read it left to right: the **name**, the **TTL** in seconds (how long anyone may cache this answer), the class (`IN`, internet), the **record type** (`A`) and the **value**, an IPv4 address. So where does that IP address come from?
+
+## Going deeper: How a Name Becomes an Address
+
+When you type a name into your browser, here is roughly what happens before a single byte reaches my server:
+
+1. The browser checks its own **cache**: has it looked this name up recently?
+2. If not, it asks the **operating system**, which has its own cache.
+3. If still not found, the question goes to a **recursive resolver**, usually run by your internet provider or a public service such as 1.1.1.1 or 8.8.8.8.
+4. The resolver asks a **root server**, which points it to the servers for the **top-level domain** (`.com`, `.xyz`, `.pk` and so on).
+5. The top-level domain servers point it to the **authoritative name server** for the domain: the one holding the records I configured.
+6. The authoritative server answers with the A record’s IP address. Every cache along the way remembers it for a while.
+
+```sequence title="Resolving backend-demo.example.com when every cache is empty"
+C: Your laptop [browser]
+R: Resolver [dns] (ISP or 1.1.1.1)
+T: Root, .com [dns] (referrals)
+A: Name server [dns] (authoritative)
+note over C: Not in the browser or OS cache
+C -> R: A record?
+R -> T: ask a root server
+T --> R: try the .com servers
+R -> T: ask a .com server
+T --> R: try example.com's NS
+R -> A: A record?
+A --> R: 203.0.113.10, TTL 300 {ok}
+R --> C: 203.0.113.10 {ok}
+note over C,R: Both cache it for up to 300 s
+```
+
+Notice who does the legwork: your laptop asks **one** question and waits; the **resolver** walks the tree for it. In practice the resolver already has the root and `.com` referrals cached, so most lookups jump straight to the last step, and popular names are answered straight from its cache, in a few milliseconds.
+
+How long is "a while"? Each record carries a **TTL** (time to live), in seconds. That is why a DNS change can take minutes or hours to be seen everywhere. Here are the record types you will meet most often:
+
+| Record | Points a name to… |
+| --- | --- |
+| A | An IPv4 address, such as 203.0.113.10 |
+| AAAA | An IPv6 address |
+| CNAME | Another name (an alias) |
+| MX | The mail servers for the domain |
+| TXT | Free text, often used to prove you own the domain |
+| NS | The name servers that are authoritative for the domain |
+
+<Callout kind="tip" title="Before you move a server">
+
+Lower the record’s TTL (to 60 seconds, say) a day before you change its IP address. Caches that fetched the old record with a long TTL will have expired by then, so the switch takes effect within a minute instead of hours. Raise the TTL again once everything is stable.
+
+</Callout>
+
+## Stop Two: The Server in the Cloud
+
+That IP address belongs to an **EC2 instance**, a virtual machine I rented on AWS. Let me open the AWS console, go to EC2, then to Instances, and there is my deployed instance. Look at its **public IP address**: it is exactly the one we just saw in my DNS configuration.
+
+So the backend demo subdomain points to this IP, and through this IP our request reaches this instance. But not directly. Before it reaches the computer, it has to pass a guard.
+
+<Callout kind="production" title="In production">
+
+The public IP that AWS assigns to an instance automatically is **not permanent**: stop and start the instance and it gets a new one, and your DNS record now points at somebody else’s machine. Attach an **Elastic IP** (a static address you own until you release it), or put a load balancer in front and point DNS at that instead.
+
+</Callout>
+
+## Stop Three: The Firewall
+
+Before the request reaches the machine, it goes through a **firewall**, in this case AWS’s own native firewall. The firewall has to *allow* a request through, or it never arrives.
+
+On AWS, the firewall rules attached to an instance are called a **security group**. Using it, I decide which **ports** I want to be reachable from the internet. On this instance I have allowed three:
+
+- **The SSH port**, which I use to log in to the instance from my terminal so I can run commands on it.
+- **Port 80**, for HTTP traffic.
+- **Port 443**, for HTTPS traffic.
+
+This part is important. The browser looked up the name in DNS and got the instance’s IP; it sends the request to that IP; and before entering the computer, the request passes through this firewall. **If I had not allowed port 443 for HTTPS or port 80 for HTTP, AWS would block the request right here**, and it would never reach my server.
+
+## Going deeper: Firewall Rules Done Right
+
+A security group is a list of **inbound rules**: which protocol, which port, and from which addresses. Here is a sensible set for a small web server:
+
+| Type | Port | Allowed from | Why |
+| --- | --- | --- | --- |
+| SSH | 22 | Only my own IP address | So only I can log in |
+| HTTP | 80 | Anywhere (0.0.0.0/0) | So visitors can reach the site, and be redirected to HTTPS |
+| HTTPS | 443 | Anywhere (0.0.0.0/0) | Encrypted traffic from everyone |
+
+Notice what is *not* there. My Node.js server on port 3001 and my database are not open to the world. The principle is called **least privilege**: open only what must be open, to only those who must reach it. Every extra open port is another door an attacker can try.
+
+Two details are worth knowing. Security groups are **stateful**: you only write rules for traffic coming *in*, and the responses to allowed requests are let back out automatically. And a new security group allows **no inbound traffic at all** until you add a rule, which is why "I deployed it but the browser just spins" is so often a missing rule.
+
+## Stop Four: The Reverse Proxy
+
+Finally, the request reaches the computer itself. But it still does not go straight to my application. On this instance I run a **reverse proxy**: a server that **sits in front of other servers**, so that I can manage redirects and configuration from **one central place** instead of changing settings in every single server. The reverse proxy I use is **Nginx**.
+
+My Nginx configuration has a lot in it, but let me point you to the parts that matter. I use a tool called **Certbot** to obtain and install **TLS certificates** (people still say "SSL") automatically; you do not need to worry about that for this demo. Nginx **listens on port 80** and **redirects** those requests to **port 443**, so that every visitor ends up on HTTPS; Certbot manages that part.
+
+The part I configured myself says this: here is my domain name, written in a field called `server_name`, which is the backend demo subdomain. Whatever request arrives for this name (and DNS has already made sure it lands on this machine), **forward it to localhost on port 3001**. Port 3001 is where my **Node.js server** is running. That is the final redirection.
+
+## Going deeper: Inside the Reverse Proxy
+
+Here is a simplified version of the kind of configuration I am describing:
+
+```nginx title="/etc/nginx/sites-available/backend-demo (simplified)"
+server {
+    listen 80;
+    server_name backend-demo.example.com;
+    return 301 https://$host$request_uri;      # send everyone to HTTPS
+}
+
+server {
+    listen 443 ssl;
+    server_name backend-demo.example.com;      # which requests this block handles
+
+    ssl_certificate     /etc/letsencrypt/live/backend-demo.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/backend-demo.example.com/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;   # the three lines Certbot adds
+
+    location / {
+        proxy_pass http://127.0.0.1:3001;      # my Node.js server, on localhost
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+The `frontend-demo` site has an identical file, with its own `server_name` and `proxy_pass http://127.0.0.1:3000`. That is all it takes for one machine, one IP address and one port 443 to serve two different applications: Nginx reads the requested host name and picks the matching `server` block.
+
+The four `proxy_set_header` lines deserve a word. Without them, my Node.js server would see **every** request arriving from `127.0.0.1` (Nginx), over plain HTTP, with Nginx’s own idea of the host. The `X-Forwarded-*` headers pass on the real client address and the original scheme. Your framework uses them only if you tell it to trust the proxy: in Express that is `app.set('trust proxy', 'loopback')`, after which `req.ip` is the visitor’s address and `req.protocol` is `https`.
+
+Certbot gets those certificates from **Let’s Encrypt**, a free certificate authority, and renews them before they expire. Forwarding traffic is only one of the reverse proxy’s jobs. It can also:
+
+- **Terminate TLS**: handle the encryption so the application behind it can speak plain HTTP on the private side.
+- **Route by name**: send different domains or paths to different applications on the same machine, as you will see in a moment.
+- **Balance load**: spread requests across several copies of an application.
+- **Serve static files and compress responses** quickly, without bothering the application.
+- **Limit abuse**: cap request sizes and request rates.
+
+## Stop Five: The Process Itself
+
+Let’s look at the processes on the machine. I manage them with **PM2**, so I run `pm2 list`, and there are two processes running: one for a **frontend** and one for the **backend**. The backend is a Node.js server. That is the final hop.
+
+If you want proof, I can ask the server directly from inside the machine with `curl localhost:3001/users`, and I get the very same response the browser got. From the instance’s point of view, my server is simply running on **localhost**. Nginx and the domain name are what route requests from the internet to that local server.
+
+You can also ask the operating system who is listening on which port. On a well-configured instance it looks like this:
+
+```text title="sudo ss -ltnp  (IPv6 lines trimmed; your PIDs will differ)" frame="terminal"
+$ sudo ss -ltnp
+State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port  Process
+LISTEN  0       511           0.0.0.0:80         0.0.0.0:*      users:(("nginx",pid=812,fd=6))
+LISTEN  0       511           0.0.0.0:443        0.0.0.0:*      users:(("nginx",pid=812,fd=7))
+LISTEN  0       128           0.0.0.0:22         0.0.0.0:*      users:(("sshd",pid=640,fd=3))
+LISTEN  0       511         127.0.0.1:3000       0.0.0.0:*      users:(("node",pid=1290,fd=21))
+LISTEN  0       511         127.0.0.1:3001       0.0.0.0:*      users:(("node",pid=1302,fd=19))
+```
+
+Look at the **Local Address** column. Nginx and SSH listen on `0.0.0.0`, every network interface, because the world must reach them. The two Node.js servers listen on `127.0.0.1` only, so the *only* way to reach them is from inside the machine, through Nginx. That is a second lock behind the firewall: if someone ever opens port 3001 in the security group by mistake, there is still nothing listening there for the internet to talk to. Whether you get this depends on one argument, and each ecosystem has a different default:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js (Express 5)"
+import express from 'express';
+
+const app = express();
+app.set('trust proxy', 'loopback');   // trust X-Forwarded-* only from Nginx on this machine
+
+app.get('/users', (req, res) => {
+  res.json([{ id: 1, name: 'Ayesha' }]);
+});
+
+// Without the host argument, Node listens on every interface (:: or 0.0.0.0).
+app.listen(3001, '127.0.0.1');
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI)"
+from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get("/users")
+async def list_users():
+    return [{"id": 1, "name": "Ayesha"}]
+
+# Uvicorn already defaults to --host 127.0.0.1, and trusts X-Forwarded-*
+# only from 127.0.0.1. Be explicit anyway:
+#   uvicorn main:app --host 127.0.0.1 --port 3001
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (net/http, Go 1.22+)"
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /users", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "name": "Ayesha"}})
+	})
+	// ":3001" would listen on every interface; this listens on loopback only.
+	log.Fatal(http.ListenAndServe("127.0.0.1:3001", mux))
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="note" title="Note — why use a process manager?">
+
+If you start a Node.js server by hand and close your terminal, the server stops. If it crashes at three in the morning, it stays down. A process manager such as **PM2** keeps your programs running in the background, restarts them when they crash, starts them again when the machine reboots, and collects their logs. On Linux, **systemd** can do the same job, and later in the book we will see containers handle it in yet another way.
+
+</Callout>
+
+## The Whole Journey
+
+Let me summarise the trip. The request starts in the **browser**. The browser first asks **DNS** where my subdomain lives and gets back the public IP of my **AWS** machine; DNS is a lookup on the side, not a hop the request passes through. Then the browser sends the request itself to that IP. It passes through the **firewall**, reaches the **EC2 instance**, enters **Nginx**, and Nginx finally forwards it to **localhost:3001**, my actual server. It goes through all those hops before it finally arrives, and the response travels back along the same path.
+
+```arch title="One request, five stops (and one lookup on the side)"
+direction down
+user: Browser [browser] (GET /users)
+dns: DNS [dns] (A record: 203.0.113.10)
+sg: AWS security group [firewall] (allows 22, 80, 443)
+group ec2 "EC2 instance 203.0.113.10" [server] {
+  nginx: Nginx [gateway] (TLS, then picks by server_name)
+  api: Node.js backend [server] (backend-demo → :3001)
+  web: Next.js frontend [server] (frontend-demo → :3000)
+}
+user -> dns: 1. look up
+user => sg: 2. HTTPS {main}
+sg -> nginx {main}
+nginx -> api {main}
+nginx -> web
+```
+
+And here is the part I find beautiful. When you develop on your own laptop, you open the browser, go to `localhost:3000/users`, and see the same response. On the AWS machine, calling localhost gives the same response too. The server code does not change at all. Everything between the user and that localhost (DNS, firewall, proxy) is what turns a program on one machine into a service on the internet.
+
+By now you should have a fair idea of what a request looks like and how it travels across the internet to reach a server.
+
+<Callout kind="try" title="Try it yourself">
+
+Trace a site you use every day from your own terminal:
+
+```sh
+dig +noall +answer api.github.com      # which IP addresses, and what TTL?
+curl -sI https://api.github.com/       # status line and response headers only
+```
+
+Then open your browser’s Network tab on the same site, tick **Disable cache**, and reload. The first row is the document; click it and find the remote address it connected to.
+
+</Callout>
+
+<Ornament />
+
+## Why Do We Need Backends at All?
+
+Now for the bigger question: *why* do we need these backends? Let me give you an example.
+
+Imagine you are scrolling through your Instagram feed and you come across a friend’s post. As usual, you like it. You tap the like button, and on the other side, your friend gets a notification that you liked their post. Between your tap and their notification, what exactly happened? That is where the backend comes in.
+
+1. You tap the like button, and the app **sends a request** to the server.
+2. The server **parses** that request and works out **who the user is**: it finds your name, your ID, whatever identifies you.
+3. It **persists** the action. The fact that you liked this post has to be saved somewhere, usually in a **database**.
+4. It then finds **whose post it was** and looks up that user’s ID.
+5. It **triggers an action** that sends a **notification** to that user.
+6. Your friend’s phone shows the notification.
+
+Here is a simplified version of that conversation, the kind any social app has to have. (I am not describing Instagram’s real internals, which are far bigger; the steps are what matter.)
+
+```sequence title="Between your tap and your friend’s notification"
+Y: You [mobile]
+A: API [server]
+D: Database [db]
+F: Your friend [mobile]
+Y -> A: POST /posts/88/likes
+note over A: Token says: user 42
+A -> D: save the like
+    INSERT INTO likes
+      (user_id, post_id)
+    VALUES (42, 88)
+D --> A: INSERT 0 1 {ok}
+A -> D: whose post?
+    SELECT author_id
+    FROM posts
+    WHERE id = 88
+D --> A: author_id = 77
+A --> Y: 201 Created {ok}
+A ~> F: push notification
+    "Ayesha liked your post"
+```
+
+Two details are more realistic than they look. The server answers you **before** the notification goes out: sending it is slow and can fail, so it is usually handed to a background job (we build those in the [task queues](/backend/task-queues/) chapter). And the server never talks to your friend’s phone directly. It hands the message to **Apple’s** or **Google’s** push service (APNs or Firebase Cloud Messaging), which keeps a connection open to every phone.
+
+For all of that to happen, there has to be a server: a **centralised computer** that holds information about **all the users**. Think about it. Your app is customised to *you*: your profile, the people you follow, the actions you are allowed to take on your own account. Your friend’s app is customised to them, and they receive only the notifications meant for them. But somewhere, one system has to know about *everyone*: all the information and all the state. That is why it has to be centralised.
+
+## One Word: Data
+
+If I take everything we have seen so far and strip the backend’s responsibility down to a single word, that word is **data**. The need to **fetch** data, the need to **receive** data, the need to **persist** data somewhere, and every kind of action that deals with data. That is what a backend is for.
+
+## Then Why Not Do It All in the Frontend?
+
+Now, you might ask me: why not do all of this in the frontend? The user’s phone or laptop is also a computer. Why not connect to the database from there and do everything a server does? Everything would be distributed across millions of devices, so technically, shouldn’t that perform better?
+
+That is an excellent question. To answer it, we first have to see how frontends actually work behind the scenes.
+
+## Watching a Frontend Load
+
+Just like the backend demo, let’s trace a frontend from end to end. I have a **Next.js** application deployed on the **same EC2 instance**. I open the Network tab again and refresh.
+
+The very first thing the browser fetches is a **document**. Look at the response: it is an **HTML file**. After that main HTML file arrives, the browser fetches everything else it needs (the **JavaScript files**, the **images**, the **fonts**, the **CSS files**), each in its own separate request.
+
+Now let’s trace the route. In my DNS records there is an entry for the **frontend demo** subdomain, and it points to an IP address. Follow that IP and we land on the same EC2 instance, with the same public IP. As before, ports **443** and **80** must be allowed for HTTPS and HTTP traffic to get through. The request lands on the instance, and Nginx picks it up.
+
+The Nginx configuration looks almost the same as the backend’s, with the same Certbot settings. The difference is the name it listens for, the frontend demo subdomain, and where it sends the traffic: **localhost:3000** instead of 3001. So the request finally reaches my Next.js server, which **serves the files** (HTML, JavaScript, CSS) back across the network to the browser.
+
+Then the browser goes to work. It walks through all those resources and fetches them one by one. Once it has all the **CSS**, it **paints** the window: that is how we get the styles, the black background, the fonts, the button styles. Once it has all the **JavaScript**, it **hydrates** the page, attaching the **event listeners** to buttons and every other interactive element. Click a button now and it takes you to another page. That works only because the browser fetched the JavaScript and attached those listeners.
+
+So what do we notice? Whatever frontend logic you write, whatever JavaScript, is **fetched by the browser from the server and executed by the browser on the client’s machine**. The browser is the **runtime**.
+
+Compare that with the backend on the EC2 instance. There, we sent a request, the **server processed it**, and it sent us the **result**. The actual processing happened on the server. The frontend is **exactly the opposite**: the server sends us the *code*, and the *browser* runs it. Whatever logic runs, the browser runs it. That is the key difference I want you to notice.
+
+<Compare left="Backends ship results" right="Frontends ship code">
+<div>
+
+```sequence title="Backend: the server runs the logic"
+B: Browser [browser]
+S: Server [server]
+B -> S: GET /users
+note over S: Runs the logic, queries the DB
+S --> B: 200 OK + JSON {ok}
+note over B: Only displays the result
+```
+
+</div>
+<div>
+
+```sequence title="Frontend: the browser runs the logic"
+B: Browser [browser]
+S: Server [server]
+B -> S: GET /
+S --> B: HTML, CSS, JavaScript {ok}
+note over B: Runs the JavaScript, sandboxed
+```
+
+</div>
+</Compare>
+
+## Going deeper: How a Page Comes to Life
+
+Let me add a little more detail to what the browser was doing.
+
+- **Parse HTML** into the **DOM**, the tree of elements on the page.
+- **Parse CSS** into style rules and combine them with the DOM to work out how everything should look.
+- **Layout** calculates where each element goes; **paint** draws the pixels. Because CSS is needed before painting, stylesheets are said to **block rendering**.
+- **Run JavaScript.** In a framework like Next.js, the server often sends HTML that is already filled in (**server-side rendering**), so you see content quickly. **Hydration** is the moment the JavaScript takes over that ready-made HTML and attaches event listeners, turning a static picture into a working application.
+
+Even with server-side rendering, the interactive logic still ends up running in the browser. The core lesson holds: frontend code runs on the user’s machine.
+
+## The Browser Is a Sandbox
+
+And that creates some problems for anyone who wants to run backend logic there, because browser runtimes are usually **sandboxed environments**. They are **isolated** from the operating system: from its processes, from its file system, from everything. The code inside can reach only a limited set of resources:
+
+- The **DOM**, the document the page is built from.
+- **Browser APIs**, such as **local storage** and **cookies**.
+- **APIs on other origins**, but the page may read their responses only if those APIs send back the required **headers**.
+
+Those headers are about **CORS**. I go into much more depth in the [HTTP chapter](/backend/http/), but for now picture CORS as a **security policy in browsers** that stops JavaScript from **reading responses** from a different **origin** (roughly, a different domain) unless that server opts in. My frontend lives on the frontend demo domain, so it can freely fetch resources and call APIs on that same domain. If it calls a different domain that has not opted in, the browser **hides the response** from the page; and for requests that a plain HTML form could never have sent (JSON bodies, an `Authorization` header, methods like `PUT`), the browser asks the server for permission first and does not send the request at all if the answer is no.
+
+And if you think about it, all this sandboxing and all these restrictions make complete sense. What is a browser really doing? It is **fetching code from a remote server and running it on your computer**. If it were not careful, if it did not isolate that code, a remote page could easily read your files and your data. Imagine visiting a website whose code you know nothing about. Without isolation, that code could reach into your file system, copy your files and your sensitive details, and send them to its own servers. That is a very scary idea, and it is exactly why browsers have all these security policies.
+
+## Going deeper: Same-Origin and CORS, Precisely
+
+I described CORS in terms of "the same domain." The precise rule is about the **origin**: the combination of **scheme**, **host** and **port**. `https://app.example.com` and `https://api.example.com` are different origins, and so are `http://` and `https://` versions of the same host, or the same host on two different ports.
+
+By default, the browser applies the **same-origin policy**: page scripts may send requests to other origins in some cases, but they are not allowed to *read* the responses. **CORS** (Cross-Origin Resource Sharing) is how a server opts in. It answers with a header such as `Access-Control-Allow-Origin: https://app.example.com`, telling the browser "this origin may read my responses." For some requests the browser first sends a **preflight** `OPTIONS` request to ask permission. The key point: it is the *server* that grants access, and it is the *browser* that enforces it. A program running on a server has no such restriction at all.
+
+## Four Reasons the Backend Stays on the Server
+
+So, back to our question. Why can’t we write our backend logic in the frontend? Let me give you my reasons.
+
+### 1. Security, and access to the machine
+
+The first reason is obvious: **security**. The browser’s security policies are restrictive, and a backend often needs to reach the **underlying file system**, whether to **write to a log file** or to read **environment variables**. Browsers will not allow that, and for a backend server that is a huge restriction.
+
+### 2. Calling other services
+
+Second, from the browser you **cannot call external APIs whenever you want**, unless those APIs send the proper CORS headers. We have no control over most external APIs, so this is a deal-breaker, because backend servers constantly need to connect to other servers and gather data from many places. And most of those APIs (payments, email, maps) require a **secret key** that must never reach a browser, as you will see in a moment.
+
+### 3. Databases
+
+Third, **databases**. A server runtime has access to all the **native database drivers**, such as **pg** for Postgres or the **MongoDB** driver, and those let it talk to databases efficiently. Those drivers open **raw TCP connections** and speak the database’s own wire protocol over them, and keep those **persistent connections** alive. Page code in a browser cannot open a raw TCP connection at all: it can only use protocols the browser itself manages, such as HTTP and WebSocket. So a browser cannot speak to Postgres or MongoDB, even in principle.
+
+We will explore later exactly how backend servers talk to databases, but let me simplify it for now. A backend server keeps a set of open connections to the database, usually called a **connection pool**, so it does not have to create and destroy a connection again and again. Why does that matter? Because a backend can receive **thousands of requests in seconds**. If it connected and disconnected for every single one, the database server would be overwhelmed and could not handle the load. Drivers are written to maintain and reuse those connections.
+
+Browsers are not designed to hold persistent connections to databases. And even if they could, **every single user would have to open their own connection** to the database, flooding the database server with far too many connections. There would also be no sensible way to manage connection pooling or efficient query execution from inside a browser.
+
+```arch title="Thousands of users, a handful of database connections"
+direction down
+u1: Browser [browser]
+u2: Phone app [mobile]
+u3: Thousands more [browser]
+api: API server [server] (a pool of 20 connections)
+db: Postgres [db] (max_connections = 100)
+u1, u2, u3 -> api
+api -> db: 20 reused connections
+```
+
+<Callout kind="note" title="Note — how many connections is “too many”?">
+
+A default PostgreSQL installation allows **100** simultaneous connections (the `max_connections` setting), and every connection costs the database real memory: Postgres starts a separate operating-system process for each one. A backend with a pool of, say, 20 connections can serve thousands of users, because each request borrows a connection for a few milliseconds and gives it back. Now imagine ten thousand browsers each holding their own connection. The database would refuse most of them long before it ran out of work to do.
+
+</Callout>
+
+### 4. Computing power
+
+The last reason is **computing power**. Frontends run *everywhere*: on a smartphone, a desktop, a laptop, any environment you can imagine, even a computer with **256 MB of RAM and a single-core processor**. That user may simply not have the power to run heavy business logic. Things start to lag, and sometimes they break under the load.
+
+A **centralised backend server**, serving a large number of clients, is different. We can **increase its memory and CPU whenever we want**, and we can deal with the load.
+
+I could keep this list going for a long time, but this should give you a fair idea that putting backend logic in the frontend is not a good idea, *assuming we could even do it in the first place*.
+
+<MCQ q="Your Node.js server listens on `0.0.0.0:3001`. The instance’s security group allows only ports 22, 80 and 443. Can someone on the internet connect to port 3001 directly?" options={["Yes: 0.0.0.0 means the whole internet can reach it", "No: the security group drops that traffic before it reaches the instance", "Only over HTTPS", "Only if Nginx is stopped"]} answer={1}>
+
+The firewall stops it. But you are now one mistaken rule away from exposing an unencrypted, unproxied server, which is why you should also bind it to `127.0.0.1`. Two independent locks are better than one.
+
+</MCQ>
+
+## Going deeper: Two More Reasons
+
+Since I said the list could go on, here are two more items I always add when I teach this.
+
+### Secrets
+
+Anything you ship to the browser, the user can read: open the developer tools and it is all there. A backend holds **secrets**: database passwords, payment provider keys, signing keys for login tokens. Put them in frontend code and you have handed them to every visitor. Minifying or "obfuscating" the bundle changes nothing; the browser has to be able to read the value to use it, so the user can too.
+
+### Trust
+
+The user controls their own browser completely. They can edit the JavaScript, change values, or skip your app and send requests by hand. So the client can never be the **source of truth**. If the price of an item, a user’s permissions, or a game score were decided in the browser, anyone could change them. The backend is where rules are **enforced**, because it is the one place the user cannot tamper with.
+
+<Callout kind="interview" title="Interview question">
+
+"Firebase and Supabase let the browser talk to the database directly. So do we still need a backend?" Yes, they **are** the backend, run for you. The browser never opens a database connection: it calls their HTTP or WebSocket API, and their servers check every request against rules you write (Firebase **Security Rules**, or PostgreSQL **row-level security** policies in Supabase) before touching any data. The rules live on their servers precisely because, as we just saw, the browser cannot be trusted.
+
+</Callout>
+
+## Looking Back
+
+So now we have seen what a backend is, why we need it, and how it works at a very high level. This is a very good place to be before we start the real journey of learning backend engineering. Next, I want to show you what these principles are, and why I believe we should learn them in this particular way.
+
+<KeyPoints title="Remember">
+
+- **A backend is a computer listening on an open port**, serving content and accepting data.
+- **A request is a journey**: a DNS lookup on the side, then the cloud machine’s firewall, a reverse proxy, and finally your process on localhost.
+- **Bind your app to `127.0.0.1`** behind a proxy, and open only the ports that must be open: least privilege, twice.
+- **Backends exist because of data**: fetching, receiving and persisting it in one central place that knows about everyone.
+- **Frontends ship code; backends ship results.** The browser runs frontend code inside a sandbox.
+- **That sandbox is exactly why backend logic stays on the server**: system access, calling other services, database connections, computing power, secrets and trust.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Server | A computer or program that listens for requests and serves content or accepts data. |
+| Port | A number identifying which program on a machine should receive incoming traffic. |
+| DNS | The system that translates domain names into IP addresses. |
+| A record / CNAME | DNS records pointing a name to an IP address, or to another name. |
+| TTL | How many seconds a DNS answer may be cached before it must be looked up again. |
+| Recursive resolver | The DNS server that walks from the root to the authoritative server on your behalf, and caches the answers. |
+| Authoritative name server | The DNS server that holds a domain’s records and gives the final answer. |
+| IP address | The numeric address of a machine on a network. |
+| EC2 instance | A virtual machine rented from Amazon Web Services. |
+| Firewall / security group | Rules deciding which traffic may reach a machine; AWS calls them security groups. |
+| Least privilege | Opening only what must be open, to only those who must reach it. |
+| Reverse proxy | A server in front of other servers that forwards, redirects and manages traffic centrally (for example Nginx). |
+| TLS certificate | Proof of a site’s identity that makes HTTPS encryption possible; often still called an "SSL certificate". |
+| Process manager | A tool that keeps programs running and restarts them (for example PM2 or systemd). |
+| localhost / 127.0.0.1 | The machine itself, as seen from programs running on it; a server bound there cannot be reached from outside. |
+| Push service | Apple’s or Google’s service that delivers notifications to phones on a server’s behalf. |
+| Hydration | Attaching JavaScript behaviour to HTML the browser has already received. |
+| Sandbox | An isolated environment that limits what code may access. |
+| CORS | The browser policy and headers controlling which origins may read responses from a server. |
+| Connection pool | A set of reusable open database connections kept by a server. |
+
+## Check Your Understanding
+
+<MCQ q="You want `www.example.com` to point at your hosting provider’s name `example.pages.host`, whose IP addresses may change. Which DNS record do you create?" options={["An A record", "A CNAME record", "An MX record", "A TXT record"]} answer={1}>
+
+A CNAME makes your name an alias for another name, so when the provider changes its IP addresses, your record keeps working. An A record would pin one IPv4 address.
+
+</MCQ>
+
+<MCQ q="A developer puts a payment provider’s secret key in the React app, minified and split across two variables. Who can read it?" options={["Nobody: minification hides it", "Only people with access to the source repository", "Anyone who loads the page and opens the developer tools", "Only the payment provider"]} answer={2}>
+
+The browser must have the real value to send it, so the user’s machine has it too. Secrets belong on the server; the frontend asks the backend to make the call.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="In my definition, what is a backend listening for, and on which ports?">
+
+HTTP, WebSocket, gRPC or other requests, through an open port such as 80 or 443 that is reachable over the internet.
+
+</Question>
+
+<Question q="Name the stops my request passed through, in order, from the browser to the Node.js process.">
+
+A DNS lookup (on the side) gives the EC2 instance’s public IP; then the request itself goes through the firewall (security group), reaches the EC2 instance, enters Nginx, and is forwarded to the Node.js server on localhost:3001.
+
+</Question>
+
+<Question q="What is the difference between an A record and a CNAME record?">
+
+An A record points a name to an IP address; a CNAME points a name to another domain name or subdomain.
+
+</Question>
+
+<Question q="Who walks the DNS tree from the root to the authoritative server, and what does the TTL control?">
+
+The recursive resolver (your ISP’s, or a public one such as 1.1.1.1), on your computer’s behalf. The TTL says how many seconds every cache may keep the answer, which is why DNS changes take time to be seen everywhere.
+
+</Question>
+
+<Question q="What would have happened if the security group had not allowed ports 80 and 443?">
+
+AWS would have blocked the request at the firewall, and it would never have reached the server.
+
+</Question>
+
+<Question q="In my setup, how did Nginx know whether to send traffic to port 3000 or port 3001?">
+
+By the `server_name`: the backend demo subdomain was forwarded to 3001, the frontend demo subdomain to 3000.
+
+</Question>
+
+<Question q="Why should an application behind Nginx listen on 127.0.0.1, and what do the X-Forwarded headers fix?">
+
+So that nothing on the internet can reach it except through the proxy, even if a firewall rule is wrong. Because every request now comes from Nginx, the X-Forwarded-For and X-Forwarded-Proto headers carry the real client address and scheme, which the app uses once it is told to trust the proxy.
+
+</Question>
+
+<Question q="In the Instagram example, what does the server do between your tap and your friend’s notification?">
+
+It parses the request, identifies you, saves the like in a database, finds the post owner’s ID, responds to you, and triggers a notification, usually in the background through Apple’s or Google’s push service.
+
+</Question>
+
+<Question q="What is the key difference between how a frontend and a backend run their logic?">
+
+A backend processes requests on the server and sends results; a frontend’s code is sent to the browser, which runs it on the user’s machine.
+
+</Question>
+
+<Question q="Why can’t a browser connect to Postgres directly, even in principle?">
+
+Page code cannot open raw TCP connections; it can only use browser-managed protocols such as HTTP and WebSocket, so it cannot speak Postgres’s wire protocol. And even if it could, every user would need their own connection and the database credentials, which no browser can be trusted with.
+
+</Question>
+
+<Question q="Give the four reasons I gave for keeping backend logic on the server, and the two I added.">
+
+Security and file-system access; calling external APIs freely (no CORS limits); native database drivers and connection pooling; and computing power that can be scaled centrally. Plus secrets (anything shipped to the browser is readable) and trust (the client can be tampered with, so rules must be enforced on the server).
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Cloudflare Learning Center: What is DNS?](https://www.cloudflare.com/learning/dns/what-is-dns/): resolvers, root servers and records, with clear diagrams.
+- [Amazon EC2 security groups](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-security-groups.html): the official guide to the firewall we used.
+- [NGINX: ngx_http_proxy_module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html): every directive behind `proxy_pass` and `proxy_set_header`.
+- [Let’s Encrypt: How It Works](https://letsencrypt.org/how-it-works/): how Certbot proves you own a domain and gets a certificate.
+- [MDN: Same-origin policy](https://developer.mozilla.org/en-US/docs/Web/Security/Same-origin_policy): what the browser sandbox allows across origins.
+- [PostgreSQL: Connections and Authentication](https://www.postgresql.org/docs/current/runtime-config-connection.html): `max_connections` and friends.
+
+</Reading>
+
+## Chapter Summary
+
+| Point | In short |
+| --- | --- |
+| Definition | A computer listening on an open port (80/443) for HTTP, WebSocket, gRPC or other requests; it serves static files or JSON and accepts data. |
+| The journey | DNS lookup (A record) on the side → EC2 public IP → security group → instance → Nginx (HTTPS via Certbot, server_name, proxy_pass) → Node.js on localhost:3001, managed by PM2. |
+| DNS | Browser and OS caches, then a recursive resolver walks root → TLD → authoritative; TTLs decide how long answers live. |
+| Defence in depth | Least-privilege firewall rules, plus apps bound to 127.0.0.1 behind the proxy; X-Forwarded-* carry the real client. |
+| Same code everywhere | localhost on a laptop and localhost on the server return the same response; the infrastructure in between makes it public. |
+| Why backends exist | A central place that knows all users and all state: the Instagram like and notification. |
+| In one word | Data: fetching, receiving and persisting it. |
+| How frontends work | The server sends HTML, then CSS, JS, fonts and images; the browser paints and hydrates. The browser is the runtime. |
+| The sandbox | Browser code is isolated: DOM, local storage, cookies, and other origins’ responses only with CORS headers. |
+| Why not the frontend | Security and system access, external API calls, database drivers and pooling, computing power, secrets and trust. |

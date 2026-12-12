@@ -1,0 +1,853 @@
+---
+title: "Webhooks:"
+subtitle: "How the Server Calls You"
+kind: chapter
+number: 29
+module: architecture-and-delivery
+summary: "In which, for the first time, another server starts the conversation. We replace polling with webhooks, verify HMAC-SHA256 signatures over the raw body with a timestamp and a constant-time comparison in Node.js, Python and Go, accept at-least-once delivery with idempotent receivers that answer fast and work later, survive disordered events, become a provider ourselves with an outbox, retries and SSRF guards, and learn when webhooks are the wrong tool."
+epigraph:
+  quote: "The brute-force solution is never the right solution."
+  cite: "on polling a payment provider"
+legacyId: 29
+---
+
+<Outcomes>
+
+- Explain why webhooks beat polling, and trace one delivery from the provider’s POST to your worker.
+- Verify an HMAC-SHA256 signature over the raw body, with a timestamp against replays and a constant-time comparison, in Node.js, Python and Go.
+- Build a thin receiver: verify, store, answer 2xx fast, and do the work asynchronously.
+- Make processing idempotent by event ID, and survive duplicates and out-of-order events.
+- Send webhooks yourself: an outbox, signed deliveries, retries with backoff and jitter, and SSRF protection.
+- Recognise when webhooks are the wrong tool for keeping data in sync.
+
+</Outcomes>
+
+## A New Kind of Conversation
+
+Throughout this book, the **client has always started the conversation**. Even in our real-time chapter, where the server pushed to the browser, the browser **opened the connection first**. This chapter is different: **service-to-service** communication, where our backend needs to learn about something that happened in **another backend**. No browser, no human, anywhere in the loop.
+
+## The Payment Problem
+
+The task board gets a **pricing page** and a **paid plan**, with payments handled by **Stripe**. The payment succeeds **in Stripe’s system, not ours**. We need a **signal** that the whole operation went through, and only then can we **unlock the plan**.
+
+Why not let the browser tell us? **Reliability**: the user’s network can fail, they can close the tab, their machine can crash, and any of those loses the signal. **Security**: a signal as critical as "payment approved" can’t be trusted from the client, which can be tampered with. **Our server** must receive it; our system must be the source of truth.
+
+## Why Polling Fails
+
+The brute-force answer is a **poller**: after starting the payment, ask Stripe’s API every second whether it has finished. But the brute-force solution is never the right one. There is **delay**: polling every second means an average lag of **half a second**. There are **wasted requests**: every "still pending" is work for nothing. And there is **load**, the serious one: **10,000 merchants** polling every second is **10,000 requests a second** at Stripe’s API, so providers **rate-limit aggressively**. Forced to poll every 60 seconds, your average delay becomes **30 seconds**.
+
+## Flip the Direction
+
+Instead of asking constantly, **let the provider tell us**. A **webhook** is nothing exotic: a **plain HTTP POST** that the provider sends to **a URL we expose** and registered with them, carrying the event’s data. It is a **reverse API call**: normally we call their API; now they call ours.
+
+```sequence title="Polling asks again and again; a webhook is one POST when it happens"
+A: Your server [server]
+S: Stripe [payment]
+== Polling: are we there yet? ==
+loop every second
+A -> S: GET /v1/payment_intents/pi_3Qx…
+S --> A: status: processing
+end
+A -> S: GET /v1/payment_intents/pi_3Qx…
+S --> A: status: succeeded {ok}
+== Webhook: they call you ==
+S -> A: POST /hooks/stripe {ok}
+    {"type":"payment_intent.succeeded",…}
+A --> S: 200 OK
+```
+
+## History and Vocabulary
+
+In **2007**, **Jeff Lindsay** argued that the web needed something like the **Unix pipe**, a way for one service to **push its output** to another when an event happens, like redirecting standard output in a terminal. He called them **webhooks**: **user-defined callbacks made with HTTP POST**. Two years later, Google engineers built **PubSubHubbub** on the same idea for blog feeds; it later became the W3C’s **WebSub**.
+
+| Term | Meaning |
+| --- | --- |
+| Provider / sender | The system where the event happens |
+| Consumer / receiver | Us |
+| Endpoint | Our URL that the provider POSTs to |
+| Event | Something predefined: a payment succeeded, a task moved |
+| Delivery | **One attempt** to send an event to an endpoint |
+| Subscription | Our registration: this URL, these event types |
+
+Note the crucial point: **one event can have several deliveries**. Always build as if every event **may arrive more than once**.
+
+<Ornament />
+
+## Anatomy of a Delivery
+
+Let me build a receiver for **GitHub**. Three packages: `main` registers one route, `POST /hooks/github`; an `inbox` handler **reads the whole body**, **checks the signature** with a `verify` package, **stores the delivery ID**, and responds. That is the typical shape of every webhook handler.
+
+My machine has no public address, so I open a **tunnel** (**ngrok** or **Cloudflare Tunnel**), which gives a local port a public **HTTPS** hostname forwarding to port **8081**. On the repository, I add a webhook with that URL, **JSON** content, a **secret**, and only the **push** event; GitHub **pings** it. I push a commit, and one POST arrives. GitHub also keeps a copy of every attempt under **Recent Deliveries**, with the same headers, payload and our response.
+
+```wire http label="POST https://hooks.example.dev/hooks/github" dir="GitHub → you" title="What a GitHub delivery looks like (trimmed)"
+POST /hooks/github HTTP/1.1  # One plain HTTP POST
+Host: hooks.example.dev  # The tunnel’s public hostname
+User-Agent: GitHub-Hookshot/a1b2c3d  # Every GitHub delivery identifies itself
+Content-Type: application/json  # We chose JSON when registering
+X-GitHub-Event: push  # Which event this is
+X-GitHub-Delivery: 72d3162e-cc78-11e3-81ab-4c9367dc0958  # Unique per delivery; a redelivery repeats it
+X-GitHub-Hook-ID: 292430182  # Which webhook configuration sent it
+X-Hub-Signature-256: sha256=8d4a6b2f19c0…  # HMAC-SHA256 of the body, in hex
+  # An empty line ends the headers
+{"ref":"refs/heads/main","before":"6113728f…","after":"59b20b8d…","commits":[…]}  # Verify these exact bytes, before parsing them
+```
+
+## Success, Deadlines and Registration
+
+The provider judges a delivery by its **status code**: any **2xx** (200 or 202, it rarely matters) is success; **anything else is failure**. And there is a **deadline**:
+
+| Provider | Time to respond |
+| --- | --- |
+| GitHub | 10 seconds |
+| Shopify | 5 seconds |
+| Slack | 3 seconds |
+| Microsoft Graph | 3 seconds |
+
+Miss it, and the delivery counts as failed and may be **retried**. Registration usually asks for a **URL**, a **secret** and a list of **event types**. My advice: **one URL per provider**, such as `/hooks/github` and `/hooks/stripe`, never a generic `/hooks/callback`. Each provider has its own headers, signature scheme and retry behaviour, and the handler must respect them.
+
+## Handshakes and Tunnels
+
+Some providers send a test request to a newly registered URL and expect a **specific answer** before sending real events. **Microsoft Graph** sends a **validation token** you must echo back as plain text; **Discord** sends a **ping** and expects a **pong**; **Amazon SNS** sends a confirmation message with a URL you must visit; **Slack** sends a `url_verification` **challenge** to echo. Why? A webhook system calls **whatever URL is registered**. Without a handshake, an attacker could register a **victim’s** address, subscribe to every event, and turn Stripe or GitHub into a **DDoS** weapon.
+
+Locally, webhooks are **inbound** requests from the internet, and your laptop sits behind a home router that (sensibly) doesn’t forward unsolicited traffic; `localhost` means nothing to a server on the internet. Hence **tunnels**: a temporary HTTPS endpoint whose events are securely forwarded to your local port.
+
+<Callout kind="try" title="Try it yourself">
+
+Stripe’s CLI is a tunnel and an event generator in one. With a test-mode account:
+
+```sh
+stripe listen --forward-to localhost:3000/hooks/stripe   # prints a whsec_… secret for this session
+stripe trigger payment_intent.succeeded                  # in a second terminal: fires a real test event
+```
+
+</Callout>
+
+## Who Sent This?
+
+Your endpoint is a **public URL** accepting POSTs that can, say, **unlock a paid plan**. Webhook paths are guessable (`/webhooks`, `/hooks`, `/callback`), and anyone who finds yours can post "payment succeeded for user X." **HTTPS doesn’t help**: it stops people **reading** bytes in transit, but says nothing about **who wrote them**. There are five ways to authenticate the sender:
+
+1. **A secret token in the URL**, the weakest: URLs are **logged everywhere** (CloudWatch, Elasticsearch, any log service), so the token leaks.
+2. **An IP allowlist**: GitHub, Stripe and others publish their sending IPs, and your firewall admits only those. Better, but **not enough alone**.
+3. **Mutual TLS**: the provider presents a **client certificate**.
+4. **An HMAC signature** over the body, using a **secret only you and the provider share**. By far the most common scheme, and our focus.
+5. **A public-key signature**: the provider signs with its **private key**, and you verify with its **public key** (as **Discord** does, with Ed25519).
+
+## HMAC in Depth
+
+**HMAC** is a **hash-based message authentication code**. A hash ([Chapter 20](/backend/security/)) turns any bytes into a **fixed-length fingerprint**, and changing **one byte** changes all of it. The provider computes **HMAC-SHA256** of the body with the **shared secret** and sends it in a **header**. You compute the same over the **same bytes** with the **same secret**, and **compare**. If they match, only someone holding the secret could have sent it. The secret itself never crosses the wire.
+
+```sequence title="Only a holder of the secret can produce a valid signature"
+P: Stripe [payment] (has the secret)
+X: Attacker [attacker] (no secret)
+R: Your receiver [webhook] (has the secret)
+P -> R: POST, body + signature {ok}
+    Stripe-Signature: t=1797068467,v1=9c1d…
+note over R: HMAC matches: 200 {ok}
+X -> R: POST, forged body {err}
+    Stripe-Signature: t=1797068467,v1=0000…
+note over R: no secret, no match: 401 {err}
+X -> R: the real delivery, replayed 1 h later {err}
+note over R: t is an hour old: reject {err}
+```
+
+**What** gets signed differs by provider, so **read the docs**:
+
+| Scheme | What is signed |
+| --- | --- |
+| GitHub | The **body** only, hex in `X-Hub-Signature-256: sha256=…` |
+| Stripe | **timestamp + "." + body**, hex in `Stripe-Signature: t=…,v1=…`; the timestamp defeats replays |
+| Standard Webhooks | **id + "." + timestamp + "." + body**, base64, protecting the ID too |
+| Twilio | The **full URL** plus **form fields in sorted order**, with **SHA-1** |
+
+Stripe’s scheme is worth seeing byte by byte, because the "signed string" is not anything you received as-is: you build it from the header and the body.
+
+```wire label="Stripe-Signature" title="How a Stripe signature is built"
+Stripe-Signature: t=1797068467,v1=5257a869e7ec…  # The header: a Unix timestamp, then one or more v1 signatures
+  #
+1797068467.{"id":"evt_1Qx…","type":"payment_intent.succeeded",…}  # The signed string: t, a dot, then the raw body
+hex(HMAC-SHA256(key = whsec_…, message = the line above))  # Must equal one of the v1 values
+```
+
+Stripe’s Go SDK does exactly this: it parses the header into `t` and the `v1` signatures (there can be several while you roll the secret), and compares with `hmac.Equal`.
+
+## The Raw-Bytes Trap
+
+The signature covers the **exact bytes**. In Node with Express, `express.json()` parses the body before your handler runs. You re-encode the object to compute the HMAC, but the provider wrote JSON **with no spaces**, and your encoder may differ in spacing, key order or number formatting. Different bytes, different HMAC: **every delivery fails**. **Read the body as raw bytes, verify those bytes, then parse.** Never the other way round.
+
+```js title="Raw body first, in Express 5 with Stripe’s SDK"
+import express from 'express';
+import Stripe from 'stripe';
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+const endpointSecret = process.env.STRIPE_WEBHOOK_SECRET;     // whsec_…
+const app = express();
+
+// The webhook route comes first, with its own raw-body parser.
+app.post('/hooks/stripe', express.raw({ type: 'application/json' }), (req, res) => {
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,                                // a Buffer: the exact bytes Stripe signed
+      req.get('stripe-signature'),
+      endpointSecret,
+    );
+  } catch {
+    return res.status(400).send('invalid signature');  // any non-2xx tells Stripe it failed
+  }
+  // verified: now it is safe to use event
+  res.sendStatus(202);
+});
+
+app.use(express.json());                       // every other route gets parsed JSON
+```
+
+<Callout kind="warning" title="Order matters">
+
+If `app.use(express.json())` runs **before** the webhook route, it has already consumed and parsed the body, and `express.raw` gets nothing to work with. Mount the webhook route first, or give the JSON parser a path that excludes it.
+
+</Callout>
+
+In my demo: verifying the raw bytes returned **202**. Changing the secret on GitHub’s side and redelivering returned **401**. Restoring the secret but making the receiver **parse and re-encode before verifying** failed again. Verify first, then parse.
+
+## Replays and Timing Attacks
+
+HMAC proves who sent a message, but an attacker who captures **one complete delivery** (from a log that stored full requests, a compromised proxy, a man-in-the-middle position) can **resend it** an hour later, or a thousand times. The signature is genuine, so it verifies. That is a **replay attack**. The defence is a **timestamp inside the signed string**: it can’t be altered without breaking the signature, and Stripe’s libraries **reject anything older than five minutes** by default. A replay *within* those five minutes still verifies, which is one more reason to deduplicate by event ID, as we will in a moment.
+
+And never compare signatures with ordinary `==`. String comparison **stops at the first differing byte**, so it takes slightly longer the more bytes match. Measured over thousands or millions of requests, that **timing difference** lets an attacker **derive the signature byte by byte**. Use **constant-time comparison**, which takes the same time wherever the strings differ: `hmac.Equal` in Go, `crypto.timingSafeEqual` in Node, `hmac.compare_digest` in Python.
+
+## Verifying by Hand
+
+In production, use the provider’s SDK when there is one (`stripe.webhooks.constructEvent`, `stripe.Webhook.construct_event`, `webhook.ConstructEvent` in stripe-go). But it is worth writing a verifier once, because every scheme is the same four steps: **raw bytes**, **timestamp window**, **HMAC**, **constant-time compare**. Here is Stripe’s scheme in all three stacks, each storing the event and answering at once:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="hooks/stripe.js (Express 5)"
+import crypto from 'node:crypto';
+import express from 'express';
+
+const TOLERANCE_S = 300;                                         // five minutes, like Stripe’s SDKs
+
+export function verify(rawBody, header, secret, nowSeconds = Math.floor(Date.now() / 1000)) {
+  const pairs = (header ?? '').split(',').map((kv) => kv.split('='));
+  const t = Number(pairs.find(([k]) => k === 't')?.[1]);
+  const signatures = pairs.filter(([k]) => k === 'v1').map(([, v]) => v);
+  if (!Number.isInteger(t) || Math.abs(nowSeconds - t) > TOLERANCE_S) return false; // stale: a replay?
+
+  const expected = crypto.createHmac('sha256', secret)
+    .update(`${t}.`)
+    .update(rawBody)                                             // the raw Buffer, never re-encoded JSON
+    .digest();
+  return signatures.some((hex) => {
+    const got = Buffer.from(hex, 'hex');
+    // timingSafeEqual throws on different lengths, so check that first (length is not secret)
+    return got.length === expected.length && crypto.timingSafeEqual(got, expected);
+  });
+}
+
+export const router = express.Router();
+
+router.post('/hooks/stripe', express.raw({ type: 'application/json' }), async (req, res) => {
+  if (!verify(req.body, req.get('stripe-signature'), process.env.STRIPE_WEBHOOK_SECRET)) {
+    return res.sendStatus(401);
+  }
+  const event = JSON.parse(req.body.toString('utf8'));          // parse only after verifying
+  await db.query(                                               // your Postgres pool
+    'INSERT INTO webhook_inbox (event_id, type, payload) VALUES ($1, $2, $3) ON CONFLICT (event_id) DO NOTHING',
+    [event.id, event.type, event],
+  );
+  res.sendStatus(200);                                          // answer now; a worker does the rest
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="hooks/stripe.py (FastAPI)"
+import hashlib
+import hmac
+import json
+import os
+import time
+
+from fastapi import APIRouter, HTTPException, Request
+
+TOLERANCE_S = 300                                          # five minutes, like Stripe's SDKs
+router = APIRouter()
+
+
+def verify(raw: bytes, header: str, secret: bytes, now: float | None = None) -> bool:
+    pairs = [part.split("=", 1) for part in header.split(",") if "=" in part]
+    timestamps = [v for k, v in pairs if k == "t"]
+    signatures = [v for k, v in pairs if k == "v1"]
+    if not timestamps or not timestamps[0].isdigit():
+        return False
+    t = int(timestamps[0])
+    now = time.time() if now is None else now
+    if abs(now - t) > TOLERANCE_S:
+        return False                                       # stale: a replay?
+    expected = hmac.new(secret, f"{t}.".encode() + raw, hashlib.sha256).hexdigest().encode()
+    # compare bytes: compare_digest rejects str arguments that aren't pure ASCII
+    return any(hmac.compare_digest(expected, s.encode()) for s in signatures)
+
+
+@router.post("/hooks/stripe")
+async def stripe_webhook(request: Request):
+    raw = await request.body()                             # the exact bytes Stripe signed
+    secret = os.environ["STRIPE_WEBHOOK_SECRET"].encode()
+    if not verify(raw, request.headers.get("stripe-signature", ""), secret):
+        raise HTTPException(status_code=401)
+    event = json.loads(raw)                                # parse only after verifying
+    await inbox.add(event["id"], event["type"], raw)       # INSERT … ON CONFLICT (event_id) DO NOTHING
+    return {"received": True}                              # 200 now; a worker does the rest
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="hooks/stripe.go (net/http, Go 1.22+)"
+package hooks
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const tolerance = 5 * time.Minute // like Stripe's SDKs
+
+func Verify(raw []byte, header string, secret []byte, now time.Time) bool {
+	var ts int64
+	var sigs [][]byte
+	for _, part := range strings.Split(header, ",") {
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "t":
+			ts, _ = strconv.ParseInt(v, 10, 64)
+		case "v1":
+			if b, err := hex.DecodeString(v); err == nil {
+				sigs = append(sigs, b)
+			}
+		}
+	}
+	if ts == 0 || now.Sub(time.Unix(ts, 0)).Abs() > tolerance {
+		return false // missing or stale timestamp: a replay?
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(strconv.FormatInt(ts, 10) + "."))
+	mac.Write(raw) // the raw bytes, never re-encoded JSON
+	want := mac.Sum(nil)
+	for _, sig := range sigs {
+		if hmac.Equal(sig, want) { // constant time
+			return true
+		}
+	}
+	return false
+}
+
+type Inbox interface {
+	Add(ctx context.Context, eventID, eventType string, payload []byte) error // ON CONFLICT DO NOTHING
+}
+
+func StripeHandler(secret []byte, inbox Inbox) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // cap the body; size it to your provider
+		if err != nil {
+			http.Error(w, "cannot read body", http.StatusBadRequest)
+			return
+		}
+		if !Verify(raw, r.Header.Get("Stripe-Signature"), secret, time.Now()) {
+			http.Error(w, "invalid signature", http.StatusUnauthorized)
+			return
+		}
+		var ev struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(raw, &ev); err != nil { // parse only after verifying
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		if err := inbox.Add(r.Context(), ev.ID, ev.Type, raw); err != nil {
+			http.Error(w, "try again", http.StatusInternalServerError) // the provider will retry
+			return
+		}
+		w.WriteHeader(http.StatusOK) // answer now; a worker does the rest
+	}
+}
+```
+
+Register it with a method pattern: `mux.Handle("POST /hooks/stripe", hooks.StripeHandler(secret, inbox))`.
+
+</Tab>
+</Tabs>
+
+<Callout kind="try" title="Try it yourself">
+
+You can compute an HMAC with nothing but `openssl`. GitHub’s documentation gives a test vector: the secret `It's a Secret to Everybody` and the body `Hello, World!` must produce the signature below. Check your own verifier against it.
+
+```text frame="terminal" title="GitHub’s published test vector"
+$ printf 'Hello, World!' | openssl dgst -sha256 -hmac "It's a Secret to Everybody"
+SHA2-256(stdin)= 757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17
+```
+
+And here is a correctly signed Stripe-style delivery to your local receiver, with a throwaway test secret:
+
+```sh
+secret='whsec_local_test'
+body='{"id":"evt_local_1","type":"payment_intent.succeeded"}'
+t=$(date +%s)
+sig=$(printf '%s.%s' "$t" "$body" | openssl dgst -sha256 -hmac "$secret" | sed 's/^.*= //')
+curl -i http://localhost:3000/hooks/stripe \
+  -H 'Content-Type: application/json' \
+  -H "Stripe-Signature: t=$t,v1=$sig" \
+  --data "$body"
+```
+
+Change one character of `body` after computing `sig`, or wait six minutes and resend, and the receiver must answer 401.
+
+</Callout>
+
+<MCQ q="Every Stripe delivery fails verification in your Express app, although the secret is correct. The first line after creating the app is `app.use(express.json())`. What is the likely cause?" options={["Stripe signs with SHA-1, not SHA-256", "The body was parsed before the webhook route, so the bytes you verify are not the bytes Stripe signed", "Express 5 strips the Stripe-Signature header", "The timestamp tolerance is too short"]} answer={1}>
+
+The global JSON parser consumed the body. Whatever you then hash (a re-encoded object, or nothing at all) is not the exact byte sequence Stripe signed. Mount `express.raw` on the webhook route before any JSON parser.
+
+</MCQ>
+
+<Ornament />
+
+## At-Least-Once and Idempotency
+
+The signature is valid; your handler writes its row and returns **200**; and the 200 **gets lost**: a dropped connection, a restarting load balancer, all common in the cloud. To the provider, the delivery **failed**, so it **retries** with the same payload, seconds or minutes later, in unpredictable order. Hence the phrase in nearly every provider’s docs: **at least once**. Events are **never lost**, but may arrive **more than once**. **Never exactly once**, because acknowledgements can vanish.
+
+So receivers must be **idempotent**: however many times the same event arrives, its side effects happen **once**. The tool is the **delivery or event ID**, constant across retries: GitHub’s `X-GitHub-Delivery` header, Stripe’s event `id` in the body, Standard Webhooks’ `webhook-id`. Keep a table with a **unique constraint** on that ID, and, critically, **record that the event was processed in the same transaction as the work**. Work first and mark second, and a crash between them means the retry **repeats the work**. Mark first and work second, and a failed job is **skipped** forever on retry. One transaction: both or neither.
+
+With a thin receiver (next section), that becomes an **inbox** table: the receiver deduplicates on insert, and the worker does the work and the "processed" mark together.
+
+```sql title="An inbox: deduplicate on arrival, process exactly once"
+CREATE TABLE webhook_inbox (
+  event_id     text PRIMARY KEY,              -- Stripe's evt_…, or GitHub's X-GitHub-Delivery
+  type         text        NOT NULL,
+  payload      jsonb       NOT NULL,
+  received_at  timestamptz NOT NULL DEFAULT now(),
+  processed_at timestamptz                    -- NULL until a worker has done the work
+);
+
+-- The receiver: a duplicate delivery inserts nothing, and we still answer 200
+INSERT INTO webhook_inbox (event_id, type, payload)
+VALUES ($1, $2, $3)
+ON CONFLICT (event_id) DO NOTHING;
+
+-- The worker: claim one event, do the work, mark it, all in one transaction
+BEGIN;
+SELECT event_id, payload FROM webhook_inbox
+WHERE processed_at IS NULL
+ORDER BY received_at
+LIMIT 1
+FOR UPDATE SKIP LOCKED;                       -- other workers skip this row instead of waiting
+UPDATE accounts SET plan = 'pro' WHERE stripe_customer = $1;
+UPDATE webhook_inbox SET processed_at = now() WHERE event_id = $2;
+COMMIT;
+```
+
+```sequence title="One event, delivered twice, processed once"
+S: Stripe [payment]
+R: Receiver [webhook]
+D: Postgres [db] (webhook_inbox)
+W: Worker [worker]
+S -> R: POST evt_1
+    Stripe-Signature: t, v1
+    {"id":"evt_1",…}
+note over R: verify raw body + t
+R -> D: INSERT (dedupe)
+D --> R: 1 row
+R -x S: 200 OK (lost)
+W -> D: claim the row
+W -> D: work + mark, COMMIT {ok}
+... no 200 seen: Stripe retries ...
+S -> R: POST evt_1 again
+R -> D: INSERT (dedupe)
+D --> R: 0 rows: duplicate
+R --> S: 200 OK {ok}
+```
+
+The receiver’s `INSERT … ON CONFLICT DO NOTHING` absorbs the duplicate, and the worker’s single transaction (the plan upgrade plus `processed_at`) means the work happens once, however many times the event arrives.
+
+## Ordering
+
+In **2017**, an engineer on Stripe’s API described this case. An object produces two events: **created**, then **deleted**. Delivery of *created* fails once (your server was mid-deploy) and is retried **five minutes later**; *deleted*, sent a second later, succeeds. You receive **deleted before created**, and a handler that trusts events at face value ends up with a row for an object that **no longer exists**. Stripe’s docs say it plainly: **events are not delivered in order**. And event timestamps have **one-second** resolution, so events within a second tie.
+
+```sequence title="A failed delivery, retried later, arrives after a newer event"
+P: Stripe [payment]
+R: Your receiver [webhook]
+P -> R: customer.created
+R --> P: 503, mid-deploy {err}
+P -> R: customer.deleted
+R --> P: 200 OK {ok}
+note over R: delete a row that isn’t there yet
+... five minutes later, the retry ...
+P -> R: customer.created (retry)
+R --> P: 200 OK {ok}
+note over R: insert it: a deleted customer lives again {err}
+```
+
+- **Treat the event as a signal**: on receipt, **fetch the current state** from the provider’s API and act on that. Order stops mattering, at the cost of one API call.
+- **Compare versions**: apply an event only if its **version** or `updated_at` is newer than yours, in one statement. A deletion must leave a **tombstone** (a `deleted` flag) rather than remove the row, or a late *created* will resurrect it.
+- **Buffer** per object until earlier events arrive: unpredictable, and risky.
+
+```sql title="Apply an event only if it is newer than what we have"
+INSERT INTO customers (id, name, email, deleted, source_updated_at)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (id) DO UPDATE
+SET name = EXCLUDED.name,
+    email = EXCLUDED.email,
+    deleted = EXCLUDED.deleted,
+    source_updated_at = EXCLUDED.source_updated_at
+WHERE customers.source_updated_at < EXCLUDED.source_updated_at;  -- an older event changes nothing
+```
+
+Some providers sell **strict ordering** as a paid feature.
+
+## Retries and Thin Receivers
+
+Every provider retries differently, so check the docs. **Stripe** retries with **exponential backoff for up to three days** in live mode, and emails you about an endpoint that keeps failing, which it may eventually **disable**. **Svix**, a popular webhooks-as-a-service company (building all of this is a lot of engineering, so many companies delegate it), retries **immediately**, then after **5 seconds, 5 minutes, 30 minutes, 2 hours, 5 hours, 10 hours** and **10 hours** more. **GitHub** retries **zero times**: if you were down, that delivery is **gone**, unless you press **Redeliver** or script GitHub’s API to find failed deliveries and redeliver them.
+
+```timeline title="Svix’s documented retry schedule: each gap longer than the last" unit="h"
+Attempt 1: now | 0-0.3 send
+Attempt 2: +5 s | 0.001-0.3 send
+Attempt 3: +5 min | 0.08-0.38 send
+Attempt 4: +30 min | 0.58-0.88 send
+Attempt 5: +2 h | 2.58-2.88 send
+Attempt 6: +5 h | 7.58-7.88 send
+Attempt 7: +10 h | 17.58-17.88 send
+Attempt 8: +10 h, the last | 27.58-27.88 err
+```
+
+Deadlines of 3 to 10 seconds, and every miss becomes a retry, on top of your normal traffic. **Bursts** are common: a billing provider **renews every subscription on the 1st**; a marketing tool emails **half a million** people and sends a receipt for each. A handler that verifies, updates three tables and calls other APIs before acknowledging will miss deadlines, causing retries, causing more load. Keep the receiver **thin**:
+
+1. **Read** the body.
+2. **Verify** the signature.
+3. **Store** the delivery in a table (the inbox above).
+4. **Respond 2xx** immediately, and stop.
+
+The real work happens in a **background worker**, ideally fed by a **queue** ([Chapter 14](/backend/task-queues/)). The inbox doubles as that queue for modest volumes; at higher volumes, the receiver enqueues the event ID after storing it.
+
+<Callout kind="production" title="In production">
+
+- Return **2xx for events you don’t handle**. A 4xx for an unknown event type is still a failure, so the provider retries it for days and may disable your endpoint.
+- Return **5xx only when you want a retry**, such as when the database is down. If you can’t verify the signature, a 4xx is right: retrying won’t fix it.
+- **Alert on verification failures**. A burst of them means a rotated secret you forgot to update, or someone probing your endpoint.
+- Log the **event ID** with every line the worker writes, so you can follow one event from arrival to effect.
+
+</Callout>
+
+## Becoming the Provider
+
+Now we turn around. Every move on the task board produces a `task.moved` event, with a **sequence number**, the **task**, **who** moved it and **when**. A customer wants a signal whenever a task reaches **done**, to post to their chat or run their own logic. They give us a **URL**; we give them a **secret**.
+
+The naive version calls `http.Post` in the move handler after saving, with three problems. **Latency**: a slow or dead customer endpoint makes **our** handler slow. **Lost events**: the move commits, then we crash before posting, and no webhook is ever sent. **False events**: we post first, then the database update fails, and we have told the customer about a move that **never happened**.
+
+## The Outbox and the Dispatcher
+
+The fix is the **outbox pattern**. An **outbox** is an ordinary table in the **same database**. The move handler opens a **transaction**, updates the task **and inserts an outbox row** with the full event, then commits: both or neither. A **separate worker** reads the outbox and delivers **asynchronously**. It is the **write-ahead log** idea from [Chapter 12](/backend/databases-postgres/) applied to events: **record your intention durably first**, then let someone else carry it out. The move handler is as fast as ever.
+
+```arch title="The outbox: the event commits with the change, and is sent later"
+direction down
+h: Move handler [server]
+group tx "One transaction in Postgres" [db] {
+  tasks: tasks [db] (UPDATE status)
+  outbox: outbox [db] (INSERT event)
+}
+d: Dispatcher [worker] (sign, POST, 10 s timeout)
+c: Customer endpoint [external]
+dl: deliveries [db] (one row per attempt)
+h -> tasks
+h -> outbox
+outbox ~> d: poll
+d => c: POST, signed
+d -> dl: record
+```
+
+```sql title="Write the event with the change; claim due events without blocking other dispatchers"
+-- In the move handler
+BEGIN;
+UPDATE tasks SET status = 'done', seq = seq + 1 WHERE id = $1;
+INSERT INTO outbox (event_id, endpoint_id, type, payload, next_attempt_at)
+SELECT gen_random_uuid(), e.id, 'task.moved', $2, now()
+FROM endpoints e
+WHERE e.board_id = $3 AND e.enabled;           -- one row per subscribed endpoint: its own queue
+COMMIT;
+
+-- In the dispatcher: lease up to ten due rows, then send them outside the transaction
+UPDATE outbox SET lease_until = now() + interval '1 minute'
+WHERE id IN (
+  SELECT id FROM outbox
+  WHERE delivered_at IS NULL
+    AND next_attempt_at <= now()
+    AND (lease_until IS NULL OR lease_until < now())
+  ORDER BY next_attempt_at
+  LIMIT 10
+  FOR UPDATE SKIP LOCKED
+)
+RETURNING id, endpoint_id, event_id, payload;
+```
+
+The lease matters: the dispatcher must not hold a transaction open while it waits up to ten seconds for a customer’s server. It claims rows, commits, sends, and then records the result; if it crashes mid-send, the lease expires and another dispatcher picks the row up. That means a customer can occasionally receive the same event twice, which is exactly why we send a stable ID with every delivery.
+
+My implementation uses three tables: `endpoints` (URL and secret), `outbox`, and `deliveries` (one row per attempt). For each outbox row, the **dispatcher**:
+
+1. **Signs** id, timestamp and body in the **Standard Webhooks** format with the endpoint’s secret.
+2. **POSTs** with a **10-second timeout** (no hard rule, but common).
+3. **Records** the attempt: status code, the **first 2 KB** of the response, the time.
+4. On **2xx**, marks the event **delivered**.
+5. Otherwise schedules a retry with **exponential backoff plus jitter**, honouring any **Retry-After** header.
+
+```wire http label="POST https://customer.example/hooks/board" dir="our dispatcher → customer" title="One delivery from our dispatcher, in the Standard Webhooks format"
+POST /hooks/board HTTP/1.1  # The URL the customer registered
+Host: customer.example
+Content-Type: application/json
+webhook-id: msg_2KWPBgLlAfxdpx2AI54pPJ85f4W  # Same on every retry: the customer’s idempotency key
+webhook-timestamp: 1797068467  # Unix seconds, signed, so it can’t be changed
+webhook-signature: v1,K5oZfzN95Z9UVu1EsfQm…  # base64 HMAC-SHA256 of id.timestamp.body
+  # An empty line ends the headers
+{"type":"task.moved","timestamp":"2026-12-12T09:41:07Z","data":{"task_id":42,"to":"done","seq":318}}  # type, timestamp, data
+```
+
+**Exponential backoff** stretches the gaps, doubling each one (5 seconds, 10, 20, 40, and so on, up to a cap of a few hours) instead of retrying at fixed intervals. **Jitter** adds a **random** amount to each (5 minutes becomes 5 minutes 42 seconds), so a thousand customers’ retries don’t all land on the same instant. After the last attempt, an event is **exhausted**; after **ten consecutive failures**, the endpoint is **disabled** and its owner **emailed**. Each endpoint gets **its own queue**, so one customer’s dead URL can’t stall everyone else.
+
+```go title="Backoff with jitter (Go 1.22+)"
+// nextAttempt returns when to retry after the nth failure (n starts at 0).
+func nextAttempt(n int, retryAfter time.Duration) time.Time {
+	const maxWait = 6 * time.Hour
+	wait := maxWait
+	if n < 12 { // 5s<<12 is already about 5.7 h; stopping here also keeps the shift from overflowing
+		wait = min(5*time.Second<<n, maxWait) // 5s, 10s, 20s, 40s…
+	}
+	wait += rand.N(wait / 2) // jitter (math/rand/v2): up to 50% more, so retries spread out
+	if retryAfter > wait {
+		wait = retryAfter // the receiver asked us to wait longer
+	}
+	return time.Now().Add(wait)
+}
+```
+
+In my demo, a move put a row in the outbox **before anything was sent**. The customer endpoint returned **500**; the `deliveries` table showed growing gaps between attempts. I fixed the endpoint; the next attempt got **200**, and retries stopped.
+
+## SSRF: The Sender’s Threat
+
+As a provider, you POST to **whatever URL a customer typed**, **from inside your network**. An attacker registers the cloud’s **metadata service** address (`169.254.169.254`), which on most clouds hands out **credentials**, or an internal admin hostname, and your dispatcher dutifully calls it. That is **server-side request forgery** ([Chapter 20](/backend/security/)). Checking at registration isn’t enough: a domain can resolve to a public address when registered and a **private** one later, or a public address can **redirect** to a private one. So **check the address you actually connect to, on every send**, against **private ranges**; **never follow redirects** (only 2xx is success anyway); and ideally send from a **separate network** through an **egress proxy**, such as Stripe’s open-source **Smokescreen**.
+
+In Go, the dialer’s `Control` hook runs after DNS resolution and before the connection opens, so it sees the real IP even if the name changed a second ago:
+
+```go title="An HTTP client that refuses internal addresses"
+var dialer = &net.Dialer{
+	Timeout: 5 * time.Second,
+	// Runs for every connection, with the resolved "ip:port": DNS tricks can't slip past it.
+	Control: func(network, address string, _ syscall.RawConn) error {
+		ap, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return err
+		}
+		ip := ap.Addr().Unmap()
+		// Rejects loopback, link-local (169.254.x.x), multicast, unspecified and private ranges.
+		// Add any others your network uses, such as 100.64.0.0/10.
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+			return fmt.Errorf("refusing to connect to %s", ip)
+		}
+		return nil
+	},
+}
+
+var webhookClient = &http.Client{
+	Timeout:   10 * time.Second,
+	Transport: &http.Transport{DialContext: dialer.DialContext}, // no Proxy set: HTTP_PROXY is ignored
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse // never follow: a 3xx is simply a failed delivery
+	},
+}
+```
+
+In my demo, registering the board’s own admin route on the loopback address was **refused**, and so was a hostname resolving to a private address, **on every send**.
+
+## The Wrong Tool: Syncing Data
+
+At heart, webhooks are **notifications**: "this exact thing happened; here is its data." Good uses: posting to a channel, **starting a CI pipeline**, **unlocking a plan**. The wrong use: **keeping a copy of the provider’s data in sync**.
+
+A story from my own work. **Clerk** is a popular authentication provider: sign-up, social login, password-reset emails, session lists, all through a few SDK calls. All user, organisation and role data lives in **Clerk’s** database. To avoid **500–600 ms** calls to Clerk (versus **50–60 ms** to your own database), people keep a **copy** in their own tables and **sync it with webhooks** for every created, updated and deleted event. Then they must handle every edge case in this chapter (timeouts, replays, **ordering**) for the copy to stay right. **Keeping a copy isn’t wrong; syncing it from raw webhook payloads is.**
+
+The robust approach depends on what the provider offers. If it exposes an **ordered event log** through an API (Stripe’s `GET /v1/events`, for example, lists the last 30 days of events), read that instead: it is ordered because the provider writes it in its own infrastructure; disorder only arises across network calls. If a few minutes of staleness is fine, a **background worker** pulls new events every five minutes, applies them, and stores the **last processed event ID**. If you need freshness, use the webhook **only as a trigger**: "something new is in the log." And where there is no log, treat each webhook as a **signal** and fetch the current object. A user renames themselves through Clerk’s components (your backend never sees it); Clerk sends `user.updated`; your worker ignores the payload’s fields, fetches that user from Clerk’s API, and upserts your copy within seconds. Duplicates and disorder stop mattering, because every update writes the **latest truth**, not the event’s snapshot.
+
+## Going deeper: Standard Webhooks
+
+Every provider inventing its own headers and signing scheme is why receivers need one handler per provider. The **Standard Webhooks** specification, started by Svix with others, proposes a common format: headers `webhook-id`, `webhook-timestamp` and `webhook-signature`, where the signature is an HMAC-SHA256 over `id.timestamp.body`, base64-encoded with a `v1,` prefix, and secrets prefixed `whsec_` (the bytes after the prefix are base64; decode them to get the HMAC key). Reference libraries exist in most languages. If you are building a provider today, adopting it gives your customers ready-made verification code, idempotency keys and replay protection out of the box, which is exactly why our dispatcher signs in that format.
+
+## Looking Back
+
+<KeyPoints title="Remember">
+
+- Webhooks are **reverse API calls**: a plain POST to your registered URL, replacing wasteful, rate-limited polling.
+- **One URL per provider**; **tunnels** for local development; **handshakes** prevent abuse.
+- Authenticate with **HMAC-SHA256** over the **raw bytes**, before parsing; sign a **timestamp** against replays; compare in **constant time** (`crypto.timingSafeEqual`, `hmac.compare_digest`, `hmac.Equal`).
+- Delivery is **at least once**: deduplicate by **event ID**, and mark an event processed **in the same transaction** as its work.
+- Events are **unordered**: refetch current state, or apply only newer versions, with tombstones for deletes.
+- Keep receivers **thin**: read, verify, store, **2xx fast**, then work in a background worker. Retries vary (GitHub: none).
+- As a provider: **outbox**, leased dispatch, timeouts, **backoff with jitter**, Retry-After, disabled dead endpoints, per-endpoint queues, **SSRF checks on every connection**.
+- Webhooks **notify**; they don’t **sync**. Read an ordered **event log**, or refetch, for copies.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Webhook | An HTTP POST from a provider to a consumer’s URL when an event happens. |
+| Delivery | One attempt to send an event. |
+| Tunnel | A public HTTPS address forwarding to a local port. |
+| HMAC | A keyed hash proving a message came from a secret holder. |
+| Raw body | The exact bytes received, before any parsing; what the signature covers. |
+| Replay attack | Resending a captured, genuinely signed message. |
+| Constant-time comparison | Comparison whose duration reveals nothing about where values differ. |
+| At-least-once | Never lost, possibly duplicated. |
+| Idempotent receiver | One whose side effects happen once however often an event arrives. |
+| Inbox | A table where a receiver stores verified events, deduplicated by ID, for a worker to process. |
+| Tombstone | A row marked deleted rather than removed, so late events can’t resurrect it. |
+| Outbox | A table, written in the same transaction, recording events to send. |
+| Exponential backoff | Retry gaps that grow by a constant factor each time. |
+| Jitter | Random spread added to retry times. |
+| SSRF | Tricking a server into requesting internal addresses. |
+| Event log | A provider’s ordered record of changes, readable by API. |
+
+## Check Your Understanding
+
+<MCQ q="Your receiver verifies the signature, then calls three internal APIs and updates four tables before answering. It takes 12 seconds. What does GitHub do?" options={["Waits for the response, however long it takes", "Treats the delivery as failed after 10 seconds, and does not retry it automatically", "Retries every minute until it gets a 200", "Marks it successful, because the signature was valid"]} answer={1}>
+
+GitHub gives a receiver **10 seconds** and **does not retry** failed deliveries on its own. Verify, store, answer 2xx, and do the slow work in a background worker.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why can’t the browser deliver the payment signal, and why does polling fail?">
+
+Browsers are unreliable and untrustworthy. Polling adds delay, wastes requests, and gets rate-limited.
+
+</Question>
+
+<Question q="How does a provider decide a delivery succeeded?">
+
+A 2xx status within the provider’s deadline.
+
+</Question>
+
+<Question q="Why do some providers require a handshake?">
+
+To stop attackers registering a victim’s URL and flooding it with events.
+
+</Question>
+
+<Question q="Why doesn’t HTTPS authenticate the sender, and what does?">
+
+HTTPS protects bytes in transit, not authorship. An HMAC signature with a shared secret (or mTLS, or a public-key signature).
+
+</Question>
+
+<Question q="Why must you verify raw bytes before parsing?">
+
+Re-encoded JSON may differ byte for byte, so the HMAC won’t match.
+
+</Question>
+
+<Question q="What exactly does Stripe sign, and what four steps does a verifier perform?">
+
+The timestamp, a dot, and the raw body. The verifier reads the raw bytes, checks the timestamp is within the tolerance (five minutes by default), computes HMAC-SHA256 with the endpoint secret, and compares it in constant time with each `v1` signature in the header.
+
+</Question>
+
+<Question q="What do timestamps and constant-time comparison defend against?">
+
+Replay attacks; timing attacks that derive the signature byte by byte.
+
+</Question>
+
+<Question q="Why must you check buffer lengths before calling `crypto.timingSafeEqual`?">
+
+It throws if the two buffers differ in length, which an attacker can trigger with a short signature. Checking the length first is safe, because the length of a SHA-256 signature is not secret.
+
+</Question>
+
+<Question q="Why is delivery &quot;at least once,&quot; and how do you make receivers idempotent?">
+
+Acknowledgements can be lost, causing retries. Deduplicate by the event ID under a unique constraint, and record that an event was processed in the same transaction as the work.
+
+</Question>
+
+<Question q="How can events arrive out of order, and give two remedies.">
+
+A failed earlier delivery is retried after a later one succeeds. Refetch current state, or apply only newer versions, keeping tombstones for deletions.
+
+</Question>
+
+<Question q="What are the four steps of a thin receiver?">
+
+Read the body, verify, store the delivery, respond 2xx; then process in a worker.
+
+</Question>
+
+<Question q="What three problems does the outbox solve for a sender?">
+
+Handler latency, lost events after crashes, and false events for rolled-back changes.
+
+</Question>
+
+<Question q="Why does a dispatcher add jitter to its backoff?">
+
+So that retries for many events or customers that failed at the same moment don’t all fire at the same instant and overload the receivers again.
+
+</Question>
+
+<Question q="Why check for SSRF on every send, not just at registration?">
+
+DNS can change from public to private addresses later, or redirect. Check the resolved address at connect time and never follow redirects.
+
+</Question>
+
+<Question q="Why shouldn’t webhooks be used to sync a data copy, and what should?">
+
+Edge cases (duplicates, ordering) corrupt the copy. Read the provider’s ordered event log, or treat the webhook as a trigger and fetch the current object.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Stripe: Receive events in your webhook endpoint](https://docs.stripe.com/webhooks): signatures, retries, ordering and best practices.
+- [GitHub: Validating webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries): the `X-Hub-Signature-256` scheme, with the test vector used above.
+- [Standard Webhooks](https://www.standardwebhooks.com/): the common format for headers, signatures and payloads.
+- [webhooks.fyi](https://webhooks.fyi/): a catalogue of how real providers secure and deliver webhooks.
+- [Smokescreen](https://github.com/stripe/smokescreen): Stripe’s egress proxy for sending requests safely to untrusted URLs.
+- [RFC 2104: HMAC](https://www.rfc-editor.org/rfc/rfc2104): the original definition of HMAC.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| What | Reverse API calls: providers POST events to your URL. |
+| Security | HMAC-SHA256 over raw bytes, signed timestamps, constant-time comparison. |
+| Reliability | At-least-once; inbox deduplicated by event ID; unordered events; thin receivers that answer fast. |
+| Sending | Outbox, leased dispatcher, Standard Webhooks signatures, backoff with jitter, SSRF guards. |
+| Limits | Notifications, not sync: read event logs or refetch for copies. |

@@ -1,0 +1,462 @@
+---
+title: "Discord (Trillions of Messages)"
+kind: case
+number: 58
+level: hard
+module: cases-hard
+summary: "Store and serve chat history for millions of channels, from quiet friend groups to channels with a million members: snowflake IDs, partition keys with time buckets, hot partitions, request coalescing, tombstones, and migrating trillions of rows without downtime."
+---
+
+Chat history has an unusual shape. Writes never stop and data is almost never deleted, so storage grows forever. Reads are overwhelmingly "the latest 50 messages in this channel", and the channel sizes span six orders of magnitude: a two-person DM that sends a message a week sits next to a community channel where thousands of people chat at once. Discord has written openly about how it stores these messages, first on Cassandra and, after a 2022 migration described in a 2023 post, on ScyllaDB. This case follows the decisions that matter: how to choose a partition key that keeps partitions bounded, how to page through history, and how to stop one busy channel from hurting everyone else.
+
+<Outcomes>
+
+- Size message storage and explain why it is a write-forever, read-recent workload.
+- Read a snowflake ID and use its timestamp to derive a time bucket.
+- Design the partition key `(channel_id, bucket)` and walk buckets to page through history.
+- Explain hot partitions, and protect the database with consistent-hash routing and request coalescing.
+- Describe the costs of deletes (tombstones) and how to migrate a live, trillion-row table.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Send a message to a channel; everyone online in the channel sees it.
+- Load the latest messages when opening a channel; scroll up to load older ones.
+- Jump to a specific message (from a link, a reply or search) and load around it.
+- Edit and delete messages; add reactions.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Opening a channel is fast: tens of milliseconds at the 99th percentile for the database read.
+- Storage grows without limit and must stay cheap per message.
+- One very busy channel must not slow down other channels.
+- No downtime, including during database migrations.
+
+</div>
+</Columns>
+
+Out of scope: voice and video (a separate real-time media system), message search (a separate index fed from the message stream), and the details of permissions. The real-time gateway appears only as the consumer of new messages.
+
+## 2. Estimates
+
+One assumption: **5 billion new messages a day**, about **300 bytes** each stored (content, IDs, metadata).
+
+```text title="Back of the envelope (assumptions, rounded)"
+Writes      5 B / 86,400 s                          ≈ 58,000 /s     (peak ×2 ≈ 115,000 /s)
+Storage     5 B × 300 B                             = 1.5 TB/day ≈ 550 TB/year
+Replicated  × 3 replicas                            ≈ 1.6 PB/year, and it never shrinks
+Partition   target under ~100 MB, bucket = 10 days
+            100 MB ÷ 300 B ÷ 10 days                ≈ 33,000 messages/day per channel fits
+Quiet DM    1 message every 5 days → 50 messages span ~250 days ≈ 25 buckets to read
+Snowflake   42 bits of milliseconds                 ≈ 139 years of IDs from 2015
+```
+
+What the numbers say:
+
+1. **It is a write-heavy, append-only workload at petabyte scale.** That points at an LSM-tree database built for writes and horizontal scale, such as Cassandra or ScyllaDB.
+2. **A channel cannot be one partition.** A busy channel that lives for years would grow a single partition without limit. Splitting it into time buckets bounds every partition.
+3. **The bucket size is a trade-off.** Ten days keeps busy channels under about 100 MB per partition, but a quiet channel needs dozens of partition reads to fill one page. Section 6 looks at both ends.
+
+## 3. API
+
+Sending is an ordinary authenticated `POST`. The client includes a `nonce` so it can match the server's copy to the message it already drew optimistically:
+
+```wire http label="POST https://api.chat.example/v1/channels/1213063181107343360/messages" dir="client → server" title="Sending a message"
+POST /v1/channels/1213063181107343360/messages HTTP/1.1  # The channel ID is a snowflake
+Host: api.chat.example  # The REST API
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Who is sending
+Content-Type: application/json  # How to read the body
+Content-Length: 76  # ^
+  # Empty line: headers end
+{"content":"Server restart at 18:00 UTC, save your work","nonce":"8c1f2e7a"}  # Exactly 76 bytes
+```
+
+```wire http label="Response" dir="server → client" title="The server assigns the snowflake, which is also the timestamp"
+HTTP/1.1 201 Created  # Stored on a quorum of replicas
+Content-Type: application/json  # How to read the body
+Content-Length: 102  # ^
+  # Empty line: headers end
+{"id":"1581244501719273479","channel_id":"1213063181107343360","timestamp":"2026-12-12T09:41:07.312Z"}  # Exactly 102 bytes
+```
+
+Everyone else in the channel receives the message as an event on their WebSocket gateway connection, a few milliseconds later.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/channels/{id}/messages` | Send | `201` | `403` no permission, `429` slow mode or rate limit |
+| `GET /v1/channels/{id}/messages?limit=50` | Latest page | `200` | `403` |
+| `GET /v1/channels/{id}/messages?before={snowflake}&limit=50` | Older page (scroll up) | `200` | `400` limit over 100 |
+| `GET /v1/channels/{id}/messages?around={snowflake}` | Jump to a message | `200` | `404` |
+| `PATCH /v1/channels/{id}/messages/{mid}` | Edit | `200` | `403` not the author |
+| `DELETE /v1/channels/{id}/messages/{mid}` | Delete | `204` | `403` |
+
+Discord's public API uses the same paging style: `before`, `after` and `around` take a message ID, and `limit` is at most 100. Paging by ID instead of by page number means new messages arriving at the top never shift the pages a user is scrolling through.
+
+## 4. Data model
+
+Every message ID is a **snowflake**: a 64-bit integer whose top bits are a timestamp. IDs are generated without coordination (each worker has its own bits), they sort by time, and the creation time of any message or channel can be read straight off its ID. Discord documents this layout:
+
+```packet title="A Discord snowflake (64 bits, most significant first)"
+0-41: Timestamp: ms since 2015-01-01 {accent}
+42-46: Worker
+47-51: Process
+52-63: Increment {warn}
+```
+
+The table follows from the access pattern, "messages of one channel, newest first, older than X". This is the schema Discord published in 2017 for Cassandra, and it carried over to ScyllaDB:
+
+```sql title="messages.cql"
+CREATE TABLE messages (
+  channel_id  bigint,
+  bucket      int,            -- 10-day window, derived from the message_id's timestamp
+  message_id  bigint,         -- snowflake: unique, and sorted by time
+  author_id   bigint,
+  content     text,
+  PRIMARY KEY ((channel_id, bucket), message_id)
+) WITH CLUSTERING ORDER BY (message_id DESC);
+
+-- Latest page of one bucket: one partition, read from the top
+SELECT * FROM messages
+WHERE channel_id = 1213063181107343360 AND bucket = 436
+  AND message_id < 1581244501719273479
+LIMIT 50;
+```
+
+- **Partition key `(channel_id, bucket)`.** All messages of one channel in one 10-day window sit together on the same replicas, in one contiguous run on disk. No partition grows forever.
+- **Clustering key `message_id DESC`.** Within a partition, rows are stored newest first, so "the latest 50" is a read from the top with no sorting.
+- **The bucket is derivable**, never looked up: `bucket = (message_id >> 22) / 10 days`. A client paging with `before=X` knows exactly which partition to start in.
+
+## 5. Architecture
+
+```arch title="Messages: REST to store, gateway to deliver"
+direction down
+users: Clients [browser] (desktop, mobile, web)
+api: API × N [server] (stateless)
+ds: Data services [service] (routed by channel)
+db: Messages [db] (ScyllaDB)
+bus: Message events [stream]
+gw: Gateway [chat] (WebSockets)
+users => api: REST {main}
+api -> ds: channel ID {main}
+ds -> db {main}
+api ~> bus: MESSAGE_CREATE
+bus ~> gw
+gw ~> users: push
+```
+
+The API servers are stateless. Between them and the database sit **data services**: thin services, written in Rust at Discord, with roughly one endpoint per query and no business logic. Requests are routed to them by consistent hashing on the channel ID, so every request for one channel reaches the same data-service instance. New messages also go onto an event stream that the real-time gateway consumes to push them to connected clients. Press Play to watch a burst of reads and a send:
+
+<Viz kind="flow" spec={{"nodes":[["u","Many users in #general",80,190,"client"],["api","API servers",280,190,"svc"],["ds","Data service (per channel routing)",490,190,"svc"],["db","ScyllaDB cluster",700,120,"db"],["gw","Gateway (WebSocket)",280,40,"lb"],["pub","Fan-out",490,40,"queue"]],"scenarios":[{"name":"Burst of reads","steps":[["u","api","1,000 users open #announcements at once","A big announcement makes everyone load the same history."],["api","ds","1,000 identical queries","Requests for one channel are routed to the same data-service instance (consistent hashing)."],["ds","db","1 query","Request coalescing: identical in-flight queries share one database read."],["db","ds","50 messages","","ok"],["ds","api","same result to all 1,000","The database sees 1 read instead of 1,000, so a hot channel cannot overload a partition.","ok"]]},{"name":"Send","steps":[["u","api","new message","Snowflake ID gives time order without coordination."],["api","db","insert into (channel, bucket)","Time buckets keep partitions bounded in size even for channels that live for years."],["api","pub","MESSAGE_CREATE",""],["pub","gw","deliver to online members","","async"]]}]}} />
+
+### A thundering herd, step by step
+
+```sequence title="1,000 identical reads become one database query"
+C: 1,000 clients [browser]
+A: API servers [server]
+S: Data service [service] (owns the channel)
+D: ScyllaDB [db]
+C -> A: GET …/messages × 1,000
+A -> S: same query × 1,000
+note over S: The first request starts a query; the others wait on it
+S -> D: one SELECT
+D --> S: 50 rows
+S --> A: 50 rows, to all 1,000 {ok}
+A --> C: 200 OK × 1,000 {ok}
+```
+
+When a big server posts an announcement, thousands of clients open the same channel within a second and ask for the same 50 messages. Without coalescing, that is thousands of reads against one partition on three replicas. With consistent-hash routing, all of them land on one data-service instance, which notices that an identical query is already in flight and attaches the new requests to it. The database sees one read.
+
+## 6. Deep dives
+
+### Walking the buckets
+
+To load a page, start at the bucket of the `before` cursor and walk backwards one partition at a time until the page is full. The walk stops at the channel's own creation bucket, because the channel ID is a snowflake too: no message can be older than the channel. Discord's 2017 post describes exactly this sequential walk, and its cost for quiet channels.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="history.js"
+const DISCORD_EPOCH = 1420070400000n;               // 2015-01-01T00:00:00Z, in ms
+const BUCKET_MS = 10n * 24n * 3600n * 1000n;        // 10 days
+
+// A snowflake's top 42 bits are milliseconds since the epoch (then worker, process, sequence).
+export const snowflakeAt = (ms, seq = 0n) => ((BigInt(ms) - DISCORD_EPOCH) << 22n) | seq;
+export const bucketOf = (id) => (id >> 22n) / BUCKET_MS;
+
+// A toy table: partition key "channel:bucket" -> message IDs, newest first (CLUSTERING ORDER DESC).
+const table = new Map();
+export function insert(channelId, messageId) {
+  const key = `${channelId}:${bucketOf(messageId)}`;
+  const rows = table.get(key) ?? [];
+  rows.push(messageId);
+  rows.sort((a, b) => (a > b ? -1 : 1));
+  table.set(key, rows);
+}
+
+// GET /channels/{id}/messages?before=&limit=: walk partitions backwards until we have enough.
+// The channel ID is itself a snowflake, so its bucket is where the walk must stop.
+export function history(channelId, before, limit = 50) {
+  const out = [];
+  let partitions = 0;
+  for (let b = bucketOf(before); b >= bucketOf(channelId) && out.length < limit; b--) {
+    partitions++;            // SELECT … WHERE channel_id = ? AND bucket = ? AND message_id < ? LIMIT ?
+    const rows = (table.get(`${channelId}:${b}`) ?? []).filter((id) => id < before);
+    out.push(...rows.slice(0, limit - out.length));
+  }
+  return { count: out.length, partitions };
+}
+
+const DAY = 86_400_000;
+const now = Date.UTC(2026, 11, 12);
+const busy = snowflakeAt(Date.UTC(2020, 0, 1)), quiet = snowflakeAt(Date.UTC(2026, 0, 1), 1n);
+for (let i = 0; i < 2000; i++) insert(busy, snowflakeAt(now - i * 60_000, 2n));                  // one a minute
+for (let d = 0; d < 340; d += 5) insert(quiet, snowflakeAt(Date.UTC(2026, 0, 2) + d * DAY, 3n)); // one every 5 days
+history(busy, snowflakeAt(now + 1));    // { count: 50, partitions: 1 }
+history(quiet, snowflakeAt(now + 1));   // { count: 50, partitions: 27 }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="history.py"
+from datetime import datetime, timedelta, timezone
+
+DISCORD_EPOCH = 1420070400000          # 2015-01-01T00:00:00Z, in ms
+BUCKET_MS = 10 * 24 * 3600 * 1000      # 10 days
+
+def snowflake_at(ms: int, seq: int = 0) -> int:
+    """Top 42 bits: ms since the epoch; then worker, process and sequence bits."""
+    return ((ms - DISCORD_EPOCH) << 22) | seq
+
+def bucket_of(snowflake: int) -> int:
+    return (snowflake >> 22) // BUCKET_MS
+
+table = {}   # (channel, bucket) -> message IDs, newest first
+
+def insert(channel_id: int, message_id: int) -> None:
+    rows = table.setdefault((channel_id, bucket_of(message_id)), [])
+    rows.append(message_id)
+    rows.sort(reverse=True)
+
+def history(channel_id: int, before: int, limit: int = 50) -> dict:
+    """Walk partitions backwards from `before` to the channel's creation bucket."""
+    out, partitions = [], 0
+    b = bucket_of(before)
+    while b >= bucket_of(channel_id) and len(out) < limit:
+        partitions += 1        # SELECT … WHERE channel_id = ? AND bucket = ? AND message_id < ? LIMIT ?
+        rows = [m for m in table.get((channel_id, b), []) if m < before]
+        out.extend(rows[: limit - len(out)])
+        b -= 1
+    return {"count": len(out), "partitions": partitions}
+
+def ms(dt: datetime) -> int:
+    return int(dt.timestamp() * 1000)
+
+now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+busy = snowflake_at(ms(datetime(2020, 1, 1, tzinfo=timezone.utc)))
+quiet = snowflake_at(ms(datetime(2026, 1, 1, tzinfo=timezone.utc)), 1)
+for i in range(2000):                                   # one message a minute
+    insert(busy, snowflake_at(ms(now - timedelta(minutes=i)), 2))
+for d in range(0, 340, 5):                              # one message every five days
+    insert(quiet, snowflake_at(ms(datetime(2026, 1, 2, tzinfo=timezone.utc) + timedelta(days=d)), 3))
+history(busy, snowflake_at(ms(now) + 1))                # {'count': 50, 'partitions': 1}
+history(quiet, snowflake_at(ms(now) + 1))               # {'count': 50, 'partitions': 27}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="history.go"
+package messages
+
+import "sort"
+
+const discordEpoch = 1420070400000     // 2015-01-01T00:00:00Z, in ms
+const bucketMS = 10 * 24 * 3600 * 1000 // 10 days
+
+// SnowflakeAt builds an ID: 42 bits of ms since the epoch, then worker, process and sequence bits.
+func SnowflakeAt(ms int64, seq uint64) uint64 { return uint64(ms-discordEpoch)<<22 | seq }
+
+func BucketOf(id uint64) int64 { return int64(id>>22) / bucketMS }
+
+type partition struct {
+	channel uint64
+	bucket  int64
+}
+
+// Table maps a partition (channel, bucket) to message IDs, newest first.
+type Table map[partition][]uint64
+
+func (t Table) Insert(channel, id uint64) {
+	p := partition{channel, BucketOf(id)}
+	rows := append(t[p], id)
+	sort.Slice(rows, func(i, j int) bool { return rows[i] > rows[j] })
+	t[p] = rows
+}
+
+// History walks partitions backwards from before to the channel's creation bucket.
+func (t Table) History(channel, before uint64, limit int) (count, partitions int) {
+	var out []uint64
+	for b := BucketOf(before); b >= BucketOf(channel) && len(out) < limit; b-- {
+		partitions++ // SELECT … WHERE channel_id = ? AND bucket = ? AND message_id < ? LIMIT ?
+		for _, id := range t[partition{channel, b}] {
+			if id < before && len(out) < limit {
+				out = append(out, id)
+			}
+		}
+	}
+	return len(out), partitions
+}
+
+// With the same data as the other tabs: the busy channel needs 1 partition read
+// for 50 messages, the quiet one 27.
+```
+
+</Tab>
+</Tabs>
+
+A real implementation issues the walk smarter than one partition at a time (for example, read the first two buckets in parallel), and caches "this channel is empty between buckets X and Y" for channels that are known to be quiet. But the shape stays: a bounded partition per window, and a walk across windows.
+
+### Choosing the bucket size
+
+<Compare left="Small buckets (days)" right="Large buckets (months)">
+<div>
+
+- Busy channels stay well under the partition size target.
+- Quiet channels need many partition reads per page: 27 in the example above.
+- More, smaller partitions: more metadata, more compaction work.
+
+</div>
+<div>
+
+- Quiet channels fill a page from one or two partitions.
+- A busy channel's partition can reach gigabytes, which makes reads, repairs and compaction slow and uneven.
+- One giant partition sits on three replicas: a hot spot by construction.
+
+</div>
+</Compare>
+
+Discord chose 10 days by looking at its largest channels and picking the window that kept their partitions under about 100 MB. That favours the busy end, where the risk is an outage, over the quiet end, where the cost is a slower page load that few people notice. A refinement worth mentioning: choose the bucket width per channel (say, from the channel's historical message rate) and store that width with the channel. It fixes both ends at the cost of one more thing to look up.
+
+### Hot partitions and request coalescing
+
+A partition lives on a fixed set of replicas, so a channel that thousands of people read at once concentrates load on three machines. Discord's 2023 post describes how hot partitions on its Cassandra cluster raised latency across the whole cluster, not just for the hot channel. Two techniques together contain it:
+
+- **Consistent-hash routing by channel.** All requests for one channel go to the same data-service instance. This alone does not reduce load, but it puts identical requests side by side.
+- **Request coalescing.** The first request for a given query starts a database read; identical requests that arrive while it is in flight wait for the same result. Go's `singleflight` package is a ready-made version of the idea; in an async runtime it is a map from query key to a shared future.
+
+Coalescing is different from caching: nothing is kept after the read completes, so there is no invalidation problem and no stale data. It only removes duplicate work that is happening at the same instant, which is exactly what a thundering herd is.
+
+### Why Discord moved from Cassandra to ScyllaDB
+
+Discord's posts give the reasons in its own words: unpredictable latency, frequent on-call pages, and Java garbage-collection pauses on Cassandra, plus hot partitions affecting the whole cluster. ScyllaDB is compatible with Cassandra's query language and data model but written in C++ with no garbage collector, and assigns each CPU core its own shard of data. After the migration, Discord reported going from 177 Cassandra nodes to 72 ScyllaDB nodes, with much lower tail latency for reading historical messages. The lesson for an interview is not "use ScyllaDB": it is that the data model (bounded partitions, read-newest-first) stayed the same, so the database underneath could be swapped.
+
+### Deletes are writes
+
+In an LSM-tree database, a delete cannot remove data in place, because other replicas, and older files on the same node, still hold copies. It writes a **tombstone**, a marker that shadows the old value, and compaction removes both only after a grace period (10 days by default in Cassandra) so that every replica has heard about the delete. Until then, reads must skip the tombstones. A channel where someone bulk-deletes a hundred thousand messages leaves a partition that is mostly tombstones, and reading the latest 50 live messages means scanning past all of them. Discord's migration even stalled at 99.9999% on a few token ranges full of uncompacted tombstones until those ranges were compacted. Practical defences: soft-delete flags for user-facing deletes where possible, limits on bulk deletes, and keeping compaction healthy.
+
+### Migrating a trillion rows without downtime
+
+The general recipe, and the one Discord's 2023 post describes:
+
+1. **Dual-write.** New messages go to both the old and the new cluster from a cutover point.
+2. **Backfill.** Copy historical data range by range, checkpointing progress so a crash resumes instead of restarting. Discord rewrote its migrator in Rust on top of its data-service library; it read token ranges, checkpointed them in SQLite and wrote into ScyllaDB at up to 3.2 million messages a second, finishing in about nine days.
+3. **Validate.** Send a small percentage of reads to both clusters and compare the answers.
+4. **Switch reads**, then stop writing to the old cluster.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Announcement in a huge server | Thousands of identical reads on one partition | Channel-routed data services with request coalescing |
+| A channel bulk-deletes messages | Reads scan tombstones; latency spikes | Soft deletes, limits on bulk deletes, healthy compaction |
+| Quiet channel opened | Many sequential partition reads | Parallel first reads, cache of empty ranges, per-channel bucket width |
+| One ScyllaDB node down | Its partitions have two of three replicas | Quorum reads and writes still succeed; repair when it returns |
+| Data-service instance dies | Its channels lose coalescing briefly | Consistent hashing moves only that instance's channels to others |
+| Clock skew on an ID generator | IDs slightly out of order | Generators refuse to issue IDs if their clock moves backwards; ordering within a channel tolerates milliseconds of skew |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Begin with the access pattern: "latest 50 messages of one channel, newest first, forever-growing data." Derive the key from it: partition by channel, but bucket by time so no partition grows without limit; cluster by a time-sortable snowflake, descending. Then do the arithmetic on bucket size at both ends: a busy channel's partition size and a quiet channel's number of reads. Finish with hot partitions (consistent-hash routing plus request coalescing), tombstones, and a migration plan. Citing Discord's published design is fine; showing why it works is what scores.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why is the partition key (channel_id, bucket) rather than channel_id alone?" options={["Cassandra does not allow a single-column partition key", "So that no partition grows forever: each holds one channel's messages for one time window", "To spread one channel's latest messages across all nodes", "So messages can be sorted by author"]} answer={1}>
+
+A long-lived busy channel would otherwise become one ever-growing partition on three replicas, slow to read, repair and compact. A time bucket bounds every partition while keeping recent messages of a channel together.
+
+</MCQ>
+
+<MCQ q="A thousand clients request the same channel's latest messages within 50 ms. What makes the database see only one read?" options={["A longer TTL on the CDN", "Routing requests by channel to one data-service instance that coalesces identical in-flight queries", "Increasing the replication factor", "Smaller time buckets"]} answer={1}>
+
+Consistent-hash routing gathers identical requests on one instance; coalescing lets the first request run the query while the rest wait for its result. More replicas would spread the load a little but still execute a thousand reads; bucket size does not change how many reads arrive.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="How do you find the bucket for a message ID?">
+
+Shift the snowflake right by 22 bits to get milliseconds since the Discord epoch, then divide by the bucket width (10 days in milliseconds). No lookup is needed, so any cursor tells you which partition to read first.
+
+</Question>
+
+<Question q="Where does the backwards bucket walk stop, and why?">
+
+At the bucket containing the channel's own ID. The channel ID is a snowflake created when the channel was, so no message in it can be older.
+
+</Question>
+
+<Question q="Why does a 10-day bucket hurt quiet channels?">
+
+A channel with a message every few days spreads 50 messages over many months, so filling one page means reading dozens of mostly empty partitions, one after another.
+
+</Question>
+
+<Question q="How is request coalescing different from a cache?">
+
+It keeps nothing after the query finishes: identical requests that arrive while a query is in flight share its result. There is no staleness or invalidation; it only removes duplicate work happening at the same moment.
+
+</Question>
+
+<Question q="Why can deleting many messages make a channel slower to read?">
+
+Deletes write tombstones that stay until compaction after a grace period. Reads must skip them, so a partition full of tombstones makes reading a few live messages scan many dead ones.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- The access pattern is "latest N of one channel"; the key follows from it.
+- Snowflake IDs: time-sortable, generated without coordination, and they carry their own timestamp.
+- Partition by `(channel_id, time bucket)`, cluster by `message_id DESC`; size the bucket from your busiest channels.
+- Page with `before=` a message ID and walk buckets backwards to the channel's creation bucket.
+- Protect hot partitions with consistent-hash routing and request coalescing.
+- Deletes are tombstones; migrations are dual-write, backfill, validate, switch.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [How Discord stores billions of messages (2017)](https://discord.com/blog/how-discord-stores-billions-of-messages): the move to Cassandra, the `(channel_id, bucket)` key and the 10-day bucket.
+- [How Discord stores trillions of messages (2023)](https://discord.com/blog/how-discord-stores-trillions-of-messages): hot partitions, Rust data services with request coalescing, and the migration to ScyllaDB.
+- [Discord developer docs: snowflakes](https://discord.com/developers/docs/reference#snowflakes): the exact bit layout and epoch.
+- [Apache Cassandra: tombstones](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/tombstones.html): why deletes are writes, and the grace period.
+- [Go: singleflight](https://pkg.go.dev/golang.org/x/sync/singleflight): request coalescing as a library.
+
+</Reading>

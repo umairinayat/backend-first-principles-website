@@ -1,0 +1,595 @@
+---
+title: "Tinder (Matching App)"
+kind: case
+number: 17
+level: medium
+module: cases-medium
+summary: "Show nearby people who fit both sides' preferences, record 23,000 swipes a second, and detect mutual likes exactly once, even when two people swipe at the same moment: estimates, API, schema, geo-sharded decks, the match race and Bloom-filtered repeats."
+---
+
+A matching app has three jobs. Build a **deck**: people nearby who fit my preferences *and* whose preferences I fit, without anyone I have already seen. Record **swipes**: tens of thousands a second, each a tiny write. And detect a **match** the moment the second of two people says yes, exactly once, even when both say yes in the same instant. The deck is a geo-search and ranking problem; the match is a small but real concurrency problem, and it is the part interviewers like to probe.
+
+<Outcomes>
+
+- Size swipe writes, storage, deck queries and seen-sets from daily active users.
+- Build a deck with a geo-cell index, two-sided filters and a ranking step.
+- Detect mutual likes correctly under concurrency: write first, then check, then create idempotently.
+- Size a Bloom filter for "already seen" and explain which error it makes.
+- Shard the profile index by region, balanced by people rather than by area.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Profile with photos, age, gender, location and preferences (age range, distance, who to show).
+- A deck of recommended profiles; swipe left (pass) or right (like).
+- Two likes make a match; both people are told immediately and can chat.
+- Unmatch and block, which hide both people from each other for good.
+
+</div>
+<div>
+
+#### Non-functional
+
+- The deck is ready before the user needs it; swiping never waits on the network.
+- A match is detected within a second and created exactly once.
+- Nobody is shown the same profile twice.
+- Location is approximate: show distance, never exact positions.
+
+</div>
+</Columns>
+
+Out of scope: chat itself (see the [chat case](/system-design/cases/chat/)), photo moderation, payments and paid features, and how the ranking model is trained.
+
+## 2. Estimates
+
+Assumptions, rounded:
+
+```text title="Back of the envelope"
+Assume    20 M daily active users, 100 swipes each; 1 in 3 swipes is a like
+          a swipe row is about 21 bytes (two 8-byte IDs, 1 flag, 4-byte time)
+
+Swipes    20 M × 100 ÷ 86,400 s           ≈ 23,000 writes /s (evening peak ×3 ≈ 70,000 /s)
+Storage   2 B × 21 bytes                  ≈ 42 GB a day ≈ 15 TB a year (before replicas)
+Likes     2 B ÷ 3                         ≈ 670 M a day
+Matches   say 1% of likes complete a pair ≈ 6.7 M a day ≈ 77 /s
+Decks     a few decks of 50 per user      ≈ 60 M deck builds a day ≈ 700 /s
+Location  3 updates per user per day      ≈ 700 index updates /s
+Seen-set  20,000 profiles at 1% error     ≈ 24 KB per user ≈ 480 GB for 20 M users
+```
+
+What the numbers say:
+
+1. **Swipes are the write load, and they are trivial individually.** 70,000 tiny writes a second at peak, partitioned by user, is a comfortable job for a wide-column store such as Cassandra. Nothing in the swipe path should be a heavy query.
+2. **Decks are fewer but expensive.** 700 a second, each a geo search with filters plus a ranking pass over hundreds of candidates. That is where the compute goes, so decks are built ahead and cached.
+3. **The seen-set must be compact.** An exact list of everyone a heavy user has swiped grows without limit; a Bloom filter holds 20,000 profiles in 24 KB with a 1% error rate.
+
+## 3. API
+
+A swipe is a `PUT` on the pair, so a retried request simply writes the same value again. If it completes a match, the response says so at once:
+
+```wire http label="PUT https://api.example.com/v1/swipes/42" dir="client → server" title="User 17 likes user 42"
+PUT /v1/swipes/42 HTTP/1.1  # The target is in the path; the swiper comes from the token
+Host: api.example.com  # ^
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…  # User 17
+Content-Type: application/json  # How to read the body
+Content-Length: 14  # ^
+  # Empty line: headers end
+{"liked":true}  # Exactly 14 bytes. A pass is {"liked":false}
+```
+
+```wire http label="Response" dir="server → client" title="42 had already liked 17: a match"
+HTTP/1.1 200 OK  # The swipe is stored
+Content-Type: application/json  # How to read the body
+Content-Length: 71  # ^
+  # Empty line: headers end
+{"match":{"id":"17:42","userId":42,"createdAt":"2026-12-12T19:04:11Z"}}  # Without a match: {"match":null}
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/deck?limit=50` | Next profiles to show | `200` | `401`, `428` location needed |
+| `PUT /v1/swipes/{targetId}` | Like or pass; returns a match if mutual | `200` | `404` profile gone, `429` |
+| `GET /v1/matches?cursor=` | My matches, newest first | `200` | `400` bad cursor |
+| `DELETE /v1/matches/{id}` | Unmatch | `204` | `404` |
+| `PUT /v1/me/location` | Approximate location | `204` | `400` |
+| `WSS /v1/events` | Match and message events | `101` | `401` |
+
+## 4. Data model
+
+```sql title="swipes.cql (Cassandra-style wide-column store)"
+-- Every swipe, partitioned by the person swiping. 2 B new rows a day.
+CREATE TABLE swipes (
+  swiper_id  bigint,
+  target_id  bigint,
+  liked      boolean,
+  swiped_at  timestamp,
+  PRIMARY KEY ((swiper_id), target_id)    -- "did 42 like 17?" is one point read in 42's partition
+);
+
+-- A match is stored once, under a canonical key: the smaller ID first.
+CREATE TABLE matches (
+  user_lo     bigint,
+  user_hi     bigint,
+  created_at  timestamp,
+  PRIMARY KEY ((user_lo, user_hi))
+);
+-- Created with: INSERT INTO matches (...) VALUES (17, 42, ...) IF NOT EXISTS;
+
+-- The same match, listed for each of the two people, newest first.
+CREATE TABLE matches_by_user (
+  user_id    bigint,
+  matched_at timestamp,
+  other_id   bigint,
+  PRIMARY KEY ((user_id), matched_at, other_id)
+) WITH CLUSTERING ORDER BY (matched_at DESC, other_id ASC);
+```
+
+```json title="A profile document in the geo-search index"
+{
+  "id": 42,
+  "cell": "tkrtk",
+  "location": { "lat": 24.86, "lon": 67.00 },
+  "age": 27, "gender": "f",
+  "wants": { "genders": ["m"], "ageMin": 25, "ageMax": 34, "maxKm": 15 },
+  "lastActive": "2026-12-12T18:40:00Z",
+  "score": 0.71
+}
+```
+
+Why these shapes:
+
+- **Swipes are keyed by the swiper**, so writing one is a single-partition append and the reverse check ("did the other person like me?") is a point read. A second table keyed by target would serve a "who liked me" feature; the match check does not need it.
+- **A match has exactly one primary key, whoever swiped second.** `17:42` is the same row whether 17 or 42 completed the pair, so two attempts to create it collide on the key instead of producing duplicates. `IF NOT EXISTS` is a lightweight transaction (Paxos in Cassandra): slower than a plain write, which is fine at 77 a second.
+- **Profiles live in a search index**, not the swipe store, because deck queries filter on location, age, gender and activity at once. The `cell` field (a geohash or S2 cell, as in the [proximity service](/system-design/cases/proximity-service/)) is what nearby queries and sharding use.
+
+## 5. Architecture
+
+```arch title="Matching app: decks from a geo index, swipes into a wide-column store"
+direction down
+app: App [mobile]
+api: API × N [gateway] (auth, routing)
+deck: Deck service [service] (filter, rank)
+geo: Profile index [search] (by region)
+seen: Seen filters [cache] (Bloom)
+sw: Swipe service [service]
+st: Swipes, matches [db]
+push: Push, WebSocket [webhook]
+app -> api {main}
+api -> deck: GET /deck
+deck -> geo: nearby
+deck -> seen
+api -> sw: PUT /swipes {main}
+sw -> st: write + check {main}
+sw -> seen: add
+sw ~> push: match
+push ~> app
+```
+
+Two independent paths. The **deck path** reads: the deck service asks the geo index for candidates in nearby cells, filters out people already seen, ranks the rest and caches a deck of 50 per user. The **swipe path** writes: every swipe goes to the swipe service, which stores it, marks the profile as seen, checks for a mutual like and, if there is one, creates the match and publishes an event so both phones hear about it.
+
+<Viz kind="flow" spec={{"nodes":[["u","User A",70,190,"client"],["rec","Recommendation svc",280,70,"svc"],["es","Geo search index",500,70,"db"],["sw","Swipe service",280,300,"svc"],["sdb","Swipes store",500,300,"db"],["m","Match service",700,190,"svc"],["push","Push / WebSocket",700,330,"ext"]],"scenarios":[{"name":"Get deck","steps":[["u","rec","GET /recs",""],["rec","es","nearby + filters","Query by geo cell and preferences, then rank (activity, desirability score)."],["rec","u","50 profiles","Filtered against the user’s seen Bloom filter; prefetched so swiping never waits.","ok"]]},{"name":"Right swipe → match","steps":[["u","sw","swipe right on B",""],["sw","sdb","store A→B like",""],["sw","sdb","did B like A?","A single key lookup: (B, A)."],["sdb","sw","yes","","ok"],["sw","m","create match",""],["m","push","notify A and B","Both get \"It’s a match!\" in real time.","ok"]]}]}} />
+
+### A like that completes a match
+
+```sequence title="User 17 likes 42, who liked 17 an hour ago"
+A: App (17) [mobile]
+S: Swipe service [service]
+D: Swipe store [db]
+P: Push [webhook]
+A -> S: PUT /v1/swipes/42 liked
+S -> D: write 17 → 42 like
+D --> S: ok
+S -> D: read 42 → 17
+D --> S: liked {ok}
+S -> D: insert match 17:42 if absent
+D --> S: applied {ok}
+S ~> P: match 17:42
+S --> A: 200, match 17:42 {ok}
+P ~> A: (and 42's phone) "It's a match!"
+```
+
+## 6. Detecting a match: the race
+
+The obvious code is "if they already liked me, create a match; then store my like". It has a gap: if 17 and 42 like each other at the same moment, both read before either writes, both see no like, and **the match is never created**. Two people who said yes never hear about each other.
+
+The fix is to reverse the order: **write my like first, then read theirs.** Suppose both reads still missed. Then 17's read came before 42's write finished, and 42's read came before 17's write finished. But each person's write finished before their own read began. Following those four events round gives 17's write before 17's read, before 42's write, before 42's read, before 17's write: impossible. So at least one of the two requests sees the other like. (This needs the store to return a completed write to any later read, for example quorum writes and reads, or a single-leader partition.)
+
+The fix creates a new case: *both* requests may see the other like, and both try to create the match. That is why the match has a canonical key and an `IF NOT EXISTS` insert: the second attempt finds the row and returns it. Both people get the same match, created once.
+
+<Compare left="Check, then write" right="Write, then check, then insert if absent (what we built)">
+<div>
+
+Read the reverse swipe; create the match if it exists; store my swipe.
+
+- One fewer write when there is no like.
+- **Loses matches** when two people swipe at the same moment: both read before either writes.
+- Retrying a request may create a second match row unless the key is canonical.
+
+</div>
+<div>
+
+Store my swipe; read the reverse swipe; insert match `lo:hi` only if absent.
+
+- At least one of two simultaneous requests sees the other like, so no match is lost.
+- If both see it, the canonical key and conditional insert make the second a no-op.
+- Retries are safe: the swipe write overwrites, and the match insert is idempotent.
+
+</div>
+</Compare>
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="swipes.js"
+// Likes and matches. In production: a partitioned key-value store keyed by swiper;
+// here two Maps stand in, with the same single-key operations.
+export class Swipes {
+  likes = new Map();     // "from>to" -> liked (true/false)
+  matches = new Map();   // "lo:hi"   -> match
+
+  // 1. Write my swipe first. 2. Then read the reverse swipe.
+  // 3. If both liked, create the match under a canonical key, only if absent.
+  swipe(from, to, liked, at) {
+    this.likes.set(`${from}>${to}`, liked);                    // idempotent: a retry overwrites
+    if (!liked || this.likes.get(`${to}>${from}`) !== true) return null;
+    const [lo, hi] = from < to ? [from, to] : [to, from];
+    const id = `${lo}:${hi}`;                                  // same key whoever swiped second
+    if (!this.matches.has(id)) this.matches.set(id, { id, users: [lo, hi], createdAt: at });  // INSERT … IF NOT EXISTS
+    return this.matches.get(id);
+  }
+}
+
+const s = new Swipes();
+s.swipe(42, 17, true, '19:03');   // null: 17 has not swiped on 42 yet
+s.swipe(17, 42, true, '19:04');   // { id: '17:42', users: [17, 42], createdAt: '19:04' }
+s.swipe(42, 17, true, '19:05');   // the same match again: retries and races create it once
+s.swipe(17, 99, false, '19:06');  // null
+s.matches.size;                   // 1
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="swipes.py"
+class Swipes:
+    """Likes and matches. In production: a partitioned key-value store keyed by swiper;
+    here two dicts stand in, with the same single-key operations."""
+
+    def __init__(self):
+        self.likes: dict[tuple[int, int], bool] = {}   # (from, to) -> liked
+        self.matches: dict[str, dict] = {}             # "lo:hi"    -> match
+
+    def swipe(self, frm: int, to: int, liked: bool, at: str):
+        self.likes[(frm, to)] = liked                  # 1. write first (a retry just overwrites)
+        if not liked or self.likes.get((to, frm)) is not True:
+            return None                                # 2. then read the reverse swipe
+        lo, hi = sorted((frm, to))
+        mid = f"{lo}:{hi}"                             # 3. canonical key: same whoever swiped second
+        self.matches.setdefault(mid, {"id": mid, "users": [lo, hi], "created_at": at})
+        return self.matches[mid]                       # INSERT ... IF NOT EXISTS
+
+s = Swipes()
+s.swipe(42, 17, True, "19:03")    # None
+s.swipe(17, 42, True, "19:04")    # {'id': '17:42', 'users': [17, 42], 'created_at': '19:04'}
+s.swipe(42, 17, True, "19:05")    # the same match
+s.swipe(17, 99, False, "19:06")   # None
+len(s.matches)                    # 1
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="swipes.go"
+package matching
+
+import (
+	"fmt"
+	"sync"
+)
+
+type Match struct {
+	ID        string
+	Users     [2]int64
+	CreatedAt string
+}
+
+type pair struct{ from, to int64 }
+
+// Swipes stands in for a partitioned key-value store keyed by swiper.
+// The mutex stands in for the store's single-key atomicity.
+type Swipes struct {
+	mu      sync.Mutex
+	likes   map[pair]bool
+	matches map[string]*Match
+}
+
+func NewSwipes() *Swipes {
+	return &Swipes{likes: map[pair]bool{}, matches: map[string]*Match{}}
+}
+
+// Swipe writes first, then reads the reverse swipe, then creates the match
+// under a canonical key only if it is absent (INSERT ... IF NOT EXISTS).
+func (s *Swipes) Swipe(from, to int64, liked bool, at string) *Match {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.likes[pair{from, to}] = liked // a retry just overwrites
+	if !liked || !s.likes[pair{to, from}] {
+		return nil
+	}
+	lo, hi := min(from, to), max(from, to)
+	id := fmt.Sprintf("%d:%d", lo, hi) // same key whoever swiped second
+	if _, ok := s.matches[id]; !ok {
+		s.matches[id] = &Match{ID: id, Users: [2]int64{lo, hi}, CreatedAt: at}
+	}
+	return s.matches[id]
+}
+```
+
+</Tab>
+</Tabs>
+
+After the match row exists, the rest is ordinary fan-out: write `matches_by_user` for both people, publish a match event, and let the push service tell both phones (and open a chat). If any of those steps fails, retry them from the event; they are all idempotent on the match ID.
+
+## 7. Never the same profile twice
+
+The swipe table already knows everyone I have swiped on, but checking 500 deck candidates against it would be 500 reads per deck. Instead, each user has a **Bloom filter** of profiles they have seen: a bit array and *k* hash functions. Adding a profile sets *k* bits; a profile is "seen" if all *k* of its bits are set.
+
+The error is one-sided, and in the right direction. A Bloom filter can say "seen" for a profile never shown (a false positive: we skip someone the user has never seen), but it never says "not seen" for one that was shown, so **nobody is repeated**. The size follows from two numbers, the profiles to remember (*n*) and the error rate (*p*): `m = -n·ln p ÷ (ln 2)²` bits, with `k = (m/n)·ln 2` hashes.
+
+```chart bar unit="KB" title="Seen filter for 20,000 profiles, by false-positive rate"
+10% wrongly skipped: 12
+1%: 24 {accent}
+0.1%: 36
+0.01%: 48
+```
+
+Each tenfold reduction in errors costs the same 12 KB more (about 4.8 bits per profile). At 1%, 24 KB per user and seven hashes.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="seen-filter.js"
+// FNV-1a, 32-bit: tiny, and easy to reproduce exactly in any language.
+function fnv1a(str, h = 0x811c9dc5) {
+  for (const byte of Buffer.from(str)) h = Math.imul(h ^ byte, 0x01000193) >>> 0;
+  return h;
+}
+
+// Profiles this user has already seen. False positives skip an unseen profile;
+// there are no false negatives, so a seen profile is never shown again.
+export class SeenFilter {
+  constructor(n, p) {
+    this.m = Math.ceil((-n * Math.log(p)) / Math.LN2 ** 2);   // bits
+    this.k = Math.round((this.m / n) * Math.LN2);             // hash functions
+    this.bits = new Uint8Array(Math.ceil(this.m / 8));
+  }
+  *positions(id) {                       // double hashing: h1 + i·h2 gives k positions
+    const h1 = fnv1a(String(id)), h2 = fnv1a(String(id), 0x01000193);
+    for (let i = 0; i < this.k; i++) yield (h1 + i * h2) % this.m;
+  }
+  add(id) { for (const b of this.positions(id)) this.bits[b >> 3] |= 1 << (b & 7); }
+  has(id) {
+    for (const b of this.positions(id)) if (!(this.bits[b >> 3] & (1 << (b & 7)))) return false;
+    return true;
+  }
+}
+
+const seen = new SeenFilter(20_000, 0.01);   // m = 191702 bits, k = 7, 23963 bytes
+for (let id = 1; id <= 20_000; id++) seen.add(id);
+let wrong = 0;
+for (let id = 20_001; id <= 120_000; id++) if (seen.has(id)) wrong++;
+// wrong = 1036 of 100,000 never-seen profiles: 1.04%, as designed. Every seen one reports true.
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="seen_filter.py"
+import math
+
+def fnv1a(s: str, h: int = 0x811C9DC5) -> int:
+    """FNV-1a, 32-bit: tiny, and easy to reproduce exactly in any language."""
+    for byte in s.encode():
+        h = ((h ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+class SeenFilter:
+    """Profiles this user has already seen. False positives skip an unseen profile;
+    there are no false negatives, so a seen profile is never shown again."""
+
+    def __init__(self, n: int, p: float):
+        self.m = math.ceil(-n * math.log(p) / math.log(2) ** 2)   # bits
+        self.k = round(self.m / n * math.log(2))                  # hash functions
+        self.bits = bytearray((self.m + 7) // 8)
+
+    def _positions(self, pid: int):
+        h1, h2 = fnv1a(str(pid)), fnv1a(str(pid), 0x01000193)    # double hashing
+        return ((h1 + i * h2) % self.m for i in range(self.k))
+
+    def add(self, pid: int) -> None:
+        for b in self._positions(pid):
+            self.bits[b >> 3] |= 1 << (b & 7)
+
+    def __contains__(self, pid: int) -> bool:
+        return all(self.bits[b >> 3] & (1 << (b & 7)) for b in self._positions(pid))
+
+seen = SeenFilter(20_000, 0.01)          # m = 191702, k = 7, 23963 bytes
+for pid in range(1, 20_001):
+    seen.add(pid)
+wrong = sum(pid in seen for pid in range(20_001, 120_001))   # 1036, i.e. 1.04%
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="seen_filter.go"
+package matching
+
+import (
+	"math"
+	"strconv"
+)
+
+// fnv1a is 32-bit FNV-1a, starting from basis h.
+func fnv1a(s string, h uint32) uint32 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 0x01000193
+	}
+	return h
+}
+
+// SeenFilter remembers profiles a user has seen: false positives, no false negatives.
+type SeenFilter struct {
+	m    uint64
+	k    int
+	bits []byte
+}
+
+func NewSeenFilter(n int, p float64) *SeenFilter {
+	m := uint64(math.Ceil(-float64(n) * math.Log(p) / (math.Ln2 * math.Ln2)))
+	k := int(math.Round(float64(m) / float64(n) * math.Ln2))
+	return &SeenFilter{m: m, k: k, bits: make([]byte, (m+7)/8)} // n=20000, p=0.01: m=191702, k=7
+}
+
+func (f *SeenFilter) positions(id int64) []uint64 {
+	s := strconv.FormatInt(id, 10)
+	h1, h2 := uint64(fnv1a(s, 0x811c9dc5)), uint64(fnv1a(s, 0x01000193)) // double hashing
+	pos := make([]uint64, f.k)
+	for i := range pos {
+		pos[i] = (h1 + uint64(i)*h2) % f.m
+	}
+	return pos
+}
+
+func (f *SeenFilter) Add(id int64) {
+	for _, b := range f.positions(id) {
+		f.bits[b>>3] |= 1 << (b & 7)
+	}
+}
+
+func (f *SeenFilter) Has(id int64) bool {
+	for _, b := range f.positions(id) {
+		if f.bits[b>>3]&(1<<(b&7)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+```
+
+</Tab>
+</Tabs>
+
+Bloom filters cannot delete, and they fill up: past the *n* they were sized for, the error rate climbs. When a user's filter passes its capacity, rebuild it larger from the swipe table, which is the exact record. More in [Bloom filters](/system-design/data/#bloom-filters).
+
+## 8. Deep dives
+
+### Building the deck
+
+Find the cells covering the user's distance preference (the user's cell and its neighbours, at a precision that matches the radius), and query the index for profiles in those cells that pass **both sides' filters**: they fit my age and gender preferences, and I fit theirs. Drop people seen, blocked or inactive for weeks, rank a few hundred candidates (recent activity, likelihood of a mutual like, distance), and keep the top 50. The app prefetches the next deck when the current one runs low, so swiping is always local.
+
+### Sharding by region, balanced by people
+
+Partition the profile index by geography so a deck query touches one shard, or a few near a boundary. Shard by **load, not area**: a dense city may need several shards while a large rural region shares one. Cell systems such as S2 or geohash make this easy, because a shard is a set of cells and cells can be split or merged. When someone moves far (a flight), their document moves to the shard for the new cells.
+
+### Hot people
+
+A very popular profile receives far more likes than they could swipe through. Ranking should not show them to everyone, both for fairness and because those likes rarely become matches; showing them less evens out the experience. A "likes received" table keyed by target supports a "who liked me" feature, sorted so the person sees the most recent first.
+
+### Privacy
+
+Store and index location at the precision of a cell, show distance rounded to whole kilometres, and never return coordinates. Otherwise several distance readings from different places can be combined to locate someone. Block and unmatch must remove both people from each other's decks and matches immediately.
+
+## 9. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Two people like each other at once | Match lost (check-then-write) or created twice | Write, then check, then insert `lo:hi` if absent |
+| Match event lost before push | One person never hears about the match | Event in a durable log; push retries; match list is the source of truth |
+| Seen filter lost or full | Repeats, or too many skips | Rebuild from the swipes table, larger |
+| Index shard for a big city overloaded | Slow decks there | Split its cells into more shards; cache decks |
+| Swipe store slow | Swipes queue in the app | App batches swipes offline and retries; `PUT` is idempotent |
+| Location spoofing | Fake profiles appear far away | Rate-limit large jumps; trust and safety checks |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Split the design into the read path (decks from a sharded geo index, two-sided filters, ranking, prefetching) and the write path (23,000 swipes a second into a store keyed by swiper). Then go straight to the race: "Write my like first, then read theirs; at least one of two simultaneous requests sees the other. Both might, so the match has a canonical key, smaller ID first, created with insert-if-absent." Finish with the Bloom filter: 24 KB per user at 1%, it can skip someone but never repeats anyone. Interviewers listen for the race and for which direction the Bloom filter errs.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="17 and 42 like each other at the same instant. The swipe service reads the reverse like first, then writes its own. What can go wrong?" options={["Two matches are created", "Both reads can run before either write, so neither request sees a like and no match is created", "Nothing: the store serialises everything", "The Bloom filter shows them to each other again"]} answer={1}>
+
+With check-then-write, both requests can read before either has written, and both conclude there is no mutual like. Writing first guarantees at least one request sees the other like; the canonical key and conditional insert then handle the case where both do.
+
+</MCQ>
+
+<MCQ q="A user's seen filter is a Bloom filter. Which statement is true?" options={["It may show a profile again, but never skips one", "It may skip a profile the user never saw, but never shows a seen one again", "It is exact if sized correctly", "It can remove profiles after an unmatch"]} answer={1}>
+
+Bloom filters have false positives and no false negatives. A false positive here means an unseen profile is treated as seen and skipped; a seen profile always tests positive, so it is never repeated. Bloom filters cannot delete.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why is the match stored under the key &quot;lo:hi&quot; rather than &quot;swiper:target&quot;?">
+
+So both people's requests map to the same row, whoever swiped second. If both requests detect the match, the second insert collides with the first instead of creating a duplicate, and retries are harmless.
+
+</Question>
+
+<Question q="Estimate the swipe write rate and a year of swipe storage.">
+
+20 M users × 100 swipes = 2 B a day ÷ 86,400 s ≈ 23,000 writes a second, about 70,000 at peak. At about 21 bytes each, 42 GB a day, roughly 15 TB a year before replication.
+
+</Question>
+
+<Question q="How large is a Bloom filter for 20,000 profiles at a 1% false-positive rate?">
+
+m = -20,000 × ln 0.01 ÷ (ln 2)² ≈ 191,700 bits, about 24 KB, with k = 7 hash functions. Each tenfold reduction in the error rate adds about 4.8 bits per profile.
+
+</Question>
+
+<Question q="What does &quot;two-sided filters&quot; mean for the deck query?">
+
+A candidate must fit the viewer's preferences (age, gender, distance) and the viewer must fit the candidate's. Showing someone a profile whose owner would never be shown them wastes a swipe and can never become a match.
+
+</Question>
+
+<Question q="Why shard the profile index by load rather than by equal areas?">
+
+People are not spread evenly: one city can hold more active users than a whole rural region. Shards of equal area would leave some overloaded and others idle; splitting busy cells and merging quiet ones keeps load even.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Decks are a read path: geo cells, two-sided filters, ranking, prefetched and cached.
+- Swipes are a write path: tiny rows keyed by swiper, so the reverse check is one point read.
+- Write first, then check: at least one of two simultaneous likes sees the other.
+- A canonical match key with insert-if-absent makes duplicates and retries harmless.
+- A Bloom filter of seen profiles can skip someone, never repeat anyone; 24 KB per user at 1%.
+- Shard the profile index by region, balanced by people, and keep locations coarse.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Apache Cassandra: data manipulation](https://cassandra.apache.org/doc/latest/cassandra/developing/cql/dml.html): `INSERT … IF NOT EXISTS` and its cost.
+- [S2 Geometry](http://s2geometry.io/): hierarchical cells on the sphere, useful for geo sharding.
+- [Bloom filter](https://en.wikipedia.org/wiki/Bloom_filter): the sizing formulas and their derivation.
+- [Bloom filters](/system-design/data/#bloom-filters) and [geospatial indexing](/system-design/data/#geospatial-indexing), in this course.
+
+</Reading>

@@ -1,0 +1,692 @@
+---
+title: "Flight Booking"
+kind: case
+number: 42
+level: hard
+module: cases-hard
+summary: "Search fares across airlines from a cache that is always slightly stale, then hold, pay for and ticket seats without ever overselling: fare buckets, holds with expiry, conditional updates and a payment-and-ticketing saga."
+---
+
+Flight booking is two systems glued together. **Shopping** answers a hundred million searches a day about prices that change every few minutes, from suppliers that take seconds to reply. **Booking** handles a tiny fraction of that traffic but must never sell a seat twice, never take money without issuing a ticket, and never issue a ticket without taking money, while the airline, the payment provider and the traveller's patience all have their own timeouts. The interesting design work is keeping those two halves apart and making the second one correct.
+
+<Outcomes>
+
+- Explain look-to-book and why shopping must be served from a cache that is allowed to be wrong.
+- Model airline inventory as seat counts per fare bucket, and say why seat numbers come later.
+- Hold seats with an atomic conditional update, expire holds safely, and win the race between expiry and payment.
+- Run payment and ticketing as a saga whose compensations never leave money taken without a ticket.
+- Name what breaks when a GDS, an airline or the sweeper is slow.
+
+</Outcomes>
+
+## 1. Requirements
+
+We are building the booking site and app of an airline that also sells other airlines' flights. Its own flights live in its own inventory; other airlines' seats are reached through a GDS (global distribution system, the networks travel agencies use) or a direct airline connection.
+
+<Columns>
+<div>
+
+#### Functional
+
+- Search one-way and return trips by route, date and passengers; sort and filter by price, stops and time.
+- Re-check the live price of a chosen itinerary.
+- **Hold** seats for 15 minutes while the traveller enters names and pays.
+- Pay, issue e-tickets and show a six-character booking reference.
+- Cancel or change a booking according to its fare rules.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Search answers fast from cache; prices may be slightly stale but are **always re-checked before payment**.
+- **Never sell more seats than inventory allows.**
+- No charge without a ticket, no ticket without a charge, even when a step times out.
+- Survive slow and flaky external systems (GDS, other airlines, payment provider).
+
+</div>
+</Columns>
+
+Out of scope: how fares are calculated (fare rules and pricing engines are a career of their own), revenue management (deciding how many seats to sell at each price), seat maps and extras beyond a mention, loyalty programmes, hotels and packages.
+
+### How airlines actually sell seats
+
+Airlines do not sell "seat 14C" first. They sell **a count of seats in a booking class** (a fare bucket: Y, B, M and so on, each tied to a price level and rules), and revenue management opens and closes buckets as the flight fills. A specific seat number is assigned separately, often later. The authorised capacity can also be **higher than the number of physical seats**: airlines overbook on purpose because some passengers do not show up. So "never oversell" means "never exceed the authorised count", and the count is a business input, not a physical fact.
+
+## 2. Estimates
+
+Two assumptions: **100 million searches a day**, and a **look-to-book ratio of 1,000 : 1** (searches per completed booking). Both vary a lot by market; the shape of the conclusions does not.
+
+```text title="Back of the envelope"
+Searches     100 M / day ÷ 86,400 s                        ≈ 1,200 /s  (peak ×3 ≈ 3,500 /s)
+Bookings     100 M ÷ 1,000                                 = 100 k / day ≈ 1.2 /s
+Holds        ~3 holds per booking (most are abandoned)     = 300 k / day ≈ 3.5 /s
+Re-prices    ~1% of searches lead to a chosen flight       = 1 M / day   ≈ 12 /s
+Uncached     if each search asked ~5 suppliers live        ≈ 5,800 slow calls /s
+Fare cache   20 k city pairs × 330 days ahead              = 6.6 M route-date keys
+             × ~20 KB of offers each                       ≈ 130 GB
+Bookings     100 k / day × ~10 KB (names, segments, tickets, history) ≈ 365 GB / year
+```
+
+```chart bar scale=log unit="per day (assumed)" title="The booking funnel: each step is much smaller than the last"
+Searches: 100000000
+Price checks: 1000000
+Holds: 300000 {warn}
+Bookings: 100000 {accent}
+```
+
+Three conclusions shape the design:
+
+1. **Two systems with opposite needs.** Shopping is a thousand times bigger and tolerates staleness; booking is tiny and must be exact. They get separate services and separate data stores, and a slow search must never slow a booking.
+2. **Shopping cannot go to the source.** Thousands of supplier calls a second, each taking seconds and often metered, is neither fast nor affordable. Searches are answered from a cache that background jobs keep warm.
+3. **Booking correctness is cheap at this volume.** A few holds per second fits comfortably in one relational database with row locks. The hard part is not throughput but the external calls in the middle of each booking.
+
+## 3. API
+
+Searching is a cacheable `GET`. Creating a booking places the hold, and it carries an idempotency key, because a retried request must not hold a second pair of seats:
+
+```wire http label="POST https://api.fly.example/v1/bookings" dir="app → booking service" title="Hold two seats on a chosen offer"
+POST /v1/bookings HTTP/1.1  # A booking starts life as a hold
+Host: api.fly.example  # Booking API host
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # The signed-in traveller
+Idempotency-Key: 0b8e2f6c-3d41-4a9e-b5c7-91f2e8a4d6b0  # A retry returns the same hold
+Content-Type: application/json  # How to read the body
+Content-Length: 37  # ^
+  # Empty line: headers end
+{"offerId":"of_9QhT2","passengers":2}  # The offer came from search: itinerary + fare bucket
+```
+
+```wire http label="Response" dir="booking service → app" title="201 Created: seats are held until expiresAt"
+HTTP/1.1 201 Created  # Seats taken from the bucket
+Location: /v1/bookings/K7Q2XM  # The booking reference is the resource id
+Content-Type: application/json  # How to read the body
+Content-Length: 109  # ^
+  # Empty line: headers end
+{"ref":"K7Q2XM","status":"held","expiresAt":"2026-12-12T10:14:00Z","total":{"amount":82400,"currency":"USD"}}  # Live price, in cents
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/search?from=LHE&to=DXB&date=2026-12-20&adults=2` | Offers from the cache | `200` | `400` bad route or date |
+| `POST /v1/offers/{id}/price` | Re-price one offer live | `200` (may show a new price) | `410` offer gone or sold out |
+| `POST /v1/bookings` | Hold seats (needs `Idempotency-Key`) | `201` held | `409` sold out, `410` offer expired |
+| `PUT /v1/bookings/{ref}/passengers` | Names and documents | `200` | `409` hold expired |
+| `POST /v1/bookings/{ref}/payment` | Pay and ticket (needs `Idempotency-Key`) | `202` paying | `409` not held or too close to expiry |
+| `GET /v1/bookings/{ref}` | Status, tickets | `200` | `404` |
+| `DELETE /v1/bookings/{ref}` | Release a hold, or cancel under fare rules | `200` | `409` not cancellable |
+
+Payment answers `202 Accepted` because authorizing a card and issuing tickets with an airline can take many seconds. The app shows progress and polls the booking (or receives a push) until it reaches `ticketed` or goes back to `held` with a reason.
+
+## 4. Data model
+
+The booking side is relational: we need transactions that touch an inventory bucket and a booking together. One booking per departure here; a connecting itinerary adds a `booking_segments` table with the same columns per flight.
+
+```sql title="schema.sql"
+-- Seats are sold as counts per fare bucket, not as seat numbers.
+CREATE TABLE inventory (
+  flight_id   text    NOT NULL,          -- one departure: 'XX623-2026-12-20'
+  fare_class  char(1) NOT NULL,          -- booking class: Y, B, M… one price level each
+  capacity    int     NOT NULL,          -- set by revenue management; may exceed physical seats
+  sold        int     NOT NULL DEFAULT 0,
+  held        int     NOT NULL DEFAULT 0,
+  PRIMARY KEY (flight_id, fare_class),
+  CHECK (sold + held <= capacity)        -- last line of defence: a buggy UPDATE fails, it cannot oversell
+);
+
+CREATE TABLE bookings (
+  ref          char(6) PRIMARY KEY,      -- the record locator the traveller sees: 'K7Q2XM'
+  user_id      bigint  NOT NULL,
+  flight_id    text    NOT NULL,
+  fare_class   char(1) NOT NULL,
+  qty          int     NOT NULL CHECK (qty > 0),
+  status       text    NOT NULL,         -- held, paying, ticketed, expired, released, cancelled
+  expires_at   timestamptz NOT NULL,     -- matters while status = 'held'
+  total_minor  bigint  NOT NULL,
+  currency     char(3) NOT NULL,
+  payment_id   text,                     -- from the payment service
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (flight_id, fare_class) REFERENCES inventory
+);
+-- The sweeper's scan: live holds only, in deadline order. Tiny, because holds are short-lived.
+CREATE INDEX bookings_due ON bookings (expires_at) WHERE status = 'held';
+
+CREATE TABLE passengers (
+  booking_ref    char(6) NOT NULL REFERENCES bookings,
+  seq            int     NOT NULL,
+  full_name      text    NOT NULL,       -- personal data: encrypt, restrict, expire per policy
+  ticket_number  char(13),               -- set when the ticket is issued
+  PRIMARY KEY (booking_ref, seq)
+);
+
+-- Seat numbers come later, and each is assigned at most once: the primary key enforces it.
+CREATE TABLE seat_assignments (
+  flight_id    text    NOT NULL,
+  seat_no      text    NOT NULL,         -- '14C'
+  booking_ref  char(6) NOT NULL REFERENCES bookings,
+  PRIMARY KEY (flight_id, seat_no)
+);
+```
+
+Why this fits: every hold and confirmation touches exactly one `inventory` row by its primary key, so the database's row lock is the only coordination we need. Partition by departure date if the table grows; old departures are cold and can move to cheaper storage. The **fare cache** is a separate key-value store (Redis or similar) keyed by `origin:destination:date:passengers`, holding a list of offers, each with an `offerId` that encodes the itinerary and fare bucket.
+
+## 5. Architecture
+
+```arch title="Flight booking: a cached shopping path and a strict booking path"
+direction down
+user: Traveller [browser]
+search: Search × N [server] (stateless)
+book: Booking × N [server] (holds, sagas)
+cache: Fare cache [cache] (refreshed in background)
+db: Bookings DB [db]
+ext: Airlines / GDS [external]
+psp: Payments [payment]
+user -> search: GET /search {main}
+user -> book: POST /bookings
+search -> cache {main}
+book -> db
+book -> ext: re-price, ticket
+book -> psp: authorize, capture
+ext ~> cache: popular routes
+```
+
+The two paths share nothing on the hot path. Search servers read only the cache. Background refresher jobs shop popular routes with the suppliers and write the results into it; rare routes are fetched on demand. The booking service owns the relational database and is the only component allowed to talk to suppliers for anything that matters: live re-pricing, holds on other airlines' flights, and ticketing. Payment is a separate service (see the [payment system](/system-design/cases/payments/) case) reached through its own idempotent API.
+
+Press Play to watch a cached search and a booking:
+
+<Viz kind="flow" spec={{"nodes":[["u","Traveller",70,190,"client"],["s","Search service",280,70,"svc"],["fc","Fare cache",490,70,"cache"],["b","Booking service",280,310,"svc"],["gds","GDS / airline",700,190,"ext"],["db","Bookings DB",490,310,"db"]],"scenarios":[{"name":"Search","steps":[["u","s","LHE → DXB, 20 Dec",""],["s","fc","cached fares","Most searches are served from cache; prices may be slightly stale."],["fc","gds","refresh in background","Popular routes refreshed continuously.","async"],["s","u","results","","ok"]]},{"name":"Book","steps":[["u","b","select flight",""],["b","gds","verify live price + hold seat","Always re-price against the source of truth before taking money."],["gds","b","held 15 min","","ok"],["b","db","store hold",""],["u","b","pay",""],["b","gds","ticket","If ticketing fails after payment, refund automatically (compensation)."],["b","db","booking confirmed","","ok"],["b","u","e-ticket","","ok"]]}]}} />
+
+### Paying and ticketing
+
+```sequence title="Authorize first, ticket second, capture last"
+T: Traveller [browser]
+B: Booking [server]
+P: Payments [payment]
+A: Airline / GDS [external]
+T -> B: POST …/payment
+note over B: held → paying, if 60 s+ left
+B --> T: 202 Accepted
+B -> P: authorize 824.00 USD
+P --> B: authorized {ok}
+B -> A: issue 2 tickets
+alt tickets issued
+A --> B: ticket numbers {ok}
+B -> P: capture
+B ~> T: push: ticketed {ok}
+else airline rejects
+A --> B: error {err}
+B -> P: void authorization
+B ~> T: push: released {err}
+end
+```
+
+The order is deliberate. Authorizing first proves the card is good without moving money. Ticketing comes next because it is the step most likely to fail. **Capture comes last**, so the common failure is cleaned up with a void (no money moved) rather than a refund (money moved twice, fees and a confused customer).
+
+## 6. Holds: the heart of the booking path
+
+A booking is a small state machine. The states that matter for correctness are `held` (seats taken, clock running) and `paying` (the saga owns it, the clock no longer applies):
+
+```state title="A booking's lifecycle"
+direction down
+held: Held (15 min) {info}
+paying: Paying {warn}
+ticketed: Ticketed {ok}
+expired: Expired {muted}
+released: Released {err}
+cancelled: Cancelled {muted}
+held -> paying: pay, 60 s+ left
+held -> expired: clock runs out
+paying -> held: card declined
+paying -> ticketed: ticket + capture
+paying -> released: ticketing failed
+ticketed -> cancelled: cancel (fare rules)
+```
+
+Four operations move seats between `capacity`, `held` and `sold`: place a hold, start paying, finish (ticketed or released) and expire. Each is a conditional statement that either wins atomically or changes nothing. Placing a hold is a single `UPDATE … WHERE capacity - sold - held >= n` with no separate availability read, so there is no window in which two travellers both see the last seat. Starting to pay and expiring both require the booking to be **still** `held`, so when they race, exactly one wins.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="holds.js"
+// Runs as-is on node:sqlite. On Postgres the same SQL works with $1-style placeholders.
+// `now` is Unix time in seconds; in production take it from the database clock.
+const TTL = 15 * 60;   // a hold lasts 15 minutes
+const MARGIN = 60;     // never start paying with less than a minute left
+
+function tx(db, fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try { const r = fn(); db.exec('COMMIT'); return r; }
+  catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
+// Take qty seats from the bucket only if they are free: one conditional UPDATE, no race.
+export function placeHold(db, { ref, flightId, fareClass, qty, now }) {
+  return tx(db, () => {
+    const took = db.prepare(`UPDATE inventory SET held = held + ?
+      WHERE flight_id = ? AND fare_class = ? AND capacity - sold - held >= ?`)
+      .run(qty, flightId, fareClass, qty);
+    if (took.changes === 0) return null;                       // sold out: answer 409
+    db.prepare(`INSERT INTO bookings (ref, flight_id, fare_class, qty, status, expires_at)
+      VALUES (?, ?, ?, ?, 'held', ?)`).run(ref, flightId, fareClass, qty, now + TTL);
+    return { ref, expiresAt: now + TTL };
+  });
+}
+
+// held → paying, only while the hold is alive with a margin. Loses cleanly to the sweeper.
+export function startPayment(db, ref, now) {
+  return db.prepare(`UPDATE bookings SET status = 'paying'
+    WHERE ref = ? AND status = 'held' AND expires_at > ?`).run(ref, now + MARGIN).changes === 1;
+}
+
+// paying → ticketed (seats become sold) or released (seats go back). Safe to call twice.
+export function finish(db, ref, ticketed) {
+  return tx(db, () => {
+    const b = db.prepare(`UPDATE bookings SET status = ?
+      WHERE ref = ? AND status = 'paying' RETURNING flight_id, fare_class, qty`)
+      .get(ticketed ? 'ticketed' : 'released', ref);
+    if (!b) return false;                                      // already finished
+    db.prepare(`UPDATE inventory SET held = held - ?, sold = sold + ?
+      WHERE flight_id = ? AND fare_class = ?`)
+      .run(b.qty, ticketed ? b.qty : 0, b.flight_id, b.fare_class);
+    return true;
+  });
+}
+
+// The sweeper: expire holds whose time is up, but only those that are STILL 'held'.
+export function expireDue(db, now) {
+  const due = db.prepare(`SELECT ref FROM bookings
+    WHERE status = 'held' AND expires_at <= ? LIMIT 500`).all(now);
+  let expired = 0;
+  for (const { ref } of due) {
+    expired += tx(db, () => {
+      const b = db.prepare(`UPDATE bookings SET status = 'expired'
+        WHERE ref = ? AND status = 'held' AND expires_at <= ? RETURNING flight_id, fare_class, qty`)
+        .get(ref, now);
+      if (!b) return 0;                                        // paid for in the meantime
+      db.prepare(`UPDATE inventory SET held = held - ? WHERE flight_id = ? AND fare_class = ?`)
+        .run(b.qty, b.flight_id, b.fare_class);
+      return 1;
+    });
+  }
+  return expired;
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="holds.py"
+# Runs as-is on sqlite3. On Postgres (psycopg) the same SQL works with %s placeholders.
+# `now` is Unix time in seconds; in production take it from the database clock.
+import sqlite3
+from contextlib import contextmanager
+
+TTL = 15 * 60   # a hold lasts 15 minutes
+MARGIN = 60     # never start paying with less than a minute left
+
+@contextmanager
+def tx(db: sqlite3.Connection):   # db opened with isolation_level=None
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
+def place_hold(db, ref, flight_id, fare_class, qty, now):
+    """Take qty seats from the bucket only if they are free: one conditional UPDATE."""
+    with tx(db):
+        took = db.execute("""UPDATE inventory SET held = held + ?
+            WHERE flight_id = ? AND fare_class = ? AND capacity - sold - held >= ?""",
+            (qty, flight_id, fare_class, qty))
+        if took.rowcount == 0:
+            return None                                   # sold out: answer 409
+        db.execute("""INSERT INTO bookings (ref, flight_id, fare_class, qty, status, expires_at)
+            VALUES (?, ?, ?, ?, 'held', ?)""", (ref, flight_id, fare_class, qty, now + TTL))
+    return {"ref": ref, "expires_at": now + TTL}
+
+def start_payment(db, ref, now) -> bool:
+    """held → paying, only while the hold is alive with a margin. Loses cleanly to the sweeper."""
+    cur = db.execute("""UPDATE bookings SET status = 'paying'
+        WHERE ref = ? AND status = 'held' AND expires_at > ?""", (ref, now + MARGIN))
+    return cur.rowcount == 1
+
+def finish(db, ref, ticketed: bool) -> bool:
+    """paying → ticketed (seats become sold) or released (seats go back). Safe to call twice."""
+    with tx(db):
+        b = db.execute("""UPDATE bookings SET status = ?
+            WHERE ref = ? AND status = 'paying' RETURNING flight_id, fare_class, qty""",
+            ("ticketed" if ticketed else "released", ref)).fetchone()
+        if b is None:
+            return False                                  # already finished
+        flight_id, fare_class, qty = b
+        db.execute("""UPDATE inventory SET held = held - ?, sold = sold + ?
+            WHERE flight_id = ? AND fare_class = ?""",
+            (qty, qty if ticketed else 0, flight_id, fare_class))
+    return True
+
+def expire_due(db, now) -> int:
+    """The sweeper: expire holds whose time is up, but only those that are STILL 'held'."""
+    due = db.execute("""SELECT ref FROM bookings
+        WHERE status = 'held' AND expires_at <= ? LIMIT 500""", (now,)).fetchall()
+    expired = 0
+    for (ref,) in due:
+        with tx(db):
+            b = db.execute("""UPDATE bookings SET status = 'expired'
+                WHERE ref = ? AND status = 'held' AND expires_at <= ?
+                RETURNING flight_id, fare_class, qty""", (ref, now)).fetchone()
+            if b is None:
+                continue                                  # paid for in the meantime
+            db.execute("UPDATE inventory SET held = held - ? WHERE flight_id = ? AND fare_class = ?",
+                       (b[2], b[0], b[1]))
+            expired += 1
+    return expired
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="holds.go"
+// Package holds uses database/sql with SQLite-style ? placeholders (SQLite 3.35+ for RETURNING).
+// On Postgres the same SQL works with $1-style placeholders.
+// now is Unix time in seconds; in production take it from the database clock.
+package holds
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+const (
+	ttl    = 15 * 60 // a hold lasts 15 minutes
+	margin = 60      // never start paying with less than a minute left
+)
+
+var ErrSoldOut = errors.New("sold out")
+
+func inTx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // a no-op after Commit
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PlaceHold takes qty seats from the bucket only if they are free: one conditional UPDATE.
+func PlaceHold(ctx context.Context, db *sql.DB, ref, flightID, fareClass string, qty int, now int64) (int64, error) {
+	err := inTx(ctx, db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE inventory SET held = held + ?
+			WHERE flight_id = ? AND fare_class = ? AND capacity - sold - held >= ?`,
+			qty, flightID, fareClass, qty)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrSoldOut // answer 409
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO bookings (ref, flight_id, fare_class, qty, status, expires_at)
+			VALUES (?, ?, ?, ?, 'held', ?)`, ref, flightID, fareClass, qty, now+ttl)
+		return err
+	})
+	return now + ttl, err
+}
+
+// StartPayment moves held → paying only while the hold is alive with a margin.
+func StartPayment(ctx context.Context, db *sql.DB, ref string, now int64) (bool, error) {
+	res, err := db.ExecContext(ctx, `UPDATE bookings SET status = 'paying'
+		WHERE ref = ? AND status = 'held' AND expires_at > ?`, ref, now+margin)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Finish moves paying → ticketed (seats become sold) or released (seats go back). Safe to call twice.
+func Finish(ctx context.Context, db *sql.DB, ref string, ticketed bool) (done bool, err error) {
+	status := "released"
+	if ticketed {
+		status = "ticketed"
+	}
+	err = inTx(ctx, db, func(tx *sql.Tx) error {
+		var flightID, fareClass string
+		var qty int
+		err := tx.QueryRowContext(ctx, `UPDATE bookings SET status = ?
+			WHERE ref = ? AND status = 'paying' RETURNING flight_id, fare_class, qty`, status, ref).
+			Scan(&flightID, &fareClass, &qty)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // already finished
+		}
+		if err != nil {
+			return err
+		}
+		sold := 0
+		if ticketed {
+			sold = qty
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE inventory SET held = held - ?, sold = sold + ?
+			WHERE flight_id = ? AND fare_class = ?`, qty, sold, flightID, fareClass)
+		done = err == nil
+		return err
+	})
+	return done, err
+}
+
+// ExpireDue is the sweeper: it expires holds whose time is up, but only those STILL 'held'.
+func ExpireDue(ctx context.Context, db *sql.DB, now int64) (int, error) {
+	rows, err := db.QueryContext(ctx, `SELECT ref FROM bookings
+		WHERE status = 'held' AND expires_at <= ? LIMIT 500`, now)
+	if err != nil {
+		return 0, err
+	}
+	var due []string
+	for rows.Next() {
+		var ref string
+		if err := rows.Scan(&ref); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		due = append(due, ref)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	expired := 0
+	for _, ref := range due {
+		err := inTx(ctx, db, func(tx *sql.Tx) error {
+			var flightID, fareClass string
+			var qty int
+			err := tx.QueryRowContext(ctx, `UPDATE bookings SET status = 'expired'
+				WHERE ref = ? AND status = 'held' AND expires_at <= ?
+				RETURNING flight_id, fare_class, qty`, ref, now).Scan(&flightID, &fareClass, &qty)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil // paid for in the meantime
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE inventory SET held = held - ?
+				WHERE flight_id = ? AND fare_class = ?`, qty, flightID, fareClass); err != nil {
+				return err
+			}
+			expired++
+			return nil
+		})
+		if err != nil {
+			return expired, err
+		}
+	}
+	return expired, nil
+}
+```
+
+</Tab>
+</Tabs>
+
+On a bucket with capacity 3: a hold for 2 at `t = 0` succeeds (expires at 900); a second hold for 2 returns `null` (sold out); a hold for 1 at `t = 10` succeeds. At `t = 300` the first traveller starts paying (`true`); at `t = 880` the second tries and is refused (`false`: only 30 seconds left). The sweeper at `t = 1000` expires exactly one hold, the unpaid one. Finishing the first booking returns `true`, a duplicate call returns `false`, and the bucket ends at `sold = 2, held = 0`.
+
+Two properties of the database make this safe. In Postgres, an `UPDATE` that waits for another transaction's row lock **re-checks its `WHERE` clause against the new row version** before applying, so two concurrent holds for the last seat cannot both match. And the `CHECK (sold + held <= capacity)` constraint turns any bug that slips past the `WHERE` into an error instead of an oversold flight.
+
+<Compare left="Counter + sweeper (above)" right="Count live holds when reading">
+<div>
+
+- `held` is a column, updated atomically with the hold.
+- Availability is one subtraction on one row.
+- Needs a sweeper. If it falls behind, expired holds still block seats: availability is **understated**, which is safe, just not ideal.
+
+</div>
+<div>
+
+- No `held` column: free = `capacity - sold - SUM(qty of holds with expires_at > now())`.
+- Self-healing: an expired hold stops counting the instant it expires, with no job.
+- Two concurrent inserts do not touch the same row, so both can pass the check. You must lock the bucket row (`SELECT … FOR UPDATE`) first, or use serializable isolation.
+
+</div>
+</Compare>
+
+Both are correct when done carefully. The counter is simpler to reason about under concurrency; the lazy version removes the sweeper from the correctness story.
+
+### Holds on other airlines' flights
+
+For a flight we do not operate, the seats live in the other airline's system, so the hold is placed there (through the GDS or a direct connection) and we keep our own record of it. One rule matters: **our hold must expire before theirs.** If the airline gives 20 minutes and we give the traveller 15, we never take money for seats the airline has already released. Connecting itineraries add a second rule. Segments in our own inventory are held in **one transaction**; segments on different airlines cannot be, so we hold them one by one and release the earlier holds if a later one fails.
+
+## 7. Deep dives
+
+### Shopping: caching a moving target
+
+<Compare left="Cache offers with a TTL" right="Ask suppliers on every search">
+<div>
+
+- Answers in tens of milliseconds; supplier load is independent of search traffic.
+- Prices can be stale, so every booking re-prices live, and the app must handle "the price changed".
+- Needs a refresh strategy and storage for millions of route-date keys.
+
+</div>
+<div>
+
+- Always current, at least for a moment.
+- Seconds per search, thousands of slow supplier calls a second, and supplier rate limits and fees that grow with traffic.
+- One slow supplier slows every search.
+
+</div>
+</Compare>
+
+At this scale the cache wins. The useful details are in how it is kept fresh:
+
+- **TTL by distance to departure.** Fares for next week move by the hour; fares for next autumn change slowly. A short TTL near departure and a long one far out spends refresh capacity where prices move.
+- **Refresh popular routes in the background**, fetch rare ones on demand, and **coalesce** concurrent misses so a thousand people searching a new route at once trigger one supplier call, not a thousand.
+- **Re-price before money.** The chosen offer is priced live, and the hold uses that price. If it changed, the traveller sees the new price and decides. Never charge a cached price.
+- **Measure staleness.** Track how often the re-price differs from the cached price per route; it tells you where the TTLs are wrong.
+
+### Payment and ticketing as a saga
+
+The sequence in section 5 spans three systems, and no single transaction covers them. A **saga** is a series of local steps, each with a compensating action, recorded so a crashed worker can resume:
+
+| Step | Action | If a later step fails |
+| --- | --- | --- |
+| 1 | `held → paying` (conditional) | `paying → held` if time is left, otherwise `released` |
+| 2 | Authorize the card | Void the authorization |
+| 3 | Issue tickets | Cancel or void them under the airline's rules |
+| 4 | Capture the payment | Refund (only for later cancellations) |
+| 5 | `paying → ticketed`, seats to `sold` | None: the booking is done |
+
+The ordering puts cheap, reversible steps first and the money movement last. Every external call carries an idempotency key derived from the booking reference, and every **timeout is an unknown outcome**: if the ticketing request times out, the saga asks the airline whether tickets exist before voiding the authorization, exactly as the payments case does with its provider. A booking stuck in `paying` is picked up by a recovery job, and a daily reconciliation compares tickets issued against payments captured.
+
+### Changes and cancellations
+
+A change is the same saga in a different order: hold the new flight, charge the fare difference and fee through the payment service, then release the old segment. Releasing last means a failure in the middle leaves the traveller with too much, never with nothing. Cancellations refund whatever the fare rules allow, as a new payment operation, and put the seats back in their bucket.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Cached price is stale | Traveller selects a fare that no longer exists | Live re-price before holding; show the new price; never charge from cache |
+| GDS or airline slow during search | Cache misses hang | Serve stale beyond TTL with a "prices may have changed" flag; timeouts per supplier |
+| Airline times out during ticketing | Card authorized, ticket status unknown | Booking stays `paying`; recovery asks the airline; void only when sure there is no ticket |
+| Sweeper stops | Expired holds keep blocking seats | Safe but wasteful: alert on the oldest live hold; confirmation still checks `expires_at` |
+| Double click on "Pay" | Two payment requests | Idempotency key, and only one `held → paying` update can succeed |
+| Flash sale on one flight | Every hold hits one inventory row | Row-lock serialisation handles tens per second; beyond that, a waiting room in front |
+| Crash after capture, before `ticketed` | Booking looks unpaid | Saga log resumes; reconciliation compares captures with tickets |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Split the problem at once: "Shopping is a thousand times bigger and can be stale, so it is a cache; booking is small and must be exact, so it is a relational database with conditional updates." Then hold seats with a single `UPDATE … WHERE capacity - sold - held >= n`, explain how expiry and payment race and who wins, and run payment and ticketing as a saga that authorizes first and captures last. Bonus points for fare buckets and overbooking, and for making your own hold expire before the airline's.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Two travellers press Book for the last seat in a fare bucket at the same moment. Which approach guarantees only one succeeds?" options={["Read the free count, then UPDATE if it is above zero", "UPDATE inventory SET held = held + 1 WHERE … AND capacity - sold - held >= 1, and check the row count", "Keep a count of free seats in the search cache", "Give every hold a 15-minute TTL"]} answer={1}>
+
+The conditional `UPDATE` checks and changes the row in one atomic step under a row lock; the loser matches zero rows and gets `409`. Reading first and writing second leaves a window in which both see one free seat. The search cache is deliberately stale, and a TTL decides when a hold ends, not whether two can start.
+
+</MCQ>
+
+<MCQ q="Why does the booking saga authorize the card before ticketing but capture only after?" options={["Capturing first is faster", "If ticketing fails, a void releases the hold with no money moved, instead of a refund", "Airlines require captured funds before ticketing", "Authorizations never expire"]} answer={1}>
+
+Authorization proves the card can pay without moving money. Ticketing is the step most likely to fail, and if it does, voiding an authorization is clean and immediate for the traveller. Capturing first would turn every ticketing failure into a refund: money out and back, possible fees, and a customer who sees a charge for a flight they do not have.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="From 100 million searches a day and a look-to-book ratio of 1,000:1, derive search and booking rates. What does that say about the design?">
+
+100 M ÷ 86,400 s ≈ 1,200 searches per second, about 3,500 at a ×3 peak. Bookings are 100 k a day, about 1.2 per second. Shopping must be served from a cache, because thousands of slow supplier calls a second are neither fast nor affordable; booking is small enough for one relational database where correctness is cheap.
+
+</Question>
+
+<Question q="A traveller's hold expires while they are typing their card number. What happens when they press Pay?">
+
+The `held → paying` update requires `status = 'held'` and enough time left, so it matches no row (or the sweeper already moved it to `expired`). The API answers `409`; the app re-prices and tries a new hold, which succeeds only if seats are still free. The card is never touched.
+
+</Question>
+
+<Question q="Why must our hold on another airline's flight expire before that airline's own hold does?">
+
+Otherwise the airline can release the seats while our booking still shows them held, and we could authorize the card and then fail to ticket. Expiring ours first means that, from our side, a live hold always corresponds to seats the airline is still holding.
+
+</Question>
+
+<Question q="The ticketing call times out after the card was authorized. Should the saga void the authorization immediately?">
+
+No. A timeout is an unknown outcome: the tickets may have been issued. The booking stays in `paying` and the saga, or a recovery job, asks the airline. If tickets exist, it captures and finishes; only if they do not does it void the authorization and release the seats.
+
+</Question>
+
+<Question q="How do you hold a connecting itinerary atomically?">
+
+If all segments are in your own inventory, take all the bucket updates in one database transaction: if any matches zero rows, roll back and nothing is held. If segments belong to different airlines, no transaction spans them, so hold them in sequence and release earlier holds if a later one fails, which is a small saga.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Look-to-book around 1,000:1 makes shopping a cache problem and booking a correctness problem. Keep them apart.
+- Inventory is a count per fare bucket; capacity can exceed seats on purpose.
+- Hold with one conditional `UPDATE`; never read availability and then write.
+- Holds expire; the race between expiry and payment is decided by a conditional state change, not by timing.
+- Authorize, ticket, then capture. Compensate with a void, and treat every timeout as unknown.
+- Re-price before taking money, and make your hold expire before the supplier's.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [PostgreSQL: transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html): how `UPDATE` re-checks its `WHERE` clause after waiting for a row lock under Read Committed.
+- [Garcia-Molina and Salem, "Sagas" (1987)](https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf): the original paper on long-lived transactions with compensating steps.
+- [Saga pattern](https://microservices.io/patterns/data/saga.html): orchestration and choreography in service architectures.
+- [IATA: New Distribution Capability (NDC)](https://www.iata.org/en/programs/airline-distribution/retailing/ndc/): the industry standard for selling airline offers directly, alongside GDSs.
+- Related cases: [ticket booking](/system-design/cases/ticket-booking/), [hotel reservation](/system-design/cases/hotel-reservation/) and the [payment system](/system-design/cases/payments/).
+
+</Reading>

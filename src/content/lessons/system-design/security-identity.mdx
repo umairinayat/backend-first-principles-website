@@ -1,0 +1,415 @@
+---
+title: "Security and Identity"
+kind: concepts
+number: 9
+module: building-blocks
+summary: "Logging users in with OAuth and OpenID Connect, verifying and rotating JWTs, and authenticating every service-to-service call with mutual TLS."
+concepts:
+  - { id: "oauth", title: "OAuth 2.0 and OpenID Connect", type: flow }
+  - { id: "jwt", title: "JSON Web Tokens (JWT)", type: interactive }
+  - { id: "mtls-zero-trust", title: "Certificates, mTLS and Zero Trust", type: flow }
+---
+
+<Outcomes>
+
+- Build a PKCE pair and read a code-for-token exchange header by header.
+- Verify a JWT in the right order, and explain why pinning algorithms stops forged tokens.
+- Rotate a signing key without logging anyone out, and size a revocation deny-list.
+- Read a workload certificate and explain what each side checks in TLS 1.3 mutual authentication.
+
+</Outcomes>
+
+## OAuth 2.0 and OpenID Connect
+
+<Lead>OAuth lets a user grant an app limited access to their data at another service without sharing their password. OpenID Connect adds identity on top, which is how "Sign in with Google" works. The authorization code flow with PKCE is the modern default for web and mobile apps.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u","User’s browser",100,190,"client"],["app","Your app (client)",340,70,"svc"],["as","Authorization server (Google)",600,190,"lb"],["rs","Resource API",340,320,"svc"]],"scenarios":[{"name":"Authorization code + PKCE","steps":[["u","app","click \"Sign in with Google\"","The app creates a random code_verifier and sends its hash (code_challenge)."],["app","u","redirect to Google + challenge, state","state protects against CSRF."],["u","as","login + consent","The user authenticates with Google directly; your app never sees the password."],["as","u","redirect back ?code=…","A short-lived, one-time authorization code."],["u","app","code",""],["app","as","code + code_verifier","Back channel: exchange the code, proving it is the same app (PKCE)."],["as","app","access token + ID token (+ refresh)","ID token (JWT) says who the user is; access token grants scoped API access.","ok"],["app","rs","Authorization: Bearer token","Call APIs with the access token until it expires; refresh tokens get new ones.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Roles: resource owner (user), client (your app), authorization server, resource server.
+- Scopes limit what a token can do (read:email, calendar.readonly).
+- Access tokens are short-lived; refresh tokens are long-lived and must be stored securely.
+- Client credentials flow serves machine-to-machine calls.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>No password sharing; revocable, scoped access; single sign-on.</Pro>
+  <Con>Many moving parts; misconfigured redirects and token storage are common vulnerabilities.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+The [authentication chapter](/backend/authentication-and-authorization/) walks through the redirect. Here is what the backend does:
+
+1. **The PKCE pair.** The client keeps a random `code_verifier` (43 to 128 characters) and sends `code_challenge = BASE64URL(SHA-256(verifier))` with `code_challenge_method=S256`.
+2. **The code** returns on the redirect with `state` (and `iss`, under RFC 9207). It is single-use and short-lived: RFC 6749 recommends at most 10 minutes.
+3. **The exchange.** The client posts the code and the verifier to the token endpoint, authenticating with a secret or a signed JWT. The server hashes the verifier and compares it with the stored challenge.
+4. **Using the token.** An API verifies a JWT access token locally (next section), or asks the authorization server about an opaque one (introspection, RFC 7662).
+
+Clients find every endpoint, including `jwks_uri`, in `/.well-known/openid-configuration`. Machine-to-machine calls skip steps 1 and 2 with `grant_type=client_credentials`.
+
+```wire http label="POST https://auth.example.com/oauth/token" dir="notes app → authorization server" title="The code exchange: a form in, JSON out"
+POST /oauth/token HTTP/1.1
+Host: auth.example.com
+Authorization: Basic bm90ZXMtYXBwOnMzY3JldA==  # base64("notes-app:s3cret")
+Content-Type: application/x-www-form-urlencoded  # One line on the wire, split below
+  # 
+grant_type=authorization_code  # Trading a code
+&code=SplxlOBeZQQYbYS6WxSbIA  # From the redirect: single use
+&redirect_uri=https%3A%2F%2Fnotes.example.com%2Fcallback  # Must equal the one in the request
+&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk  # PKCE: proves this client started it
+```
+
+```wire http label="Response" dir="authorization server → notes app" title="Tokens come back with caching forbidden"
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store  # RFC 6749 requires it on any response with tokens
+Pragma: no-cache  # ^
+  # 
+{"access_token":"eyJhbGciOiJSUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6IjIwMjYtMTIifQ…",  # A JWT typed at+jwt (RFC 9068), or an opaque string
+ "token_type":"Bearer","expires_in":900,  # 15 minutes
+ "refresh_token":"rt_8Hq…",  # Optional: the server decides
+ "id_token":"eyJhbGciOiJSUzI1NiJ9…",  # OpenID Connect: who signed in, for this app
+ "scope":"openid email notes.read"}  # What was actually granted
+```
+
+### Worked example: a PKCE pair
+
+Use RFC 7636's test vector as a unit test: the verifier `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk` must give `E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM` (checked with Node.js and Python).
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="pkce.js"
+import { randomBytes, createHash } from 'node:crypto';
+
+const verifier = randomBytes(32).toString('base64url');                     // 43 characters
+const challenge = createHash('sha256').update(verifier).digest('base64url'); // no padding
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="pkce.py"
+import base64, hashlib, secrets
+
+verifier = secrets.token_urlsafe(32)  # 43 characters
+digest = hashlib.sha256(verifier.encode("ascii")).digest()
+challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="pkce.go"
+b := make([]byte, 32)
+rand.Read(b) // crypto/rand
+verifier := base64.RawURLEncoding.EncodeToString(b) // 43 characters, no padding
+sum := sha256.Sum256([]byte(verifier))
+challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+```
+
+</Tab>
+</Tabs>
+
+### Common mistakes
+
+- **Loose redirect URI matching:** prefix or wildcard rules let an attacker route the code to their page. RFC 9700 requires exact matching.
+- **Not checking `state`:** an attacker can complete a login with their own code in your browser (login CSRF).
+- **An access token as proof of login:** it says what the bearer may do, not who signed in. Use the ID token, with `aud` equal to your client ID.
+
+<Callout kind="production" title="Preview environments and wildcard redirects">
+
+Preview deployments with random hostnames tempt teams to register `https://*.example.dev/callback`. Exact matching forbids it: route previews through one registered callback, or give them their own client. The only exception is the port of a native app's `localhost` redirect.
+
+</Callout>
+
+<UseWhen>Social login, SSO for employees, third-party API access.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Use a proven provider or library; never hand-roll OAuth.
+
+</Callout>
+
+<Related>[Ch. 8: Authentication and Authorization](/backend/authentication-and-authorization/)</Related>
+
+## JSON Web Tokens (JWT)
+
+<Lead>A JWT is a signed JSON document: header, payload (claims) and signature, base64url-encoded and joined by dots. Anyone can read it; only the holder of the key can produce a valid signature. Sign a token, tamper with it, and verify it.</Lead>
+
+<Viz kind="jwt" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- header.payload.signature, where the signature covers the two encoded parts joined by a dot: HMAC-SHA256 with a shared secret for HS256, or an RSA/ECDSA signature for RS256/ES256.
+- Claims: sub (user), exp (expiry), iat, iss, aud, plus custom ones like role.
+- Servers verify signature, expiry, issuer and audience; no database lookup needed.
+- The payload is encoded, not encrypted: never put secrets in it.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Stateless verification across many services.</Pro>
+  <Con>Hard to revoke before expiry; large tokens; dangerous if algorithms are not pinned (alg: none).</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A verifier should work in this order (RFC 7519, RFC 8725):
+
+1. **Split and decode.** Exactly three base64url parts; five parts would be an encrypted JWE.
+2. **Choose the key from configuration.** Look up the header's `kid` in the issuer's cached JWKS. Ignore `jku`, `x5u` and `jwk` headers: they let a token name its own key.
+3. **Check `alg` against the key.** An RSA key verifies RS256 or PS256 only; `none` is never allowed.
+4. **Verify the signature** over the ASCII bytes of `header.payload`, the encoded strings as received.
+5. **Validate claims:** `exp` and `nbf` with a small leeway (30 to 60 s), `iss` exactly, `aud` containing this API, and `typ` where set (`at+jwt` for RFC 9068 access tokens).
+6. **Only then** read `sub`, `scope` and roles.
+
+Step 3 stops algorithm confusion: the attacker sends `"alg":"HS256"` with an HMAC keyed by the server's RSA public key. A library that trusts the header's `alg` accepts it, so anyone can forge tokens.
+
+The algorithm also sets the token's size, which every request carries:
+
+```chart bar unit="chars" title="Signature length in a JWT (base64url, no padding)"
+HS256 (32-byte HMAC): 43
+ES256 or EdDSA (64 bytes): 86
+RS256, 2048-bit key (256 bytes): 342
+RS256, 4096-bit key (512 bytes): 683 {warn}
+```
+
+### Worked example: rotating the signing key
+
+Tokens live 15 minutes. Verifiers cache the JWKS for up to 10 minutes and refetch on an unknown `kid` (jose's `createRemoteJWKSet` defaults: a 10-minute cache, 30 seconds between refetches). Publish first, sign later, remove last:
+
+```timeline title="Rotating from key A to key B with 15-minute tokens" unit="min"
+JWKS lists key A | 0-31 ok "published"
+JWKS lists key B | 0-45 ok "published"
+Issuer signs with | 0-15 cpu "A", 15-45 io "B"
+Verifier caches | 0-10 wait "up to 10 min to see B"
+Last A tokens | 15-31 idle "expire by 15 + 15 + 1 min"
+mark 15 "switch signer" {accent}
+mark 31 "remove A" {warn}
+```
+
+Removing A at minute 31 covers the last A-signed token plus a minute of leeway. Nobody is logged out.
+
+For emergencies, keep a deny-list of `jti` values that expire with the token: `SET denied:9f2c… 1 EXAT 1797066900` in Redis. It holds one token lifetime of revocations: 1,000 a day with 15-minute tokens is 1,000 × 15 / 1,440 ≈ 10 live entries.
+
+### Common mistakes
+
+- **Using `kid` unsafely:** as a file path or in SQL it is an injection point. Treat it as a key into a fixed set.
+- **Accepting ID tokens at the API:** an ID token's `aud` is the client app. Check `aud`, and `typ` where present.
+- **Leeway in hours:** it extends every token. Fix the clocks instead.
+
+<Callout kind="production" title="When the JWKS endpoint is down">
+
+If the key endpoint fails and a verifier's cache expires, every request is rejected. Keep using keys you hold while refetching fails, alert on fetch errors, and rate-limit refetches for unknown `kid`s so forged tokens cannot flood your provider.
+
+</Callout>
+
+<UseWhen>Short-lived access tokens between services; ID tokens from OpenID Connect.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Pair short expiry (5–15 min) with refresh tokens, and keep a deny-list for emergencies.
+
+</Callout>
+
+<Related>[Ch. 8: Authentication and Authorization](/backend/authentication-and-authorization/)</Related>
+
+## Certificates, mTLS and Zero Trust
+
+<Lead>TLS certificates prove a server’s identity through a chain of trust up to a root CA. Mutual TLS also makes the client prove its identity, which is how zero-trust networks authenticate every service-to-service call.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["ca","Internal CA",390,50,"db"],["a","Orders service",150,220,"svc"],["b","Payments service",630,220,"svc"],["pol","Policy: orders may call payments",390,340,"svc"]],"scenarios":[{"name":"Mutual TLS","steps":[["ca","a","issue short-lived cert (spiffe://orders)","Each workload gets a certificate naming its identity, renewed automatically (SPIFFE/SPIRE, service mesh).","async"],["ca","b","issue cert (spiffe://payments)","","async"],["a","b","ClientHello","Orders connects to payments."],["b","a","server cert + request client cert","Payments proves who it is and asks the caller to do the same."],["a","b","client cert + proof of key","Both sides check the other’s chain up to the trusted CA."],["b","pol","is orders allowed?","Authorization by identity, not by IP address or network location."],["pol","b","allow","","ok"],["b","a","encrypted response","Encrypted and mutually authenticated.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Chain of trust: leaf certificate → intermediate CA → root CA in the trust store.
+- Certificates expire; automate issuance and rotation (ACME, cert-manager, mesh CAs).
+- Zero trust: never trust the network; authenticate and authorise every request.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Strong service identity; encryption everywhere; limits lateral movement after a breach.</Pro>
+  <Con>Certificate management complexity; debugging TLS errors.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+1. **What a verifier checks.** A chain to a trusted root with valid signatures and dates, every issuer marked as a CA, and a leaf whose extended key usage allows the role (`serverAuth` or `clientAuth`). Names come from the Subject Alternative Name (RFC 9525 forbids using the Common Name to identify a service); for workloads it holds a URI such as a SPIFFE ID.
+2. **The handshake.** In TLS 1.3 the server asks for a client certificate in its first flight. The client answers with its certificate and a CertificateVerify, a signature over the handshake that proves it holds the private key. Both certificates travel encrypted, and no round trip is added.
+3. **Identity, then policy.** The server maps the verified identity (`spiffe://example.org/ns/shop/sa/orders`) to a rule such as "orders may call POST /charge"; the caller's IP plays no part. That is zero trust (NIST SP 800-207): no trust from network location, access granted per session to each resource.
+4. **Rotation instead of revocation.** SPIRE issues X.509 SVIDs for 1 hour by default and Istio workload certificates last 24 hours, so a stolen key is useful only until its certificate expires.
+
+```sequence title="Mutual TLS in TLS 1.3: braces mark encrypted messages"
+C: Orders [service] (client)
+S: Payments [service] (server)
+bracket 1 RTT
+C -> S: ClientHello + key_share
+S --> C: ServerHello + key_share
+    {EncryptedExtensions}
+    {CertificateRequest}
+    {Certificate, CertificateVerify}
+    {Finished}
+endbracket
+C => S: {Certificate, CertificateVerify}
+    {Finished}
+note over S: chain, SAN, EKU, then policy
+C => S: POST /charge
+S --> C: 200 OK {ok}
+```
+
+### Worked example: a one-hour workload certificate
+
+A private CA issued this certificate for orders with OpenSSL 3.5 (real output):
+
+```wire label="openssl x509 -in orders.crt -noout -subject -issuer -dates -ext subjectAltName,extendedKeyUsage" title="What the payments service checks in the client's certificate"
+subject=O=Example  # No Common Name needed
+issuer=O=Example, CN=Example Internal CA  # A private CA, not a public one
+notBefore=Dec 12 14:19:00 2026 GMT  # One hour
+notAfter=Dec 12 15:19:00 2026 GMT  # ^
+X509v3 Extended Key Usage:  # Usable as server and as client
+    TLS Web Server Authentication, TLS Web Client Authentication  # ^
+X509v3 Subject Alternative Name:  # The identity policies refer to
+    URI:spiffe://example.org/ns/shop/sa/orders  # ^
+```
+
+Against a server that requires client certificates (`openssl s_server -Verify 1`):
+
+```text title="openssl s_client, with and without a client certificate (real output, trimmed)" frame="terminal"
+$ openssl s_client -connect 127.0.0.1:18443 -CAfile ca.crt -cert orders.crt -key orders.key \
+    -verify_hostname payments.shop.svc -brief
+CONNECTION ESTABLISHED
+Protocol version: TLSv1.3
+Verification: OK
+Verified peername: payments.shop.svc
+$ openssl s_client -connect 127.0.0.1:18443 -CAfile ca.crt -brief
+CONNECTION ESTABLISHED
+Protocol version: TLSv1.3
+…:error:0A00045C:SSL routines:ssl3_read_bytes:tlsv13 alert certificate required:…:SSL alert number 116
+```
+
+The second client still printed `CONNECTION ESTABLISHED`: in TLS 1.3 it finishes its side before the server checks, so the rejection (alert 116) arrives on the first read.
+
+### Common mistakes
+
+- **Verification switched off:** `InsecureSkipVerify`, `rejectUnauthorized: false` or `verify=False`, added "for now".
+- **Public CAs for client certificates:** trust the system store and any publicly issued certificate passes. Use a private CA; check the SAN.
+- **Identity in a header:** TLS ends at the load balancer and the backend trusts an `X-Client-Cert` header anyone reaching it can set.
+
+<Callout kind="production" title="Expiry is an outage you can schedule">
+
+Expired certificates, often an intermediate CA or a forgotten internal endpoint, have caused many large outages. Monitor `notAfter` everywhere, CAs included; renew at about two-thirds of the lifetime; alert when a renewal fails, not at expiry.
+
+</Callout>
+
+<UseWhen>Service meshes, internal APIs handling sensitive data, regulated environments.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention short-lived certificates: rotation becomes routine and stolen certs expire quickly.
+
+</Callout>
+
+<Related>[Ch. 20: Backend Security](/backend/security/) · [Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="An API holds the issuer's RSA public key. An attacker sends a token with `alg: HS256`, signed with HMAC using that public key as the secret. When is it accepted?" options={["Never: HMAC cannot use an RSA key", "When the library takes the algorithm from the token's header instead of a pinned list", "Only if the token has no `kid`", "Only if `exp` is missing"]} answer={1}>
+
+The public key's bytes work as an HMAC secret, so a verifier that lets the header choose HS256 accepts it. Pin the algorithms for each key.
+
+</MCQ>
+
+<MCQ q="In TLS 1.3, a client without a certificate connects to a server that requires one. Where does the client usually see the failure?" options={["The TCP connect fails", "The handshake fails before the client can send data", "The first read fails with a certificate_required alert", "The server answers HTTP 401"]} answer={2}>
+
+The client finishes its side of the handshake first; the server's alert 116 arrives on the next read.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="How is a PKCE code_challenge computed with S256, and how long is the verifier?">
+
+The verifier is 43 to 128 unreserved characters, often 32 random bytes in base64url. The challenge is unpadded base64url of SHA-256 of the verifier. A stolen code is useless without the verifier.
+
+</Question>
+
+<Question q="In what order should an API verify a JWT?">
+
+Pick the key from configuration by `kid`, check `alg` against that key, verify the signature, then check `exp`, `nbf`, `iss`, `aud` (and `typ`). Only then read claims.
+
+</Question>
+
+<Question q="How do you rotate a JWT signing key without logging anyone out?">
+
+Publish the new key, wait out the verifiers' JWKS cache, switch signing, and remove the old key once its last token has expired, plus leeway.
+
+</Question>
+
+<Question q="What does a server check in a client certificate during mTLS?">
+
+The chain to a trusted (usually private) CA, the dates, the extended key usage, and the CertificateVerify signature proving the client holds the key. Then it reads the identity from the SAN and applies policy.
+
+</Question>
+
+<Question q="Why prefer short-lived certificates to revocation lists?">
+
+Revocation checks add latency and fail awkwardly. A one-hour certificate limits a stolen key to an hour, and frequent renewal keeps rotation tested.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Code + PKCE: the challenge goes with the redirect, the verifier to the token endpoint. Access tokens are for APIs, ID tokens for the client.
+- Verify a JWT in order: key from configuration, pinned `alg`, signature, then claims.
+- Rotate keys by publishing first, signing later and removing last; deny-list entries expire with the token.
+- mTLS proves identity on both sides in one round trip; policy decides what that identity may do.
+- Short-lived, auto-rotated certificates replace revocation; monitor expiry.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [RFC 7636: Proof Key for Code Exchange](https://www.rfc-editor.org/rfc/rfc7636): the verifier, the challenge and the test vector.
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700): exact redirect matching, PKCE, refresh token rules.
+- [RFC 8725: JSON Web Token Best Current Practices](https://www.rfc-editor.org/rfc/rfc8725): algorithm pinning, explicit typing, known attacks.
+- [RFC 8446: TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446): the handshake, including CertificateRequest and CertificateVerify.
+- [SPIFFE concepts](https://spiffe.io/docs/latest/spiffe-about/spiffe-concepts/): SPIFFE IDs, SVIDs and trust domains.
+- [NIST SP 800-207: Zero Trust Architecture](https://csrc.nist.gov/pubs/sp/800/207/final): the reference definition of zero trust.
+
+</Reading>

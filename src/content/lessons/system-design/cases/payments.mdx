@@ -1,0 +1,670 @@
+---
+title: "Payment System"
+kind: case
+number: 35
+level: hard
+module: cases-hard
+summary: "Take card payments through a provider without ever charging twice or losing a payment: authorization vs capture, idempotency keys, a state machine with conditional updates, a double-entry ledger, webhooks and daily reconciliation."
+---
+
+A payment system moves very little data and very much money. The traffic is modest, but every request crosses a slow network to a payment provider whose answer can get lost, and both kinds of mistake are expensive: charge a customer twice and you have a support ticket and a chargeback; lose a successful charge and you ship goods for free. This case is about building something that stays correct when every network call can time out, every message can arrive twice, and the only reliable thing is a record you wrote before you acted.
+
+<Outcomes>
+
+- Explain authorization, capture, void and refund precisely, and when each one moves money.
+- Make payment creation safe to retry with idempotency keys, both towards your clients and towards the provider.
+- Model a payment as a state machine and enforce it with conditional updates in the database.
+- Record money in a double-entry ledger that never updates or deletes a row.
+- Handle duplicate and out-of-order webhooks, and catch everything else with reconciliation.
+- Keep card numbers out of your systems and say what that does to PCI DSS scope.
+
+</Outcomes>
+
+## 1. Requirements
+
+We are building the payment service of an online business: checkout calls it, and it talks to one or more payment service providers (PSPs) such as Stripe or Adyen, which talk to the card networks and banks.
+
+<Columns>
+<div>
+
+#### Functional
+
+- Take a card payment for an order: **authorize** it at checkout, **capture** it when the goods ship (or both at once for digital goods).
+- Cancel an uncaptured authorization (**void**); refund a captured payment in full or in part.
+- Receive provider events (webhooks) and keep each payment's status current.
+- Keep an auditable ledger of every money movement, and pay merchants or sellers from it.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **No double charges and no lost payments**, even when calls time out and clients retry.
+- Strong consistency for payment state and ledger balances; a full audit trail.
+- Checkout stays available; a few seconds of latency is acceptable, a wrong answer is not.
+- Raw card numbers never touch our servers (PCI DSS).
+
+</div>
+</Columns>
+
+Out of scope, and worth saying so: being a card network or acquirer ourselves, fraud scoring (see [fraud detection](/system-design/cases/fraud-detection/)), stored-value balances (see [digital wallet](/system-design/cases/digital-wallet/)), currency conversion, tax and subscription billing.
+
+### Four words that interviewers listen for
+
+| Operation | What happens | Does money move? |
+| --- | --- | --- |
+| **Authorize** | The issuing bank approves the amount and places a hold on the cardholder's available funds or credit | No. Only a hold |
+| **Capture** | The merchant asks to collect an authorized amount (all of it or less); clearing and settlement follow, usually over a day or more | Yes |
+| **Void** | Release an authorization before capture | No. The hold is removed |
+| **Refund** | Return some or all of a captured amount | Yes, back to the cardholder |
+
+An authorization that is never captured **expires** after a window set by the card network and the provider, often around a week. That is why capture-on-shipment needs a plan for slow warehouses: capture before the window closes, or authorize again.
+
+## 2. Estimates
+
+One assumption, **10 million payments a day**, and a few ratios that are also assumptions. Round hard.
+
+```text title="Back of the envelope"
+Payments   10 M / day ÷ 86,400 s                        ≈ 115 /s   (peak ×5 ≈ 600 /s)
+PSP calls  authorize + capture = 2 per payment          ≈ 230 /s   (peak ≈ 1,200 /s)
+Webhooks   ~3 provider events per payment               ≈ 350 /s
+Ledger     ~6 lines per payment (capture + settlement)  = 60 M rows / day
+           60 M × ~100 B ≈ 6 GB / day                   ≈ 2.2 TB / year, kept for years
+Payments   10 M × ~1 KB ≈ 10 GB / day                   ≈ 3.6 TB / year
+Latency    our own work: a few ms; one PSP authorization: hundreds of ms to seconds
+```
+
+Three conclusions shape the design:
+
+1. **Scale is not the hard part.** 600 payments per second at peak, each a handful of small writes, fits on one well-run Postgres primary. We can shard by merchant later; we start with a single relational database because we want transactions across the payment, the ledger and the outbox.
+2. **All the uncertainty sits in one slow external call.** Our own work takes milliseconds; the provider takes up to seconds and sometimes never answers. The design is mostly about what to do when it does not.
+3. **The data is forever.** Ledger rows are never updated or deleted, and accounting rules require keeping them for years. Partition by month and plan for terabytes.
+
+## 3. API
+
+Creating a payment is a `POST` that **must** carry an idempotency key. The client generates it once per checkout attempt and sends the same key on every retry:
+
+```wire http label="POST https://api.pay.example/v1/payments" dir="checkout → payment service" title="Create and authorize a payment"
+POST /v1/payments HTTP/1.1  # One payment per order
+Host: api.pay.example  # Internal or public API host
+Authorization: Bearer sk_live_…  # Identifies the merchant: keys are scoped per merchant
+Idempotency-Key: 5d0c4e1a-2f6b-4d8e-9a71-3c2b8f0e6d15  # Same key on every retry of this attempt
+Content-Type: application/json  # How to read the body
+Content-Length: 83  # ^
+  # Empty line: headers end
+{"orderId":"ord_8812","amount":4999,"currency":"USD","paymentMethod":"pm_tok_7Hq2"}  # 4999 cents; a PSP token, never a card number
+```
+
+```wire http label="Response" dir="payment service → checkout" title="201 Created: the payment exists and is authorized"
+HTTP/1.1 201 Created  # The PSP approved the authorization
+Location: /v1/payments/pay_3Kx9  # Poll here if you ever need to
+Content-Type: application/json  # How to read the body
+Content-Length: 70  # ^
+  # Empty line: headers end
+{"id":"pay_3Kx9","status":"authorized","amount":4999,"currency":"USD"}  # Exactly 70 bytes
+```
+
+Amounts are **integers in the currency's minor unit** (cents here). Floating point cannot represent 0.10 exactly, and a ledger that is off by a fraction of a cent does not reconcile.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/payments` | Create and authorize (`capture: true` to do both) | `201` decided, `202` outcome still pending | `400` no key, `409` same key in flight, `422` key reused with a different body |
+| `POST /v1/payments/{id}/capture` | Capture all or part of an authorization | `200` | `409` not in `authorized` |
+| `POST /v1/payments/{id}/void` | Release an uncaptured authorization | `200` | `409` already captured |
+| `POST /v1/payments/{id}/refunds` | Refund all or part (needs its own key) | `201` | `409` not captured, `422` more than remains |
+| `GET /v1/payments/{id}` | Current status | `200` | `404` |
+| `POST /webhooks/psp` | Provider events | `200`, also for duplicates | `400` bad signature |
+
+A declined card is a **business outcome, not an error**: the payment exists, its status is `declined`, and the response says why. The `400`/`409`/`422` split for idempotency keys follows the IETF draft on the `Idempotency-Key` header.
+
+## 4. Data model
+
+One relational database holds everything that must change together. The access patterns are "find by idempotency key", "find by payment id", "find by the PSP's id" (for webhooks), and "append to the ledger".
+
+```sql title="schema.sql"
+CREATE TABLE payments (
+  id              text PRIMARY KEY,                 -- 'pay_3Kx9'
+  merchant_id     text   NOT NULL,
+  order_id        text   NOT NULL,
+  amount_minor    bigint NOT NULL CHECK (amount_minor > 0),
+  currency        char(3) NOT NULL,                 -- ISO 4217
+  status          text   NOT NULL,                  -- created, pending, authorized, declined, captured, voided, refunded
+  captured_minor  bigint NOT NULL DEFAULT 0,
+  refunded_minor  bigint NOT NULL DEFAULT 0 CHECK (refunded_minor <= captured_minor),
+  psp_payment_id  text UNIQUE,                      -- the provider's id: webhooks look us up by it
+  captured_at     timestamptz,                      -- reconciliation matches on it
+  version         int    NOT NULL DEFAULT 0,        -- bumped on every transition
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+-- One live payment per order: a client that retries with a NEW key still cannot charge twice.
+CREATE UNIQUE INDEX one_live_payment_per_order ON payments (merchant_id, order_id)
+  WHERE status NOT IN ('declined', 'voided');
+
+CREATE TABLE idempotency_keys (
+  merchant_id   text NOT NULL,
+  key           text NOT NULL,
+  request_hash  text NOT NULL,                      -- same key + different body → 422
+  response      jsonb,                              -- NULL while the first request is in flight
+  locked_until  timestamptz NOT NULL,               -- a crashed request releases the key after this
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (merchant_id, key)
+);
+
+CREATE TABLE processed_events (                      -- webhook deduplication
+  psp_event_id  text PRIMARY KEY,
+  received_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE outbox (                                -- events for other services, written in the same transaction
+  id bigserial PRIMARY KEY, topic text NOT NULL, payload jsonb NOT NULL, sent_at timestamptz
+);
+```
+
+The ledger is three more tables. An **entry** is one business event; its **lines** say which accounts it touches. Debits are positive, credits negative, and every entry must sum to zero:
+
+```sql title="ledger.sql"
+CREATE TABLE accounts (
+  id        text PRIMARY KEY,                       -- 'psp_receivable', 'merchant_payable:m_42', 'bank'
+  type      text NOT NULL CHECK (type IN ('asset', 'liability', 'revenue', 'expense')),
+  currency  char(3) NOT NULL
+);
+CREATE TABLE journal_entries (
+  id          bigserial PRIMARY KEY,
+  payment_id  text REFERENCES payments(id),
+  kind        text NOT NULL,                        -- capture, settlement, refund, chargeback, payout
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE ledger_lines (
+  entry_id      bigint NOT NULL REFERENCES journal_entries(id),
+  account_id    text   NOT NULL REFERENCES accounts(id),
+  amount_minor  bigint NOT NULL,                    -- debit > 0, credit < 0
+  PRIMARY KEY (entry_id, account_id)
+);
+-- The service role gets INSERT and SELECT only: no UPDATE, no DELETE, ever.
+```
+
+Why these keys: the idempotency table's primary key is exactly the lookup every create does, and its uniqueness is what makes "first request wins" atomic. `psp_payment_id` is unique because webhooks arrive with the provider's id, not ours. The partial unique index on `(merchant_id, order_id)` is a second line of defence for the most common double-charge bug: a client that generates a fresh key on every retry.
+
+## 5. Architecture
+
+```arch title="Payment system: the money path, the event path and the daily check"
+direction down
+user: Checkout [browser]
+api: Payment service × N [server] (API + webhooks, stateless)
+psp: Payment provider [payment] (tokens, cards, settlement)
+db: Postgres [db] (payments, keys, ledger, outbox)
+bus: Payment events [stream] (Kafka)
+rec: Reconciliation [cron] (daily)
+user -> api: pay(order, token) {main}
+user => psp: card number → token
+api -> db {main}
+api => psp: authorize, capture
+psp ~> api: signed webhooks
+db ~> bus: outbox relay
+psp -> rec: settlement report
+db -> rec: our records
+```
+
+The card number goes from the customer's browser **straight to the provider**, through fields the provider hosts, and comes back as a token. Our servers only ever see `pm_tok_…`. Provider webhooks land on the same stateless service, on their own endpoint. Everything that must be consistent lives in one Postgres database, so a status change, its ledger lines and its outgoing event commit together. Other services (orders, shipping, email) learn about payments from the event stream, fed by a relay that reads the outbox table, never by calling us in the middle of a transaction.
+
+Press Play to watch a charge, the webhook and the daily reconciliation:
+
+<Viz kind="flow" spec={{"nodes":[["c","Checkout",70,190,"client"],["pay","Payment service",280,190,"svc"],["db","Payments DB + ledger",500,70,"db"],["psp","Provider (Stripe)",700,190,"ext"],["wh","Webhook receiver",500,320,"svc"],["rec","Reconciliation job",280,330,"svc"]],"scenarios":[{"name":"Charge","steps":[["c","pay","POST /payments (key)","The idempotency key makes retries safe."],["pay","db","insert pending","Record the payment before calling the provider."],["pay","psp","create charge (same key)","Pass an idempotency key to the provider too."],["psp","pay","processing","Card networks may take time; the result is asynchronous."],["psp","wh","payment_succeeded webhook","Verify the signature, deduplicate by event ID.","async"],["wh","db","status=succeeded + ledger entries","Status change and double-entry ledger rows in one transaction.","ok"],["rec","psp","daily settlement report","Reconciliation compares the provider’s records with the ledger and flags mismatches."]]}]}} />
+
+### Creating a payment when the provider times out
+
+```sequence title="Write first, call second, and treat a timeout as unknown"
+C: Checkout [server]
+P: Payments [server]
+D: Postgres [db]
+S: Provider [payment]
+C -> P: POST /v1/payments
+    Idempotency-Key: 5d0c…
+P -> D: claim key, insert row
+D --> P: pay_3Kx9 (pending)
+P => S: authorize 49.99 USD
+    Idempotency-Key: pay_3Kx9:authorize
+S -x P: timeout, outcome unknown
+note over P: Not a failure: retry, same key
+P => S: authorize (same key)
+S --> P: approved (replayed) {ok}
+P -> D: authorized if pending
+P -> D: save response for key
+P --> C: 201 authorized {ok}
+```
+
+Two keys are in play. The client's key protects **us** from the client's retries. Our own key, derived from the payment id, protects the **provider** from our retries: if the first authorization did reach the bank, the provider recognises the key and returns the original result instead of authorizing twice. Stripe, for example, documents exactly this behaviour for its `Idempotency-Key` header.
+
+## 6. The state machine and idempotent creation
+
+A payment is a small state machine. Every transition is one conditional `UPDATE`, so two actors racing (our API thread and a webhook, say) cannot both win, and an old event can never move a payment backwards.
+
+```state title="A card payment's lifecycle"
+direction down
+created: Created
+pending: Pending at provider {warn}
+authorized: Authorized {info}
+declined: Declined {err}
+captured: Captured {ok}
+voided: Voided {muted}
+refunded: Refunded {muted}
+created -> pending: sent to provider
+pending -> authorized: approved
+pending -> declined: declined
+authorized -> captured: capture
+authorized -> voided: void or expiry
+captured -> refunded: refund in full
+```
+
+`created` and `pending` look redundant but are not. `created` means **we certainly have not called the provider**, so a crash there is harmless. `pending` means **we may have**, so a crash there must be resolved by asking the provider, never by guessing. Partial refunds stay in `captured` and add to `refunded_minor`; a customer step such as 3-D Secure adds one more state (`requires_action`) between `pending` and `authorized`.
+
+The heart of the service is creating a payment exactly once. Here it is with the database calls behind a small interface; each method is one SQL statement, shown in the comments:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="payments.js"
+import { createHash } from 'node:crypto';
+
+// Which states each state may move to. Anything else is refused, never overwritten.
+const NEXT = {
+  created:    ['pending'],
+  pending:    ['authorized', 'declined'],
+  authorized: ['captured', 'voided'],
+  captured:   ['refunded'],
+};
+const sources = (to) => Object.keys(NEXT).filter((s) => NEXT[s].includes(to));
+
+// db.updateIf runs: UPDATE payments SET status = $3, version = version + 1
+//                   WHERE id = $1 AND status = ANY($2) RETURNING *
+export async function transition(db, id, to) {
+  const row = await db.updateIf(id, sources(to), to);
+  if (!row) throw new Error(`payment ${id}: no legal move to ${to}`);
+  return row;
+}
+
+export async function createPayment(db, psp, merchantId, key, body) {
+  const canonical = JSON.stringify(body, Object.keys(body).sort());   // same body, same hash
+  const hash = createHash('sha256').update(canonical).digest('hex');
+  // INSERT INTO idempotency_keys … ON CONFLICT DO NOTHING: exactly one request wins the key
+  if (!(await db.claimKey(merchantId, key, hash))) {
+    const prev = await db.getKey(merchantId, key);
+    if (prev.hash !== hash) return [422, { error: 'key reused with a different request' }];
+    if (!prev.response) return [409, { error: 'original request still in progress' }];
+    return prev.response;                            // replay: same answer, no second charge
+  }
+  const p = await db.insertPayment({ ...body, merchantId, status: 'created' });
+  await transition(db, p.id, 'pending');             // committed BEFORE the provider is called
+  let status = 'pending';
+  try {
+    const r = await psp.authorize(body, `${p.id}:authorize`);  // our own key towards the provider
+    status = r.approved ? 'authorized' : 'declined';
+  } catch {
+    // Timeout or 5xx: the outcome is UNKNOWN. Stay pending; a recovery job asks the provider.
+  }
+  if (status !== 'pending') await db.updateIf(p.id, ['pending'], status); // null: a webhook won
+  const response = [status === 'pending' ? 202 : 201, { id: p.id, status }];
+  await db.saveResponse(merchantId, key, response);
+  return response;
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="payments.py"
+import hashlib, json
+
+# Which states each state may move to. Anything else is refused, never overwritten.
+NEXT = {
+    "created":    ["pending"],
+    "pending":    ["authorized", "declined"],
+    "authorized": ["captured", "voided"],
+    "captured":   ["refunded"],
+}
+
+def sources(to: str) -> list[str]:
+    return [s for s, tos in NEXT.items() if to in tos]
+
+# db.update_if runs: UPDATE payments SET status = %s, version = version + 1
+#                    WHERE id = %s AND status = ANY(%s) RETURNING *
+def transition(db, payment_id: str, to: str) -> dict:
+    row = db.update_if(payment_id, sources(to), to)
+    if row is None:
+        raise ValueError(f"payment {payment_id}: no legal move to {to}")
+    return row
+
+def create_payment(db, psp, merchant_id: str, key: str, body: dict):
+    digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    # INSERT INTO idempotency_keys … ON CONFLICT DO NOTHING: exactly one request wins the key
+    if not db.claim_key(merchant_id, key, digest):
+        prev = db.get_key(merchant_id, key)
+        if prev["hash"] != digest:
+            return 422, {"error": "key reused with a different request"}
+        if prev.get("response") is None:
+            return 409, {"error": "original request still in progress"}
+        return prev["response"]                      # replay: same answer, no second charge
+    p = db.insert_payment({**body, "merchant_id": merchant_id, "status": "created"})
+    transition(db, p["id"], "pending")               # committed BEFORE the provider is called
+    status = "pending"
+    try:
+        r = psp.authorize(body, idempotency_key=f"{p['id']}:authorize")
+        status = "authorized" if r["approved"] else "declined"
+    except (TimeoutError, ConnectionError):
+        pass  # the outcome is UNKNOWN: stay pending; a recovery job asks the provider
+    if status != "pending":
+        db.update_if(p["id"], ["pending"], status)   # None: a webhook won, fine
+    response = (202 if status == "pending" else 201, {"id": p["id"], "status": status})
+    db.save_response(merchant_id, key, response)
+    return response
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="payments.go"
+package payments
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"slices"
+)
+
+// Which states each state may move to. Anything else is refused, never overwritten.
+var next = map[string][]string{
+	"created":    {"pending"},
+	"pending":    {"authorized", "declined"},
+	"authorized": {"captured", "voided"},
+	"captured":   {"refunded"},
+}
+
+func sources(to string) []string {
+	var from []string
+	for s, tos := range next {
+		if slices.Contains(tos, to) {
+			from = append(from, s)
+		}
+	}
+	return from
+}
+
+type Request struct {
+	OrderID       string `json:"orderId"`
+	Amount        int64  `json:"amount"` // minor units: 4999 = 49.99
+	Currency      string `json:"currency"`
+	PaymentMethod string `json:"paymentMethod"` // a provider token, never a card number
+}
+
+type Response struct {
+	Code int
+	Body map[string]string
+}
+
+type Store interface {
+	ClaimKey(ctx context.Context, merchant, key, hash string) (bool, error) // INSERT … ON CONFLICT DO NOTHING
+	GetKey(ctx context.Context, merchant, key string) (hash string, resp *Response, err error)
+	InsertPayment(ctx context.Context, merchant string, r Request) (id string, err error)
+	// UPDATE payments SET status = to WHERE id = id AND status = ANY(from): false when 0 rows
+	UpdateIf(ctx context.Context, id string, from []string, to string) (bool, error)
+	SaveResponse(ctx context.Context, merchant, key string, resp Response) error
+}
+
+type Provider interface {
+	Authorize(ctx context.Context, r Request, idempotencyKey string) (approved bool, err error)
+}
+
+func Transition(ctx context.Context, db Store, id, to string) error {
+	ok, err := db.UpdateIf(ctx, id, sources(to), to)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("payment %s: no legal move to %s", id, to)
+	}
+	return nil
+}
+
+func CreatePayment(ctx context.Context, db Store, psp Provider, merchant, key string, r Request) (Response, error) {
+	raw, _ := json.Marshal(r) // struct fields always marshal in the same order
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])
+	won, err := db.ClaimKey(ctx, merchant, key, hash)
+	if err != nil {
+		return Response{}, err
+	}
+	if !won {
+		prevHash, prev, err := db.GetKey(ctx, merchant, key)
+		switch {
+		case err != nil:
+			return Response{}, err
+		case prevHash != hash:
+			return Response{422, map[string]string{"error": "key reused with a different request"}}, nil
+		case prev == nil:
+			return Response{409, map[string]string{"error": "original request still in progress"}}, nil
+		}
+		return *prev, nil // replay: same answer, no second charge
+	}
+	id, err := db.InsertPayment(ctx, merchant, r)
+	if err != nil {
+		return Response{}, err
+	}
+	if err := Transition(ctx, db, id, "pending"); err != nil { // committed BEFORE the provider is called
+		return Response{}, err
+	}
+	status := "pending"
+	approved, err := psp.Authorize(ctx, r, id+":authorize") // our own key towards the provider
+	if err == nil {
+		status = "declined"
+		if approved {
+			status = "authorized"
+		}
+		if _, err := db.UpdateIf(ctx, id, []string{"pending"}, status); err != nil { // false: a webhook won
+			return Response{}, err
+		}
+	} // else: timeout or 5xx. The outcome is UNKNOWN; stay pending for the recovery job.
+	resp := Response{Code: 201, Body: map[string]string{"id": id, "status": status}}
+	if status == "pending" {
+		resp.Code = 202
+	}
+	return resp, db.SaveResponse(ctx, merchant, key, resp)
+}
+```
+
+</Tab>
+</Tabs>
+
+Run against an in-memory store and a provider that answers once and then times out, the first call returns `201 authorized`, an identical retry returns the same `201` **without calling the provider again**, the same key with `amount: 5999` returns `422`, and a call whose provider request times out returns `202 pending`.
+
+Three details make this correct rather than merely plausible:
+
+- **Write before you call.** The payment row exists, in `pending`, before any request leaves for the provider. A crash at any later point leaves evidence that something may have happened.
+- **A claimed key with no response is "in flight".** If the process dies after claiming it, `locked_until` (say one minute) lets a later retry take the key over and continue from whatever state the payment reached.
+- **Pending payments get resolved, not abandoned.** A recovery job picks up payments stuck in `pending` for more than a minute, retries the provider call with the same key or looks the attempt up by the reference we sent, and applies the result through the same conditional transition.
+
+## 7. Deep dives
+
+### Webhooks: duplicates, order and authenticity
+
+Providers deliver events **at least once** and in no guaranteed order. Three rules handle that:
+
+1. **Verify before you parse.** Providers sign each delivery, typically with an HMAC of a timestamp and the raw body under a shared secret. Check it against the raw bytes and reject old timestamps, so a captured request cannot be replayed.
+2. **Deduplicate in the same transaction as the effect.** Record the event id and apply the change together, so a crash cannot apply one without the other:
+
+```sql title="Apply a webhook exactly once"
+BEGIN;
+INSERT INTO processed_events (psp_event_id) VALUES ($1)
+ON CONFLICT DO NOTHING;                -- 0 rows: seen before. COMMIT, answer 200, stop
+UPDATE payments SET status = 'captured', captured_minor = $3, version = version + 1
+WHERE psp_payment_id = $2 AND status = 'authorized';   -- 0 rows: already there, or a stale event
+COMMIT;
+```
+
+3. **Let the state machine discard stale events.** An `authorized` event arriving after `captured` matches no legal transition, changes nothing, and is still answered with `200` so the provider stops retrying.
+
+### The double-entry ledger
+
+The `payments` table says where each payment **is**. The ledger says where the **money** is, and it is the record auditors and finance trust. Capturing 49.99 for merchant `m_42`, with a 2.00 platform fee, writes one entry with three lines, in the same transaction as the status change:
+
+```sql title="Capture: status, ledger and event commit together"
+BEGIN;
+UPDATE payments SET status = 'captured', captured_minor = 4999, version = version + 1
+WHERE id = 'pay_3Kx9' AND status = 'authorized';          -- app checks: 0 rows → ROLLBACK
+WITH e AS (
+  INSERT INTO journal_entries (payment_id, kind) VALUES ('pay_3Kx9', 'capture') RETURNING id
+)
+INSERT INTO ledger_lines (entry_id, account_id, amount_minor)
+SELECT e.id, v.account, v.amount FROM e, (VALUES
+  ('psp_receivable',         4999),   -- the provider now owes us 49.99
+  ('merchant_payable:m_42', -4799),   -- we owe the merchant 47.99
+  ('platform_revenue',       -200)    -- and we earned 2.00
+) AS v(account, amount);
+INSERT INTO outbox (topic, payload) VALUES ('payment.captured', '{"id":"pay_3Kx9"}');
+COMMIT;
+
+-- The invariant, checked continuously: must return no rows.
+SELECT entry_id FROM ledger_lines GROUP BY entry_id HAVING sum(amount_minor) <> 0;
+```
+
+When the provider later pays out, net of its own fee of 1.75, a `settlement` entry debits `bank` 4,824 and `psp_fees` 175 and credits `psp_receivable` 4,999. A refund or chargeback is **another entry** with the signs reversed; nothing is ever edited. An account's balance is the sum of its lines, which can be cached in a balance table updated in the same transaction when reads need to be fast.
+
+<Compare left="Status column only" right="Double-entry ledger">
+<div>
+
+- Easy: one row per payment, update the status.
+- Fees, partial refunds, chargebacks and payouts become ad hoc columns.
+- Answering "how much do we owe merchant 42 right now?" means re-deriving history from current state.
+
+</div>
+<div>
+
+- Every movement is an immutable, balanced entry: the history **is** the data.
+- Any balance at any point in time is a `SUM` with a date filter.
+- Errors show up as entries that do not sum to zero or balances that disagree with the bank.
+
+</div>
+</Compare>
+
+### Reconciliation: the safety net
+
+Idempotency and the state machine make our own records consistent. They cannot tell us whether **the provider** agrees. Every day, load the provider's settlement report into a table and compare:
+
+```sql title="Daily reconciliation: every disagreement is a row"
+SELECT coalesce(s.psp_payment_id, p.psp_payment_id) AS psp_id,
+       p.id, p.status, p.captured_minor, s.gross_minor,
+       CASE WHEN p.id IS NULL             THEN 'provider settled it, we have no capture'
+            WHEN s.psp_payment_id IS NULL THEN 'we captured it, provider did not settle'
+            ELSE 'amounts differ' END AS problem
+FROM (SELECT * FROM settlement_lines WHERE report_date = '2026-12-11') s
+FULL OUTER JOIN (SELECT * FROM payments
+                 WHERE status IN ('captured', 'refunded')
+                   AND captured_at::date = '2026-12-10') p
+  ON p.psp_payment_id = s.psp_payment_id
+WHERE p.id IS NULL OR s.psp_payment_id IS NULL OR p.captured_minor <> s.gross_minor;
+```
+
+Expect noise: captures near midnight land in the next report, and refunds and fees are separate report lines. Mature systems match on a window of days, auto-resolve the known patterns (a lost webhook is fixed by fetching the payment from the provider) and send the rest to a human queue. A third comparison, ledger `bank` account against the actual bank statement, closes the loop.
+
+### PCI DSS scope
+
+PCI DSS applies to any system that stores, processes or transmits card numbers, **and to systems connected to them**. The cheapest control is not to have the data: the provider's hosted fields or payment page collect the card, and we store only the token. That removes our databases, logs and services from most of the scope. In the standard's self-assessment terms, a merchant whose card capture is fully outsourced this way can usually use the short SAQ A, while one that handles card numbers itself faces SAQ D, the full set of requirements. Two rules still apply regardless: never log request bodies from the checkout page wholesale, and never store the card security code, which PCI DSS forbids keeping after authorization.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Provider call times out | Outcome unknown: maybe authorized, maybe not | Stay `pending`; retry with the same provider key or look it up; never guess |
+| Client retries with a **new** key | Two create requests for one order | Unique index on live payments per order; keys derived from the checkout session |
+| Crash after the provider approved, before our update | Payment stuck in `pending` | Recovery job resolves it; the webhook usually gets there first anyway |
+| Webhook delivered twice or out of order | Duplicate or backwards transition | `processed_events` in the same transaction; conditional transitions |
+| Webhook endpoint down for hours | Statuses lag | Provider retries for a period; recovery job polls; reconciliation catches the rest |
+| Provider outage | New payments fail | Route new payments to a second provider; existing authorizations stay with the provider that made them |
+| Postgres primary fails | Writes pause | Synchronous replica and failover: a committed ledger row must never be lost |
+| Ledger entry does not balance | Books are wrong | Reject in the same transaction (deferred check), alert, fix with a correcting entry |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start by separating authorization from capture, then say the sentence that matters: "A timeout is an unknown outcome, not a failure." Show the two idempotency keys (client to us, us to the provider), write-before-call, and a state machine enforced by conditional updates. Then put money in a double-entry ledger in the same transaction as the status change, and finish with reconciliation as the net that catches whatever the rest missed. Mention tokenisation and PCI scope without being asked.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Your service sent an authorization to the provider and the call timed out after 10 seconds. What should it do?" options={["Mark the payment failed and ask the customer to try again", "Retry the authorization with a fresh idempotency key", "Keep the payment pending; retry with the same key or ask the provider for the outcome", "Issue a refund to be safe"]} answer={2}>
+
+The request may have reached the bank and succeeded. Marking it failed invites a second, real charge when the customer retries; a fresh key tells the provider it is a new payment. Retrying with the same key is safe because the provider replays the first result. A refund is impossible before capture, and wrong if nothing was authorized.
+
+</MCQ>
+
+<MCQ q="A customer cancels an order two hours after checkout. The card was authorized but not captured. What should the payment system do?" options={["Refund the payment", "Void the authorization", "Capture it, then refund it", "Nothing: the hold disappears immediately on its own"]} answer={1}>
+
+No money has moved yet, only a hold. Voiding releases the hold and creates no money movement, so there is nothing to refund and no settlement to reconcile. Capturing and refunding moves money twice for no reason. Doing nothing leaves the hold on the customer's available funds until the authorization expires, days later.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the peak provider call rate and the ledger's growth from &quot;10 million payments a day&quot;.">
+
+10 M ÷ 86,400 s ≈ 115 payments per second, about 600 at a ×5 peak. Two provider calls per payment (authorize, capture) gives about 1,200 calls per second at peak. At about six ledger lines per payment (capture and settlement), that is 60 M lines a day; at about 100 bytes each, 6 GB a day or roughly 2.2 TB a year, kept for years.
+
+</Question>
+
+<Question q="Why insert the payment and commit it before calling the provider?">
+
+So that every possible crash leaves evidence. If the process dies after sending the request, a `pending` row tells the recovery job to ask the provider what happened. If the call came first and the process died before writing, a real charge would exist with no record of it on our side until reconciliation, a day later.
+
+</Question>
+
+<Question q="An &quot;authorized&quot; webhook arrives after the payment is already captured. What happens, and what do you answer?">
+
+The conditional update `WHERE status = 'pending'` matches no row, so nothing changes: the state machine has no move from `captured` back to `authorized`. The event id is still recorded, and the endpoint answers `200` so the provider stops redelivering it.
+
+</Question>
+
+<Question q="Why store amounts as integers in minor units?">
+
+Binary floating point cannot represent most decimal fractions exactly (0.1 + 0.2 is not 0.3), so sums drift and ledgers stop balancing. Integers of the smallest unit (cents) add exactly. Currencies differ in their number of minor-unit digits, so store the currency next to every amount.
+
+</Question>
+
+<Question q="What can reconciliation catch that idempotency keys and the state machine cannot?">
+
+Disagreements with the outside world: a capture the provider never settled, a settlement we have no record of (for example after a lost webhook and a failed recovery), different amounts or fees, and the bank account not matching the ledger. Our internal guarantees only make our own records consistent with each other.
+
+</Question>
+
+<Question q="How does using the provider's hosted card fields reduce PCI DSS scope?">
+
+The card number goes from the browser directly to the provider and we receive only a token, so our servers, databases and logs never store, process or transmit card data. That takes them out of most of the standard's scope. Systems that do handle card numbers bring the full set of requirements with them.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Authorization holds funds; capture moves them. Void before capture, refund after.
+- A timeout is an unknown outcome. Write first, call second, retry with the same key, resolve `pending` by asking.
+- Two idempotency keys: the client's protects you, yours protects the provider.
+- Every transition is a conditional `UPDATE` on the current status, so races and stale webhooks lose safely.
+- Money lives in an append-only double-entry ledger, written in the same transaction as the status change.
+- Reconciliation against the provider and the bank catches what everything else missed.
+- Keep card numbers out with tokenisation; it is the biggest PCI scope reduction you can make.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Stripe: idempotent requests](https://docs.stripe.com/api/idempotent_requests): how one large provider stores and replays results by key.
+- [Stripe engineering blog: designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency): keys, retries with backoff, and why timeouts are the hard case.
+- [IETF draft: the Idempotency-Key HTTP header field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/): the 400, 409 and 422 behaviour used in the API table.
+- [PCI Security Standards Council: document library](https://www.pcisecuritystandards.org/document_library/): PCI DSS itself and the self-assessment questionnaires.
+- [Transactional outbox pattern](https://microservices.io/patterns/data/transactional-outbox.html): publishing events reliably from the same transaction as the state change.
+
+</Reading>

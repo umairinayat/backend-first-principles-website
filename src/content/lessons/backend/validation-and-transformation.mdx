@@ -1,0 +1,650 @@
+---
+title: "Validations and"
+subtitle: "Transformations"
+navTitle: "Validation and Transformation"
+kind: chapter
+number: 9
+module: request-lifecycle
+summary: "In which we find the exact place in a backend where incoming data must be checked, see what really happens when it isn’t, meet the kinds of validation, learn why transformation belongs beside it and where coercion bites, write the same schema in Node.js, Python and Go, and settle the frontend-versus-backend question for good."
+epigraph:
+  quote: "Frontend validation is for user experience. Backend validation is for security."
+  cite: "from this chapter"
+legacyId: 9
+---
+
+<Outcomes>
+
+- Place validation and transformation precisely in the request lifecycle, and explain what goes wrong without them.
+- Tell the kinds of validation apart (type, syntactic, semantic, complex) and express each one in a schema.
+- Transform input safely: cast query strings, normalise values, fill in defaults, and avoid the classic coercion traps.
+- Return validation errors that clients can act on: every problem at once, per field, with 400 or 422 on purpose.
+- Explain why the backend must validate even when the frontend does, and why the database still gets the last word.
+
+</Outcomes>
+
+## A Small Topic That Matters
+
+This chapter is about a set of **rules and guidelines** to keep in mind while designing APIs, mostly concerned with **data integrity** and **security**. It is not a large or complicated topic, but it is essential. Get it wrong, and every other part of your backend inherits the damage.
+
+## Where Validation Lives
+
+To see where validation belongs, recall the layered structure most backends follow, from the bottom up (we take these layers apart properly in [the next chapter](/backend/controllers-services-repositories/)):
+
+| Layer | Responsibility |
+| --- | --- |
+| Repository (bottom) | Database connections and queries: inserts, deletes, reads. A relational database, Redis, any persistent storage. |
+| Service | Business logic: calling one or more repository methods, sending notifications, emails, webhook calls, storing data. |
+| Controller (top) | Calls the right service method for this API and returns its result over HTTP. Handles **HTTP concerns**: success and error codes, response format, and **validation**. |
+
+The controller is kept separate so that all **HTTP-related logic** lives in its own layer: it deals with data coming in from clients and going out to them. A typical call goes: request → **route matching** → controller → service → (perhaps) repository → result back to the client.
+
+So where exactly do validation and transformation happen? **After the route is matched** and the controller method is chosen, but **before any significant logic runs**: before calling a service, before touching the database.
+
+```flow title="Validation is the gate between routing and logic"
+req: Request from any client [browser]
+route: Route matches? [decision]
+bind: Parse + transform [code] (JSON, strings to numbers, defaults)
+valid: Passes the schema? [decision]
+svc: Service [service] (business logic)
+repo: Repository [code] (queries)
+db: Postgres [db]
+e404: 404 Not Found {warn}
+e422: 400 or 422, every error listed {err}
+req -> route {main}
+route -> bind: yes {main}
+bind -> valid {main}
+valid -> svc: yes {main}
+svc -> repo {main}
+repo -> db {main}
+route -> e404: no
+valid -> e422: no
+```
+
+Everything below the gate can then **trust its input**. The service doesn’t check whether `age` is a number; it was told so, and it can spend its lines on business logic.
+
+## The Validation Pipeline
+
+Clients all over the world send you data in many forms: **JSON payloads**, **query parameters**, **path parameters**, **headers**. Before any of it enters your system, you must make sure it is in **exactly the format you expect**.
+
+Say the requirement is: the body must contain a field **name**, which is a **string** of **5 to 100 characters**. The **validation pipeline**, usually a **reusable middleware or utility** that you give a **schema**, checks it step by step:
+
+1. Is `name` present? If not: "name is required."
+2. Is it a **string**, not an array or a boolean? If not: a type error.
+3. Is its length between 5 and 100? A whole paragraph is too long; two characters is too short. Either way: an error.
+
+Errors go back to the client **immediately**, with messages you can customise. A good pipeline checks **every field** before answering, so one response lists every problem, instead of making the user fix them one round trip at a time.
+
+## What Happens Without It
+
+Now suppose there is **no validation**. A client’s value flows through the controller, into the service, into the repository, which runs an **INSERT** into a `books` table. That table was created with a constraint: column `name`, type **TEXT NOT NULL** in Postgres. What happens next depends on the bad value, and both outcomes are bad.
+
+- The client sends `{ "name": null }`, or leaves `name` out entirely, which most database drivers turn into `NULL`. **Postgres enforces the `NOT NULL` constraint**, so the query **fails**. Depending on your error handling, the client gets a **500 Internal Server Error**: "something went wrong on the server." For a simple form submission, that is a **very poor user experience**, and your error logs fill up with noise that isn’t a server bug at all.
+- The client sends `{ "name": 0 }`. This one is worse, because **nothing fails**. Postgres converts the number to the text `'0'` (any value can be cast to text when it is stored) and saves it. You answer **201 Created**, and your database now holds a book called "0".
+
+```text frame="terminal" title="psql: what Postgres does with each bad value"
+books=# CREATE TABLE books (id serial PRIMARY KEY, name text NOT NULL);
+CREATE TABLE
+books=# INSERT INTO books (name) VALUES (NULL);
+ERROR:  null value in column "name" of relation "books" violates not-null constraint
+DETAIL:  Failing row contains (1, null).
+books=# INSERT INTO books (name) VALUES (0);
+INSERT 0 1
+books=# SELECT * FROM books;
+ id | name
+----+------
+  2 | 0
+(1 row)
+```
+
+The database checks its **column types and constraints**, which is valuable, but it knows nothing about your rules: that a name must be a string of 5 to 100 characters. (Notice, too, that the failed insert still used up id 1: sequences don’t roll back.)
+
+With validation at the entry point, you would instead have returned **400 Bad Request**: "your data doesn’t satisfy our constraints; retry in the correct format." Bad data never travels deeper than the controller, and you avoid **unexpected states**: the system doesn’t break, or silently corrupt itself, under input it never expected.
+
+<Compare left="Without validation" right="With validation">
+<div>
+
+```flow title="The bad value goes all the way down"
+in: {"name": null}
+c: Controller
+s: Service
+r: Repository
+db: Postgres [db] (NOT NULL violated) {err}
+out: 500 Internal Server Error {err}
+in -> c {main}
+c -> s {main}
+s -> r {main}
+r -> db {main}
+db -> out {main}
+```
+
+</div>
+<div>
+
+```flow title="The bad value stops at the gate"
+in: {"name": null}
+v: Schema check (name: string, 5–100) {warn}
+out: 400 Bad Request (name: expected string) {warn}
+in -> v {main}
+v -> out {main}
+```
+
+</div>
+</Compare>
+
+## Demo: Syntactic Validation
+
+For these demos I use **Insomnia**, an API client, against a server on localhost. I send **POST /api/validate/syntactic** with an **empty JSON body**. The response is an **array of errors**: `email`, `phone` and `date` are all **required**.
+
+Next I send a random string for the email, a **number** for the phone, and a date. Two errors come back: **"invalid email format,"** and for phone, **"expected string, received number."** I fix the email to something like `test@test.com` and make the phone a string, and the response is **200 OK**.
+
+<Callout kind="note" title="Note — error messages as documentation">
+
+Here is a bonus insight. Validation error messages double as **documentation**. Hit an API with an empty body, and its errors tell you exactly which fields it expects and what values they take, even if nobody wrote any docs.
+
+</Callout>
+
+## The Kinds of Validation
+
+This isn’t a strict taxonomy, and there are more, but these are the kinds you will meet most. A schema library checks them in roughly this order, since there is no point checking the format of an email that turned out to be a number:
+
+```stack title="Four kinds of validation, in the order a schema checks them"
+Type | Right data type? | string, number, boolean, array, each element
+Syntactic | Right structure? | email has @ and a domain; date is YYYY-MM-DD
+Semantic | Makes sense? | birth date not in the future; age 1 to 120
+Complex | Fields agree? | passwords match; partner required if married
+```
+
+### Syntactic validation
+
+Does the value follow the required **structure**, or **syntax**? An **email** needs a local part, the **@** character, a domain name and a **top-level domain** (`.org`, `.co`, `.in`; well over a thousand exist, so don’t hard-code a list). A **phone number** needs a **country code** followed by the right number of digits for that country, say ten; the international standard, **E.164**, writes it as `+` and at most 15 digits, and a library such as Google’s **libphonenumber** knows each country’s rules. A **date** needs a particular format, such as **year-month-day** (ISO 8601, `2025-01-11`).
+
+Be strict about structure, but not stricter than reality. Email syntax rules allow far more than most regular expressions accept, so the only real proof that an address works is sending a confirmation email to it.
+
+### Semantic validation
+
+Does the value **make sense**? A **date of birth** can’t be in the **future**: if today is 11 January 2025, then 13 January 2025 is invalid. An **age** of 365 makes no sense, at least not yet; allow something like **1 to 120**.
+
+### Type validation
+
+Is the value the correct **data type**: a string, a number, a boolean, an array, or a nested JSON object containing those types?
+
+### Complex validation
+
+Some rules depend on **relationships** between fields, or on **conditions**. A **password confirmation** must equal the password. A **partner** field is required **only if** `married` is true. Validation can be as **strict or loose**, and as **specific**, as your requirements need.
+
+## Transformation
+
+**Transformation** means running operations on incoming data to convert it into the **format the server needs**. It can happen before validation, after it, or as a default step. Validation and transformation are usually combined into **one pipeline**, so that all input-handling logic lives in **one place**, and you don’t have to hunt through files for the requirements and operations applied to each request.
+
+### The query-parameter example
+
+Consider `GET /bookmarks?page=2&limit=20`. The rules: `page` is a **number** greater than 0 and less than 500; `limit` is a number greater than 0 and less than 10,000.
+
+Here is the catch: **query-parameter values always arrive as strings**. `page` arrives as `"2"`, so the rule "must be a number" fails, even though the client did nothing wrong. The solution is for the server to **cast** the string to a number (force one type into another) and **then** apply the validation rules. That step is **transformation**.
+
+```flow title="Query parameters arrive as strings: transform, then validate"
+direction right
+raw: ?page=2 (arrives as the string "2")
+cast: Transform (cast "2" to the number 2)
+check: Validate (an integer from 1 to 499) {ok}
+raw -> cast
+cast -> check
+```
+
+Path parameters (`/books/42`) and headers are strings too. Other common transformations:
+
+- **Normalising**: trimming whitespace, lower-casing an email before comparing it, adding the `+` to a phone number, putting Unicode text in one canonical form.
+- **Reformatting**: turning `11/01/2025` into a real date, or a date string into your language’s date type.
+- **Defaults**: filling in `page = 1` and `sort = date` when the client sent nothing, so the service never has to ask "was this passed?"
+
+<Callout kind="warning" title="Coercion has sharp edges">
+
+Casting is where innocent-looking code goes wrong. Two traps I have seen in production, both real outputs from Zod 4:
+
+- **Booleans.** `z.coerce.boolean()` uses JavaScript’s truthiness, and every non-empty string is truthy, so `?archived=false` becomes `true`. Use `z.stringbool()`, which understands `"true"`, `"false"`, `"1"`, `"0"`, `"yes"` and `"no"`, or compare the string yourself.
+- **Empty values.** `?page=` coerces to `0`, not "missing", so your default never kicks in and the user gets a confusing "too small" error. Decide what an empty parameter means and handle it before casting.
+
+```text title="The same query string, two schemas" frame="terminal"
+> z.object({ archived: z.coerce.boolean() }).parse({ archived: 'false' })
+{ archived: true }
+> z.object({ archived: z.stringbool() }).parse({ archived: 'false' })
+{ archived: false }
+```
+
+</Callout>
+
+## More Demos
+
+### Semantic
+
+An empty body returns two errors: `dateOfBirth` is required, and `age` expected a number. I provide a date of birth of `1995-06-12` and an age of **43**: success, and the values are echoed back. I change the year to **2026**: "date of birth cannot be in the future." I change the age to **430**: "number must be less than or equal to 120." (A one-year-old won’t be using the API, but 1 to 120 is the logical range.)
+
+### Complex
+
+The fields are `password`, `passwordConfirmation` and `married`. I send two different password strings and `married: false`. Errors: **"passwords don’t match"** on the confirmation, and **"string must contain at least 8 characters"** on the password. I fix the length and make them match: success. Then I set `married: true`: **"partner name is required when married is true."** I add `partner`: success. It is called complex because the constraints depend on **relationships between fields** and on **conditions**, driven by what the service layer needs.
+
+### Transformation
+
+I send an email in **mixed upper and lower case**, a phone number **without a +**, and a date in one format. The response shows the email converted to **all lowercase**, the phone **prefixed with +**, and the date returned in a **different format**. The server transformed the data for the **convenience and requirements of the service layer** before using it.
+
+### Type
+
+The fields are `stringField`, `numberField`, `arrayField` and `booleanField`. Sending strings for all of them gives three errors: number expected, array expected, boolean expected. I fix the number to 10, and the remaining errors stay. I send the array `[1, 2]` and `false`, and a new error appears: **"array element 0: expected string, received number."** Validation can enforce types **for each element of an array**. I change the elements to strings: success.
+
+## Frontend vs Backend Validation
+
+A very common **mistake** is relying on **frontend validation instead of backend validation**.
+
+- **Frontend validation**, in your forms, exists for **user experience**: giving **immediate feedback** that something is wrong. It is **not** for security or data integrity.
+- **Backend validation** exists for **security and data integrity**, and it is **mandatory**.
+
+Why? A server can have many clients. Your polished web app may validate everything, but anyone can call your API directly through **Postman**, **Insomnia** or `curl`, where there is **no frontend at all**. If your backend relies on the frontend’s checks, the server **breaks the moment the client changes**.
+
+```arch title="Many clients, one mandatory gate"
+web: Web app [browser] (validates the form: UX)
+mobile: Mobile app [mobile] (its own checks, or none)
+cli: curl or Postman [terminal] (no checks at all)
+bad: A hostile script [attacker] (crafted input)
+gate: Backend validation [firewall] (mandatory)
+svc: Service [service]
+web, mobile, cli, bad -> gate
+gate -> svc: clean data
+```
+
+**The rule:** design your server-side validation to be **as strict and specific as possible**, without assuming anything about client-side validation.
+
+Here is a demo with both working together. A frontend form calls the same APIs. I enter an invalid email and phone and click submit: **no API call is made**, and the **frontend** shows the error. I fix the email to a proper address: the call is made, the payload sent, and **200** comes back. The frontend provides UX; the backend provides security and integrity. You need both.
+
+## Schemas as Code
+
+In practice, nobody writes these checks with long chains of `if` statements. You declare a **schema**, and a library both validates and transforms. Here is the same API in three stacks: a list endpoint whose query parameters are cast and defaulted, and a sign-up body that uses all four kinds of validation plus a transformation.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="validation.js (Express 5; npm: zod)"
+import * as z from 'zod';
+
+// Query strings are always strings: cast, then validate, then fill in defaults.
+export const ListQuery = z.object({
+  page: z.coerce.number().int().min(1).max(499).default(1),
+  limit: z.coerce.number().int().min(1).max(9999).default(20),
+  sort: z.enum(['name', 'date']).default('date'),
+});
+
+export const SignUpBody = z.object({
+  email: z.email().transform((s) => s.toLowerCase()),         // syntactic, then normalised
+  dateOfBirth: z.iso.date()                                    // syntactic: YYYY-MM-DD
+    .refine((d) => new Date(d) <= new Date(), 'Date of birth cannot be in the future'), // semantic
+  age: z.number().int().min(1).max(120),                       // type + semantic
+  password: z.string().min(8),
+  passwordConfirmation: z.string(),
+}).refine((b) => b.password === b.passwordConfirmation, {      // complex
+  message: "Passwords don't match",
+  path: ['passwordConfirmation'],
+});
+
+// One reusable middleware: validate, keep the clean values, or answer with every error at once.
+export const validate = (schema, source = 'body') => (req, res, next) => {
+  const result = schema.safeParse(req[source]);
+  if (!result.success) {
+    return res.status(422).json({
+      error: 'VALIDATION_FAILED',
+      details: result.error.issues.map((i) => ({ field: i.path.join('.'), code: i.code, message: i.message })),
+    });
+  }
+  req.valid = { ...req.valid, [source]: result.data };   // Express 5 makes req.query read-only
+  next();
+};
+
+// app.get('/bookmarks', validate(ListQuery, 'query'), listBookmarks);
+// app.post('/signup', express.json(), validate(SignUpBody), signUp);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="validation.py (FastAPI + Pydantic v2)"
+from datetime import date
+from typing import Annotated, Literal
+
+from fastapi import FastAPI, Query
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic.alias_generators import to_camel
+
+app = FastAPI()
+
+
+class ListQuery(BaseModel):
+    page: int = Field(1, ge=1, le=499)  # "2" from the URL is parsed to 2
+    limit: int = Field(20, ge=1, le=9999)
+    sort: Literal["name", "date"] = "date"
+
+
+class SignUpBody(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel)  # accept dateOfBirth in the JSON
+
+    email: EmailStr  # syntactic; needs: pip install "pydantic[email]"
+    date_of_birth: date  # syntactic: parses YYYY-MM-DD into a real date
+    age: int = Field(ge=1, le=120)  # type + semantic
+    password: str = Field(min_length=8)
+    password_confirmation: str
+
+    @field_validator("email")
+    @classmethod
+    def normalise_email(cls, v: str) -> str:
+        return v.lower()  # transformation
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def not_in_future(cls, v: date) -> date:
+        if v > date.today():
+            raise ValueError("Date of birth cannot be in the future")  # semantic
+        return v
+
+    @model_validator(mode="after")
+    def passwords_match(self):
+        if self.password != self.password_confirmation:
+            raise ValueError("Passwords don't match")  # complex
+        return self
+
+
+@app.get("/bookmarks")
+async def list_bookmarks(q: Annotated[ListQuery, Query()]):
+    ...  # q.page is an int here, with every default filled in
+
+
+@app.post("/signup", status_code=201)
+async def sign_up(body: SignUpBody):
+    ...  # FastAPI has already answered 422, with every error, if the body was invalid
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="validation.go (net/http; github.com/go-playground/validator/v10)"
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"reflect"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-playground/validator/v10"
+)
+
+var validate = validator.New(validator.WithRequiredStructEnabled())
+
+func init() { // report "dateOfBirth", the JSON name, rather than the Go field name
+	validate.RegisterTagNameFunc(func(f reflect.StructField) string {
+		return strings.SplitN(f.Tag.Get("json"), ",", 2)[0]
+	})
+}
+
+type SignUpBody struct {
+	Email                string `json:"email" validate:"required,email"`
+	DateOfBirth          string `json:"dateOfBirth" validate:"required,datetime=2006-01-02"`
+	Age                  int    `json:"age" validate:"required,min=1,max=120"`
+	Password             string `json:"password" validate:"required,min=8"`
+	PasswordConfirmation string `json:"passwordConfirmation" validate:"required,eqfield=Password"`
+}
+
+type FieldError struct {
+	Field   string `json:"field"`
+	Message string `json:"message"`
+}
+
+func signUp(w http.ResponseWriter, r *http.Request) {
+	var in SignUpBody
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil { // writeJSON: a small helper, not shown
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body must be valid JSON"})
+		return
+	}
+	in.Email = strings.ToLower(strings.TrimSpace(in.Email)) // transformation
+
+	var problems []FieldError
+	var verrs validator.ValidationErrors
+	if errors.As(validate.Struct(in), &verrs) { // type, syntactic, complex (eqfield)
+		for _, fe := range verrs {
+			problems = append(problems, FieldError{fe.Field(), "failed the " + fe.Tag() + " rule"})
+		}
+	}
+	if dob, err := time.Parse(time.DateOnly, in.DateOfBirth); err == nil && dob.After(time.Now()) {
+		problems = append(problems, FieldError{"dateOfBirth", "cannot be in the future"}) // semantic
+	}
+	if len(problems) > 0 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "VALIDATION_FAILED", "details": problems})
+		return
+	}
+	// ... call the service with clean data
+}
+
+// Query strings need the cast done by hand: "2" -> 2, with a default when absent.
+func intParam(r *http.Request, name string, def, min, max int) (int, *FieldError) {
+	s := r.URL.Query().Get(name)
+	if s == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < min || n > max {
+		return 0, &FieldError{name, "must be an integer from " + strconv.Itoa(min) + " to " + strconv.Itoa(max)}
+	}
+	return n, nil
+}
+```
+
+</Tab>
+</Tabs>
+
+`coerce` (or Pydantic’s parsing, or `strconv.Atoi`) performs the string-to-number transformation; `default` fills in missing values; the email check is syntactic; the future-date check is semantic. Notice the semantic check compares with **today at the time of the request**. A tempting shortcut such as `z.coerce.date().max(new Date())` evaluates `new Date()` once, when the server starts, so after a week of uptime it rejects every birth date in that week. Other ecosystems have equivalents: **Joi** and **Valibot** in JavaScript, the **validator** crate in Rust. Declaring the schema once also lets you generate documentation from it, which we will see with [OpenAPI](/backend/openapi/) later in the book.
+
+<Callout kind="try" title="Try it yourself">
+
+Run a schema against bad input and look at what comes back. Here is the Node.js schema above, given a sign-up body with three problems:
+
+```text title="node check.js  (Zod 4)" frame="terminal"
+[
+  {
+    field: 'email',
+    code: 'invalid_format',
+    message: 'Invalid email address'
+  },
+  {
+    field: 'dateOfBirth',
+    code: 'custom',
+    message: 'Date of birth cannot be in the future'
+  },
+  {
+    field: 'age',
+    code: 'too_big',
+    message: 'Too big: expected number to be <=120'
+  }
+]
+```
+
+All three problems, in one pass. Fix them, and `result.data` holds the transformed values: `{ email: 'ada@example.com', dateOfBirth: '1995-06-12', age: 31 }`.
+
+</Callout>
+
+<MCQ q="An endpoint parses `GET /bookmarks?archived=false` with `z.coerce.boolean()`. What does the service receive for `archived`?" options={["false", "true", "The string \"false\"", "Nothing: validation fails"]} answer={1}>
+
+Coercion uses JavaScript’s truthiness, and any non-empty string is truthy, so `"false"` becomes `true`. Parse booleans from strings deliberately, with `z.stringbool()` or an explicit comparison.
+
+</MCQ>
+
+## Good Error Responses
+
+Aggregate every problem into **one** response, so the client can fix the whole form at once, and give each error a **field** and a **machine-readable code**, so a frontend can highlight the right input and translate the message:
+
+```wire http label="Response" dir="server → client" title="A helpful validation error: every problem, per field"
+HTTP/1.1 422 Unprocessable Content  # Or 400: pick one convention and keep it everywhere
+Content-Type: application/json
+  # An empty line ends the headers
+{
+  "error": "VALIDATION_FAILED",  # A stable code for the whole response
+  "details": [
+    { "field": "email", "code": "invalid_format", "message": "Invalid email address" },  # One entry per problem: the form can mark every field at once
+    { "field": "age", "code": "too_big", "message": "Too big: expected number to be <=120" }  # ^
+  ]
+}
+```
+
+Which status? **400 Bad Request** is the classic answer for any invalid input. Many APIs, FastAPI by default among them, use **422 Unprocessable Content** when the body was well-formed JSON that broke the rules, and keep 400 for requests that couldn’t be parsed at all. Either is defensible; mixing them at random is not. If you want a standard shape rather than your own, **RFC 9457 (Problem Details for HTTP APIs)** defines one, served as `application/problem+json`, with `type`, `title`, `status` and `detail` fields that you can extend with a list of field errors.
+
+One exception, from the [authentication chapter](/backend/authentication-and-authorization/): in **login** flows, keep the message generic ("Invalid email or password"), so you don’t tell attackers which part was wrong.
+
+## Beyond the Schema
+
+Three production lessons that a schema alone won’t teach you.
+
+<Callout kind="warning" title="Drop the fields you didn’t ask for">
+
+If a handler passes the whole request body to an update, a client can add fields you never meant to accept: `{ "name": "Ada", "role": "admin" }`. That is **mass assignment**, and it has given attackers admin rights in real applications. Declare exactly the fields you accept, and drop or reject the rest. Zod’s `z.object` strips unknown keys by default and `z.strictObject` rejects them; Pydantic ignores extra fields unless you set `extra="forbid"`; Go’s JSON decoder ignores them unless you call `DisallowUnknownFields()`.
+
+</Callout>
+
+<Callout kind="production" title="The database still gets the last word">
+
+Some rules can’t be enforced reliably in the controller. "Email must be unique" is the classic: two sign-ups with the same address arrive at the same moment, both run `SELECT … WHERE email = $1`, both see nothing, both insert. Only a **`UNIQUE` constraint** in the database settles it. Keep the constraints (`NOT NULL`, `UNIQUE`, `CHECK (age BETWEEN 1 AND 120)`, foreign keys) as the final safety net, and **translate** their errors into proper responses: Postgres reports a unique violation with error code `23505`, which you map to **409 Conflict**, not a 500.
+
+</Callout>
+
+<Callout kind="production" title="Validate size, too">
+
+Validation is also your first defence against abuse. Cap the **body size** (Express’s JSON parser defaults to 100 KB), the **length of strings** and the **number of items in arrays**, and the **page size** of list endpoints. A field with no maximum length is an invitation to send you a 50 MB "name".
+
+</Callout>
+
+<MCQ q="Two users sign up with the same email at the same moment. Your handler checks `SELECT … WHERE email = $1` before inserting. What reliably prevents two accounts?" options={["The SELECT check in the handler", "A UNIQUE constraint on the column, with error 23505 mapped to 409", "Validating the email format on the frontend", "Lower-casing the email before the SELECT"]} answer={1}>
+
+Both requests can pass the check before either inserts: a race. Only the database sees both writes, so a `UNIQUE` constraint is the reliable guard. Lower-casing first is still wise, so that `Ada@x.com` and `ada@x.com` count as the same address.
+
+</MCQ>
+
+## Looking Back
+
+Validation is the cheapest place in your backend to stop a problem. Every bad value you reject at the gate is one your services, your database and your on-call engineer never have to think about.
+
+<KeyPoints title="Remember">
+
+- Validate and transform **at the entry point**: after routing, before business logic.
+- Bad data that slips through either causes **500s** deep in the stack or, worse, is **stored silently**. Catch it early and return **400 or 422**.
+- The kinds: **type** (data types), **syntactic** (structure), **semantic** (makes sense), **complex** (relationships and conditions).
+- **Transformation** means casting and normalising: string to number, lower-case email, `+` on a phone number, defaults. Watch the coercion traps: `"false"` is truthy.
+- Keep validation and transformation in **one pipeline**, declared as a **schema**; return **every** error, per field, with a code.
+- Accept only the fields you declared: unknown fields are a **mass-assignment** risk.
+- Keep **database constraints** as the last word, and map their errors to 409 or 400.
+- **Never** let frontend validation replace backend validation.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Validation | Checking that incoming data meets the expected rules. |
+| Transformation | Converting incoming data into the form the server needs. |
+| Schema | A declaration of expected fields, types and rules. |
+| Syntactic validation | Checking structure, such as email or date format. |
+| Semantic validation | Checking that a value makes sense, such as an age range. |
+| Type validation | Checking data types, including each array element. |
+| Complex validation | Rules involving several fields or conditions. |
+| Casting / coercion | Forcing a value from one type into another. |
+| Normalisation | Putting data in a standard form, such as a lower-case email. |
+| Mass assignment | Copying client-supplied fields straight into a record, including ones the client shouldn’t set. |
+| Problem Details | RFC 9457’s standard JSON shape for HTTP error responses. |
+| Constraint | A rule the database itself enforces: NOT NULL, UNIQUE, CHECK, foreign key. |
+| Data integrity | Keeping stored data correct and consistent. |
+
+## Check Your Understanding
+
+<Quiz>
+
+<Question q="Exactly where in the request flow should validation happen?">
+
+After the route is matched and the controller is chosen, before calling services or touching the database.
+
+</Question>
+
+<Question q="Without validation, what happens when `{ &quot;name&quot;: null }` and `{ &quot;name&quot;: 0 }` reach a Postgres TEXT NOT NULL column?">
+
+`null` violates the NOT NULL constraint, the query fails, and the client typically gets a 500. `0` is cast to the text `'0'` and stored: the client gets 201 and the database holds bad data. Both should have been rejected with a 400 or 422 at the entry point.
+
+</Question>
+
+<Question q="Give an example each of syntactic, semantic, type and complex validation.">
+
+Syntactic: a valid email format. Semantic: a birth date not in the future. Type: age must be a number. Complex: partner required when married is true.
+
+</Question>
+
+<Question q="Why does `page=2` fail a &quot;must be a number&quot; rule, and how is that fixed?">
+
+Query parameters always arrive as strings. The server transforms (casts) the string to a number, then validates.
+
+</Question>
+
+<Question q="Why is `z.coerce.boolean()` a poor way to read `?archived=false`?">
+
+It uses truthiness, and every non-empty string is truthy, so `"false"` becomes `true`. Parse the string deliberately, for example with `z.stringbool()`.
+
+</Question>
+
+<Question q="When would you answer 400, and when 422?">
+
+400 when the request can’t be parsed at all, such as broken JSON. 422 when it parsed but broke the rules. Many teams use 400 for both; what matters is consistency, and listing every field error.
+
+</Question>
+
+<Question q="What is mass assignment, and how does a schema prevent it?">
+
+Passing client-supplied fields straight into a record, so a client can set fields like `role`. A schema that declares exactly the accepted fields, and strips or rejects the rest, prevents it.
+
+</Question>
+
+<Question q="Why isn’t a uniqueness check in the controller enough?">
+
+Two concurrent requests can both pass the check before either inserts. A UNIQUE constraint in the database is the reliable guard; map its error (23505 in Postgres) to 409 Conflict.
+
+</Question>
+
+<Question q="What is frontend validation for, and what is backend validation for?">
+
+Frontend: user experience and instant feedback. Backend: security and data integrity.
+
+</Question>
+
+<Question q="Why can’t a backend rely on its frontend’s validation?">
+
+Because clients such as Postman, Insomnia or curl can call the API directly with no frontend at all.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [OWASP Input Validation Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html): syntactic versus semantic validation, allow-lists, and what validation can’t do.
+- [OWASP Mass Assignment Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html): the attack, and the fix in many frameworks.
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457): a standard shape for error responses.
+- [Zod](https://zod.dev/), [Pydantic](https://docs.pydantic.dev/latest/) and [go-playground/validator](https://github.com/go-playground/validator): the libraries used in this chapter.
+
+</Reading>
+
+## Chapter Summary
+
+| Point | In short |
+| --- | --- |
+| Where | In the controller layer, after routing, before services. |
+| Why | Unvalidated data causes 500s or silently stored garbage; validated data gets a clean 400 or 422. |
+| How | A reusable pipeline driven by a schema; every error returned at once, per field. |
+| Kinds | Type, syntactic, semantic, complex. |
+| Transformation | Cast, normalise, reformat, set defaults; combined with validation; beware truthy `"false"`. |
+| Beyond the schema | Reject unknown fields; cap sizes; keep database constraints and map their errors. |
+| Front vs back | Frontend for UX; backend mandatory for security and integrity. |

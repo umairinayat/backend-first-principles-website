@@ -1,0 +1,563 @@
+---
+title: "Distributed Key-Value Store (Dynamo / Cassandra)"
+kind: case
+number: 36
+level: hard
+module: cases-hard
+summary: "A key-value store that spreads data over hundreds of nodes and keeps accepting writes through failures: consistent hashing with virtual nodes, N/R/W quorums, vector clocks and siblings, hinted handoff, read repair, Merkle-tree anti-entropy, gossip, LSM storage and tombstones."
+---
+
+Amazon's 2007 Dynamo paper described a store built for one requirement above all others: the shopping cart must always accept "add to cart", even while disks fail, racks lose power and networks split. Cassandra, Riak and DynamoDB's own design all descend from those ideas. There is no leader to fail over: every node is equal, every key lives on several of them, and the client chooses per request how many replicas must answer. This case builds that system piece by piece, and is precise about what each piece does and does not guarantee.
+
+<Outcomes>
+
+- Size a cluster from data volume, replication factor and throughput.
+- Place keys with consistent hashing and virtual nodes, and show how little data moves when a node joins.
+- Choose N, R and W per request, and explain when `R + W > N` does and does not guarantee fresh reads.
+- Detect concurrent writes with vector clocks, and resolve them as siblings or with last-write-wins.
+- Repair divergence three ways: hinted handoff, read repair and Merkle-tree anti-entropy; and handle deletes.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- `put(key, value)`, `get(key)` and `delete(key)`; values up to about 1 MB.
+- Consistency chosen per request (one replica, a quorum, or all).
+- Add and remove nodes without downtime.
+- Optional time-to-live on keys.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Always writable**: writes succeed during node failures and network partitions (AP in CAP terms).
+- Single-digit millisecond latency at the 99th percentile within a region.
+- Scales linearly by adding nodes; survives the loss of a whole availability zone.
+- Data that diverges during failures converges afterwards.
+
+</div>
+</Columns>
+
+Out of scope: secondary indexes, range scans across keys, multi-key transactions, and cross-region replication (the same mechanisms per datacenter, with `LOCAL_QUORUM`-style options).
+
+## 2. Estimates
+
+Assumptions: **100 TB of data**, **replication factor 3**, **2 TB usable per node** (disks are bigger, but compaction needs free space), **1 million operations a second**, half reads and half writes.
+
+```text title="Back of the envelope (assumptions, rounded)"
+Raw data     100 TB × 3 replicas                      = 300 TB
+Nodes        300 TB ÷ 2 TB usable                     = 150 nodes
+Coordinator  1 M ops/s ÷ 150 nodes                    ≈ 6,700 requests/s per node
+Replica I/O  writes: 500 k × 3 copies ÷ 150           = 10,000 writes/s per node
+             reads:  500 k × 2 (quorum) ÷ 150         ≈ 6,700 reads/s per node
+Node joins   300 TB ÷ 151 nodes                       ≈ 2 TB streamed to the new node, from many peers
+Hints        a node down 1 h misses 10,000 writes/s × 3,600 s × ~1 KB ≈ 36 GB of hints, spread over the others
+```
+
+What the numbers say:
+
+1. **Per-node load is modest**; the challenge is that with 150 nodes, some node is always failing, restarting or being replaced. Failure handling is the normal path, not the exception.
+2. **Membership changes move terabytes.** The placement scheme must move only the necessary data, and from many peers at once.
+3. **Short outages are cheap to heal** with hints; long ones are not, which is why there is a time limit on hints and a full repair process behind them.
+
+## 3. API
+
+Every response to a read carries a **context**, an opaque token holding the version's vector clock. A client that updates a key sends back the context it read, which tells the store which versions the new value supersedes.
+
+```wire http label="GET /v1/kv/cart:42?r=2" dir="server → client" title="Two concurrent versions: the client must merge"
+HTTP/1.1 300 Multiple Choices  # Siblings: neither version supersedes the other
+Content-Type: application/json  # How to read the body
+Content-Length: 90  # ^
+  # Empty line: headers end
+{"siblings":[{"items":["book"]},{"items":["pen"]}],"context":"eyJBIjoyLCJCIjoxLCJDIjoxfQ"}  # Context = merged clock {A:2,B:1,C:1}. 90 bytes
+```
+
+```wire http label="PUT /v1/kv/cart:42?w=2" dir="client → server" title="Write the merged cart, citing what was read"
+PUT /v1/kv/cart:42?w=2 HTTP/1.1  # Succeed once 2 replicas have it
+Host: kv.internal  # Any node can coordinate
+X-Context: eyJBIjoyLCJCIjoxLCJDIjoxfQ  # Supersedes both siblings
+Content-Type: application/json  # How to read the body
+Content-Length: 24  # ^
+  # Empty line: headers end
+{"items":["book","pen"]}  # The union of the two carts. Exactly 24 bytes
+```
+
+The answer is `204 No Content` with the new context `{A:3, B:1, C:1}` (the coordinator, node A, incremented its own counter). Riak's HTTP API used the same `300 Multiple Choices` convention for siblings.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/kv/{key}?r=` | Read from R replicas | `200`, or `300` with siblings | `404` absent, `503` fewer than R replicas answered |
+| `PUT /v1/kv/{key}?w=` | Write to W replicas | `204` | `503` fewer than W replicas acknowledged, `413` value too large |
+| `DELETE /v1/kv/{key}?w=` | Write a tombstone | `204` | `503` |
+
+A `503` after a write is ambiguous: the value may have reached some replicas. Clients retry, and the retry is harmless because a write is a whole value with a context, not an increment.
+
+## 4. Data model
+
+There are two pieces of state: where keys live (the ring, shared by every node through gossip) and what each node stores (versions of values, in an LSM tree).
+
+```wire label="One stored version, inside an SSTable" title="What a replica keeps for a key"
+{"key":"cart:42",  # Partition key: hashed to place it on the ring
+ "clock":{"A":3,"B":1,"C":1},  # Vector clock: who has written this lineage, how many times
+ "value":"eyJpdGVtcyI6WyJib29rIiwicGVuIl19",  # Opaque bytes to the store
+ "ts":1765532467312,  # Write time: used only by last-write-wins tables
+ "tombstone":false,"ttl":null}  # A delete is a version with tombstone = true
+```
+
+```wire label="One node's entry in the gossiped membership state" title="How every node knows the ring"
+{"node":"10.0.3.17","zone":"eu-west-1b",  # Address and failure domain
+ "tokens":"128 ring positions",  # Its virtual nodes (sent once, then versioned)
+ "status":"NORMAL","generation":1765400000,"heartbeat":81234}  # Heartbeat climbs while alive; generation changes on restart
+```
+
+The partition key is the whole key, hashed, so every access is a single-key lookup that any node can route without asking anyone. Inside a node, versions live in a **log-structured merge tree**:
+
+```stack title="Inside one node: where a write goes"
+1 | Commit log | append and fsync first: survives a crash {accent}
+2 | Memtable | sorted in memory; reads check it first
+3 | SSTables | immutable sorted files, flushed from the memtable
+4 | Bloom filters | skip SSTables that cannot contain the key
+5 | Compaction | merges SSTables; drops overwritten versions and old tombstones
+```
+
+Writes are a sequential append plus a memory insert, which is why LSM stores take writes so well. Reads may need to consult several SSTables; Bloom filters and compaction keep that number small.
+
+## 5. Architecture
+
+```arch title="Leaderless: any node coordinates, three replicas store"
+direction down
+client: Client [browser] (or a token-aware driver)
+coord: Coordinator [server] (any node)
+r1: Replica 1 [db] (owns the key's range)
+r2: Replica 2 [db] (next on the ring)
+r3: Replica 3 [db] (down)
+hint: Hints [disk] (kept by the coordinator)
+client -> coord: PUT cart:42 {main}
+coord -> r1, r2: write {main}
+coord -x r3
+coord ~> hint
+```
+
+The client sends a request to any node (a token-aware driver picks a replica directly and skips one hop). That node becomes the **coordinator** for the request: it hashes the key, finds the key's N replicas on the ring, forwards the request to all of them, and answers as soon as W (for writes) or R (for reads) have replied. Press Play for a quorum write with a dead replica, and a quorum read that repairs a stale one:
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",70,190,"client"],["co","Coordinator node",280,190,"svc"],["r1","Replica 1",520,60,"db"],["r2","Replica 2",560,190,"db"],["r3","Replica 3 (down)",520,320,"db"],["h","Hint store",280,330,"queue"]],"scenarios":[{"name":"Quorum write with a failed replica","steps":[["c","co","PUT k (QUORUM)","Any node can coordinate; it hashes the key onto the ring to find the 3 replicas."],["!","r3","down","Replica 3 is down."],["co","r1","write","Send to all three replicas."],["co","r2","write",""],["co","r3","write","No answer.","err"],["r1","co","ack","","ok"],["r2","co","ack","W = 2 acknowledgements reached: success.","ok"],["co","h","hinted handoff","Keep a hint for replica 3 and replay it when it recovers.","async"],["co","c","200","The write stays available despite the failure.","ok"]]},{"name":"Quorum read with repair","steps":[["c","co","GET k (QUORUM)",""],["co","r1","read",""],["co","r2","read",""],["r1","co","v2 [2,1,0]",""],["r2","co","v1 [1,1,0]","Replica 2 is stale.","err"],["co","r2","read repair: v2","The coordinator returns the newest version and repairs the stale replica.","async"],["co","c","v2","R + W > N, so the read saw the latest write.","ok"]]}]}} />
+
+### A write through a failure, step by step
+
+```sequence title="W = 2 of N = 3, then the hint is replayed"
+C: Client [browser]
+K: Coordinator [server]
+R: Replicas 1 and 2 [db]
+X: Replica 3 [db] (down)
+C -> K: PUT cart:42, w=2
+K -> R: write v3
+K -x X: write v3
+R --> K: 2 acks {ok}
+K --> C: 204 No Content {ok}
+note over K: Store a hint for replica 3
+... replica 3 comes back ...
+K -> X: replay hint: v3
+X --> K: ack {ok}
+```
+
+The write succeeded with two copies, and the third copy arrives when replica 3 returns. If replica 3 never returns, or the hint expires first (hints are typically kept for hours, not days), Merkle-tree repair restores the third copy later.
+
+## 6. Deep dives
+
+### Consistent hashing with virtual nodes
+
+`hash(key) mod N` spreads keys evenly, but changing N remaps almost every key. Consistent hashing places nodes and keys on the same circle of hash values; a key belongs to the first node clockwise from it, and its replicas are the next distinct nodes after that. Adding a node only takes over the arcs just before its positions. With one position per node the arcs are uneven, so each physical node gets many **virtual nodes** (positions); a joining node then takes small slices from many peers, which also spreads the streaming work.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="ring.js"
+import { createHash } from 'node:crypto';
+
+// A position on the ring: the first 8 bytes of MD5, as an unsigned 64-bit integer.
+const hash = (s) => createHash('md5').update(s).digest().readBigUInt64BE(0);
+
+export class Ring {
+  constructor(nodes, vnodes = 128) {
+    this.points = [];                                   // [position, node], sorted by position
+    for (const node of nodes)
+      for (let v = 0; v < vnodes; v++) this.points.push([hash(`${node}#${v}`), node]);
+    this.points.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  }
+
+  // The key's N replicas: walk clockwise from its position, skipping repeated physical nodes.
+  preferenceList(key, n = 3) {
+    const h = hash(key);
+    let lo = 0, hi = this.points.length;                // binary search: first point at or after h
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.points[mid][0] < h) lo = mid + 1; else hi = mid;
+    }
+    const replicas = [];
+    for (let i = 0; replicas.length < n && i < this.points.length; i++) {
+      const node = this.points[(lo + i) % this.points.length][1];
+      if (!replicas.includes(node)) replicas.push(node);
+    }
+    return replicas;
+  }
+}
+
+const keys = Array.from({ length: 100_000 }, (_, i) => `key:${i}`);
+const before = new Ring(['A', 'B', 'C', 'D', 'E']);
+const after = new Ring(['A', 'B', 'C', 'D', 'E', 'F']);
+before.preferenceList('user:42:cart');   // [ 'A', 'C', 'B' ]
+// Primary owners of 100,000 keys: A 21157, B 22282, C 20995, D 16706, E 18860 (ideal: 20,000 each)
+const moved = keys.filter((k) => before.preferenceList(k, 1)[0] !== after.preferenceList(k, 1)[0]).length;
+const naive = keys.filter((k) => hash(k) % 5n !== hash(k) % 6n).length;
+// moved: 16.3% of keys (ideal 1/6 ≈ 16.7%); hash mod N would move 83.6%
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="ring.py"
+import bisect, hashlib
+
+def position(s: str) -> int:
+    """A position on the ring: the first 8 bytes of MD5, as an unsigned 64-bit integer."""
+    return int.from_bytes(hashlib.md5(s.encode()).digest()[:8], "big")
+
+class Ring:
+    def __init__(self, nodes, vnodes=128):
+        points = sorted((position(f"{node}#{v}"), node) for node in nodes for v in range(vnodes))
+        self.positions = [p for p, _ in points]
+        self.owners = [n for _, n in points]
+
+    def preference_list(self, key: str, n: int = 3) -> list:
+        """The key's N replicas: walk clockwise, skipping repeated physical nodes."""
+        start = bisect.bisect_left(self.positions, position(key))
+        replicas = []
+        for i in range(len(self.owners)):
+            node = self.owners[(start + i) % len(self.owners)]
+            if node not in replicas:
+                replicas.append(node)
+                if len(replicas) == n:
+                    break
+        return replicas
+
+keys = [f"key:{i}" for i in range(100_000)]
+before = Ring(["A", "B", "C", "D", "E"])
+after = Ring(["A", "B", "C", "D", "E", "F"])
+before.preference_list("user:42:cart")   # ['A', 'C', 'B']
+moved = sum(before.preference_list(k, 1)[0] != after.preference_list(k, 1)[0] for k in keys)
+naive = sum(position(k) % 5 != position(k) % 6 for k in keys)
+# moved / 100,000 = 16.3%;  naive = 83.6%  (same hash, same answers as the Node.js tab)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="ring.go"
+package ring
+
+import (
+	"crypto/md5"
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"sort"
+)
+
+// position: the first 8 bytes of MD5, as an unsigned 64-bit integer.
+func position(s string) uint64 {
+	sum := md5.Sum([]byte(s))
+	return binary.BigEndian.Uint64(sum[:8])
+}
+
+type point struct {
+	pos  uint64
+	node string
+}
+
+type Ring struct{ points []point }
+
+func New(nodes []string, vnodes int) *Ring {
+	r := &Ring{}
+	for _, n := range nodes {
+		for v := 0; v < vnodes; v++ {
+			r.points = append(r.points, point{position(fmt.Sprintf("%s#%d", n, v)), n})
+		}
+	}
+	sort.Slice(r.points, func(i, j int) bool { return r.points[i].pos < r.points[j].pos })
+	return r
+}
+
+// PreferenceList returns the key's n replicas: walk clockwise, skipping repeated physical nodes.
+func (r *Ring) PreferenceList(key string, n int) []string {
+	h := position(key)
+	start := sort.Search(len(r.points), func(i int) bool { return r.points[i].pos >= h })
+	var replicas []string
+	for i := 0; i < len(r.points) && len(replicas) < n; i++ {
+		node := r.points[(start+i)%len(r.points)].node
+		if !slices.Contains(replicas, node) {
+			replicas = append(replicas, node)
+		}
+	}
+	return replicas
+}
+
+// New([]string{"A", "B", "C", "D", "E"}, 128).PreferenceList("user:42:cart", 3) == [A C B]
+```
+
+</Tab>
+</Tabs>
+
+Two things to notice in the output. Adding a sixth node moved 16.3% of keys, close to the ideal one sixth, where `mod N` would have moved 83.6%. And even with 128 virtual nodes each, ownership ranges from 16.7% to 22.3% instead of a flat 20%: real systems choose token positions deliberately (Cassandra has an allocation algorithm for this) rather than purely at random. Production replica placement also skips nodes in the same rack or zone, so the three copies of a key never share a failure domain.
+
+### Quorums: what R + W > N buys
+
+With N replicas, a write waits for W acknowledgements and a read for R answers. If `R + W > N`, every read set overlaps every write set in at least one replica, so a read sees the latest acknowledged write (and the coordinator picks the newest version among the answers).
+
+| N, R, W | Overlap? | Good for |
+| --- | --- | --- |
+| 3, 2, 2 | Yes (4 > 3) | The usual default: tolerates one slow or dead replica on both paths |
+| 3, 1, 3 | Yes | Read-heavy data: fast reads, but writes fail if any replica is down |
+| 3, 3, 1 | Yes | Write-heavy data: fast writes, but reads fail if any replica is down |
+| 3, 1, 1 | No | Lowest latency; reads may be stale until repair catches up |
+
+Two honest caveats. First, Dynamo used a **sloppy quorum**: if a home replica is down, the write goes to the next healthy node on the ring with a hint, and that counts toward W. Availability goes up, but a later read from the home replicas may miss the write, so `R + W > N` no longer guarantees overlap during failures. Cassandra instead counts only real replicas toward the consistency level (a hint counts only at level `ANY`). Second, quorums do not give linearizability on their own: concurrent writes and a read racing a write can still observe odd orders. When you need compare-and-set, you need consensus (Cassandra's lightweight transactions use Paxos for that).
+
+### Concurrent writes: vector clocks or last-write-wins
+
+Two clients update the same cart through different coordinators during a partition. Which version wins? A **vector clock** records, per coordinating node, how many updates a version has seen. If one clock is greater than or equal to the other in every entry, it supersedes it. If each is ahead somewhere, the writes were **concurrent**, and the store keeps both as **siblings** for the application to merge.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="vclock.js"
+export function compare(a, b) {
+  let less = false, more = false;
+  for (const node of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const x = a[node] ?? 0, y = b[node] ?? 0;
+    if (x < y) less = true;
+    if (x > y) more = true;
+  }
+  return less && more ? 'concurrent' : less ? 'before' : more ? 'after' : 'equal';
+}
+
+export function merge(a, b) {
+  const m = { ...a };
+  for (const [node, n] of Object.entries(b)) m[node] = Math.max(m[node] ?? 0, n);
+  return m;
+}
+
+export const tick = (clock, node) => ({ ...clock, [node]: (clock[node] ?? 0) + 1 });
+
+const v1 = tick({}, 'A');          // { A: 1 }         first write, coordinated by A
+const v2 = tick(v1, 'A');          // { A: 2 }         an update that read v1
+const v3 = tick(v2, 'B');          // { A: 2, B: 1 }   phone adds a book (via B)
+const v4 = tick(v2, 'C');          // { A: 2, C: 1 }   laptop adds a pen (via C), not having seen v3
+compare(v1, v2);                   // 'before'
+compare(v3, v4);                   // 'concurrent': keep both as siblings
+tick(merge(v3, v4), 'A');          // { A: 3, B: 1, C: 1 }  the client's merged write supersedes both
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="vclock.py"
+def compare(a: dict, b: dict) -> str:
+    nodes = a.keys() | b.keys()
+    less = any(a.get(n, 0) < b.get(n, 0) for n in nodes)
+    more = any(a.get(n, 0) > b.get(n, 0) for n in nodes)
+    return "concurrent" if less and more else "before" if less else "after" if more else "equal"
+
+def merge(a: dict, b: dict) -> dict:
+    return {n: max(a.get(n, 0), b.get(n, 0)) for n in a.keys() | b.keys()}
+
+def tick(clock: dict, node: str) -> dict:
+    return {**clock, node: clock.get(node, 0) + 1}
+
+v1 = tick({}, "A")          # {'A': 1}
+v2 = tick(v1, "A")          # {'A': 2}
+v3 = tick(v2, "B")          # {'A': 2, 'B': 1}   phone adds a book (via B)
+v4 = tick(v2, "C")          # {'A': 2, 'C': 1}   laptop adds a pen (via C), not having seen v3
+compare(v1, v2)             # 'before'
+compare(v3, v4)             # 'concurrent'
+tick(merge(v3, v4), "A")    # == {'A': 3, 'B': 1, 'C': 1}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="vclock.go"
+package vclock
+
+type Clock map[string]int
+
+func Compare(a, b Clock) string {
+	less, more := false, false
+	for _, c := range []Clock{a, b} {
+		for node := range c {
+			if a[node] < b[node] {
+				less = true
+			}
+			if a[node] > b[node] {
+				more = true
+			}
+		}
+	}
+	switch {
+	case less && more:
+		return "concurrent"
+	case less:
+		return "before"
+	case more:
+		return "after"
+	}
+	return "equal"
+}
+
+func Merge(a, b Clock) Clock {
+	m := Clock{}
+	for n, v := range a {
+		m[n] = v
+	}
+	for n, v := range b {
+		m[n] = max(m[n], v)
+	}
+	return m
+}
+
+func Tick(c Clock, node string) Clock {
+	m := Merge(c, nil)
+	m[node]++
+	return m
+}
+```
+
+</Tab>
+</Tabs>
+
+<Compare left="Vector clocks + siblings" right="Last-write-wins (LWW)">
+<div>
+
+- Never silently loses a concurrent write.
+- The application must merge siblings: union of cart items is easy, "merge two profile edits" is not.
+- Clocks grow with the number of coordinators; Dynamo truncated old entries, at the risk of false conflicts.
+
+</div>
+<div>
+
+- Each version carries a timestamp; the highest wins. Cassandra works this way per column.
+- No siblings, no merge code.
+- A concurrent write is silently discarded, and clock skew between nodes decides which one.
+
+</div>
+</Compare>
+
+LWW is the right choice when values are replaced wholesale and losing a racing write is acceptable (a session blob, the latest sensor reading). Siblings are right when every write carries intent (items added to a cart).
+
+### Healing divergence: three mechanisms
+
+- **Hinted handoff** covers short outages: the coordinator keeps the missed writes and replays them when the node returns.
+- **Read repair** fixes what reads touch: when replicas disagree, the coordinator returns the newest version and writes it back to the stale replica, as in the Viz above.
+- **Anti-entropy with Merkle trees** fixes everything else. Each replica builds a tree of hashes over its key range: leaves hash small sub-ranges, parents hash their children. Two replicas compare roots; if equal, the whole range matches. If not, they descend only into the children whose hashes differ, so finding a few bad keys among billions costs a few round trips and a little data, not a full comparison.
+
+### Membership and failure detection
+
+There is no master that knows who is alive. Every second, each node **gossips** its membership state with a few random peers; information spreads through the cluster in a logarithmic number of rounds. Whether a peer is down is decided locally by a **phi accrual failure detector** (Cassandra uses a variant): instead of a fixed timeout, each node tracks the distribution of heartbeat inter-arrival times and computes a suspicion level that rises the longer a heartbeat is overdue, so a node on a slow network is judged against its own normal behaviour.
+
+### Deletes, tombstones and resurrection
+
+A delete cannot simply remove the key: a replica that missed the delete would later "repair" the key back onto the others. So a delete writes a **tombstone**, a version that says "deleted", which replicates and repairs like any other write. Compaction purges tombstones only after a grace period (Cassandra's `gc_grace_seconds` defaults to 864,000 s, 10 days). The operational rule that follows: **run repair on every node more often than the grace period**. A replica that was down longer than that, and missed the tombstone, can bring deleted data back to life once the tombstone is gone.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| One replica down | Writes and quorum reads still succeed with 2 of 3 | Hinted handoff; repair if the outage outlives the hint window |
+| A whole zone down | One replica of every key lost, if replicas span 3 zones | Zone-aware placement; quorum still met |
+| Network partition | Both sides accept writes (with sloppy quorums or W=1) | Vector clocks expose conflicts as siblings; LWW picks one |
+| Node replaced | 2 TB to stream | Virtual nodes stream from many peers in parallel |
+| Clock skew | LWW picks the wrong winner | NTP monitoring; vector clocks where it matters |
+| Node down longer than the grace period | Deleted data can resurrect | Replace the node rather than reviving it; repair within the grace period |
+| Hot key | One replica set overloaded | Cache in front; split the key into several keys |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start from the availability requirement and let it explain the leaderless design. Then cover placement (consistent hashing, virtual nodes, zone-aware replicas), quorums with the `R + W > N` argument and its sloppy-quorum caveat, conflict handling (vector clocks with siblings versus last-write-wins), and the three repair paths. Finish with gossip, failure detection and tombstones. Interviewers listen for precision: what a quorum guarantees, what it does not, and how deleted data can come back.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="N = 3. Which setting guarantees that a read overlaps the latest acknowledged write, assuming strict quorums?" options={["R = 1, W = 1", "R = 1, W = 2", "R = 2, W = 2", "R = 2, W = 1"]} answer={2}>
+
+The read set and the write set must share at least one replica: R + W > N. Only 2 + 2 = 4 is greater than 3. With sloppy quorums, where hinted writes to substitute nodes count toward W, even that overlap is not guaranteed during failures.
+
+</MCQ>
+
+<MCQ q="Two versions of a key have vector clocks {A:2, B:1} and {A:2, C:1}. What should the store do?" options={["Keep {A:2, B:1}, because B comes before C", "Keep both as siblings: the writes were concurrent", "Keep the one with the later wall-clock timestamp, always", "Reject the second write"]} answer={1}>
+
+Each clock is ahead of the other in one entry, so neither saw the other: they are concurrent. A vector-clock store returns both and lets the application merge; a last-write-wins store would instead pick one by timestamp and drop the other.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="How many nodes do 100 TB of data need at replication factor 3 and 2 TB usable per node?">
+
+100 TB × 3 = 300 TB of replicas; 300 TB ÷ 2 TB = 150 nodes. Usable capacity is less than raw disk because compaction needs free space.
+
+</Question>
+
+<Question q="Why use virtual nodes instead of one ring position per server?">
+
+Many small, scattered arcs balance ownership far better than one large arc each, and when a node joins or leaves, its data moves to or from many peers in parallel instead of one neighbour.
+
+</Question>
+
+<Question q="What is the difference between hinted handoff, read repair and Merkle-tree repair?">
+
+Hinted handoff replays writes a node missed during a short outage. Read repair fixes stale replicas that a read happens to touch. Merkle-tree anti-entropy compares hash trees of whole ranges between replicas and repairs any differences, including data nobody reads.
+
+</Question>
+
+<Question q="Why can deleted data come back, and how do you prevent it?">
+
+Deletes are tombstones that are purged after a grace period. A replica that missed the tombstone and returns after it was purged still has the old value, and repair spreads it back. Run repair more often than the grace period, and replace nodes that were down longer.
+
+</Question>
+
+<Question q="When is last-write-wins acceptable?">
+
+When values are replaced wholesale and losing one of two racing writes is fine, such as a cache entry or the latest reading of a sensor. Not when concurrent writes each add something the user expects to keep.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Leaderless replication: any node coordinates; N replicas per key; the client picks R and W.
+- Consistent hashing with virtual nodes moves about 1/N of the data when membership changes.
+- `R + W > N` makes read and write sets overlap, but sloppy quorums weaken it during failures, and quorums are not linearizability.
+- Vector clocks detect concurrency; siblings preserve both writes; last-write-wins discards one.
+- Hinted handoff, read repair and Merkle trees heal divergence at different scales.
+- Deletes are tombstones; repair within the grace period or deleted data returns.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Dynamo: Amazon's highly available key-value store (SOSP 2007)](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf): the original paper: rings, sloppy quorums, vector clocks, Merkle trees.
+- [Cassandra: Dynamo-style architecture](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html): how Cassandra implements partitioning, replication, gossip and consistency levels.
+- [Cassandra: hints](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/hints.html): hinted handoff in practice, with its time window.
+- [Cassandra: a decentralized structured storage system (LADIS 2009)](https://www.cs.cornell.edu/projects/ladis2009/papers/lakshman-ladis2009.pdf): the original Cassandra paper.
+- [Riak KV: causal context](https://docs.riak.com/riak/kv/latest/learn/concepts/causal-context/index.html): vector clocks, siblings and dotted version vectors.
+
+</Reading>

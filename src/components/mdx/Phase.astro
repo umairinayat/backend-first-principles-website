@@ -1,0 +1,5 @@
+---
+interface Props { title: string; time?: string }
+const { title, time } = Astro.props;
+---
+<li><div><strong>{title}</strong>{time && <span>{time}</span>}</div><p><slot /></p></li>

@@ -1,0 +1,824 @@
+---
+title: "Concurrency and Parallelism:"
+subtitle: "I/O-Bound vs CPU-Bound"
+kind: chapter
+number: 23
+module: security-scale-concurrency
+summary: "In which we discover that most servers spend most of their time waiting, look under the hood of threads, event loops and goroutines with timelines of each, take apart Node’s event loop and Python’s GIL, move CPU work off the critical path with workers and processes, and meet the race conditions that lurk even in single-threaded code, with locks, atomics and real output from every demo."
+epigraph:
+  quote: "Parallelism is doing many things at once. Concurrency is dealing with many things at once."
+  cite: "the distinction at the heart of this chapter"
+legacyId: 23
+---
+
+<Outcomes>
+
+- Tell **I/O-bound** from **CPU-bound** work, and choose concurrency or parallelism for each.
+- Draw the timeline of threads, an event loop and goroutines serving the same requests, and say what each model costs.
+- Explain what Node.js’s event loop really does, what blocks it, and how the libuv thread pool and `worker_threads` help.
+- Explain Python’s **GIL**: what it costs, what it doesn’t protect, and where the free-threaded build fits.
+- Spot a **race condition** as an interleaving, even on one thread, and fix it with atomics, locks, channels or the database.
+
+</Outcomes>
+
+## Doing Many Things at Once
+
+Every backend shares one requirement: it must **handle many things at once**. A server that processed **one request at a time** would leave the other thousand users waiting, or turned away. Every language and runtime (Node.js, Python, Rust, Go) lets you express "do many things at once," each in its own way.
+
+This chapter gives you no quick tricks. It gives you a **mental model** of how your backend actually processes requests, which helps you **debug**, **structure** your app, and make **architectural decisions**. Most of us learn `async`/`await` and threads from documentation without knowing what they do mechanically. You can go a long way without knowing; understanding it puts you a step ahead.
+
+## The Great Waste: Waiting on I/O
+
+A typical API call: the request comes in, passes through routing, handler, service and repository, **queries the database**, **waits**, and responds. How long is that wait? Locally, **1–2 ms**. In production, with the database in another availability zone, **a few milliseconds** per query, more for heavy queries. In a distant region, **90–100 ms**. And the question is: **what is the server doing while it waits?** If it runs code strictly line by line, the answer is **nothing**. The CPU sits **idle**, waiting for the database’s packets.
+
+Let’s put numbers on that. A modern CPU core runs about **3 billion clock cycles a second**, and often completes several instructions per cycle. Idle for 100 ms, it could have spent **300 million cycles** on useful work, and spent none. A moderately complex endpoint might make **three database queries** and **two calls to other services** (an email provider, a payment API): say **five network operations at 50 ms each**, **250 ms of waiting**, against perhaps **10 ms** of actual computation.
+
+```timeline title="One 260 ms request: 10 ms of computing, 250 ms of waiting" unit="ms"
+The request | 0-3 cpu, 3-53 io "DB", 53-55 cpu, 55-105 io "DB", 105-106 cpu, 106-156 io "DB", 156-157 cpu, 157-207 io "email API", 207-208 cpu, 208-258 io "payment API", 258-260 cpu
+CPU busy | 0-3 cpu, 53-55 cpu, 105-106 cpu, 156-157 cpu, 207-208 cpu, 258-260 cpu
+```
+
+**During this request, the CPU is busy for under 4% of the time.** The exact share varies by endpoint, but the shape doesn’t: for typical web backends, waiting dominates.
+
+**I/O** (input/output) means talking to the outside world: the network, files, standard input and output, databases, external APIs, uploads and downloads. **Concurrency** solves the waste: while one task waits on I/O, the CPU does **something else**.
+
+## Concurrency vs Parallelism
+
+**Parallelism** is **executing several instructions at the exact same moment**. It needs **hardware**: at least **two CPU cores**, because one core executes one stream of instructions at a time. **Concurrency** also feels like doing several things at once, but it works on **a single core**. It is about **structuring** a program so tasks can **start, pause and resume**. At any instant, one core runs one task; but tasks take turns so effectively that it feels simultaneous.
+
+<PullQuote cite="the classic distinction">Parallelism is doing many things at once. Concurrency is dealing with many things at once.</PullQuote>
+
+Picture **one core** and two requests, A and B, arriving together. A gets the CPU first (validation, routing, parsing) for about **5 ms**, then sends a database query and **waits**. It no longer needs the CPU, so the **scheduler** gives the CPU to **B**, which computes for about **15 ms**, then sends its own query and waits. Now the core has nothing to do. A’s answer arrives at 50 ms; A resumes, filters its results and responds. B’s answer arrives at 52 ms, while A is still using the core, so B is **ready** but must wait its turn; it resumes at 58 ms. Becoming runnable is not the same as running.
+
+```timeline title="One core, two requests" unit="ms"
+Request A | 0-5 cpu "CPU", 5-50 io "waiting on Postgres", 50-58 cpu "CPU"
+Request B | 0-5 idle "ready", 5-20 cpu "CPU", 20-52 io "waiting on Postgres", 52-58 idle "ready", 58-64 cpu "CPU"
+The core | 0-5 cpu "A", 5-20 cpu "B", 20-50 idle "nothing to run", 50-58 cpu "A", 58-64 cpu "B"
+```
+
+From outside, **both requests were in progress at the same time**; zoom into any slice, and only **one** was using the CPU. That is concurrency, and no cycle was wasted while there was work to do. With **two cores**, B could have run on the second core at the very same instant: that is parallelism.
+
+And in reality a server juggles far more than requests: **logging** to standard output, sending **telemetry**, running **background jobs**. Hundreds of things share the CPU this way.
+
+## I/O-Bound vs CPU-Bound
+
+- **I/O-bound** work spends its time **waiting** on something external: a database, a file, the network. Send a request; wait for the answer.
+- **CPU-bound** work spends its time **computing**: walking through bytes, comparing values, crunching numbers.
+
+**Most backend work is I/O-bound**, so **concurrency is mandatory**; whether you have one core or eight, the bottleneck is waiting. Light CPU work, such as validation or JSON parsing of a normal-sized body, finishes in a millisecond or two. **Heavy** CPU work includes **image and graphics processing** (lots of matrix arithmetic), **password hashing** (slow on purpose, as the [security chapter](/backend/security/) explains), **compression**, video encoding and machine learning. Encryption and signatures are cheap per call but add up at thousands of requests a second. **For CPU-bound work, parallelism helps**, by spreading instructions across cores. A real backend needs both, but leans heavily on concurrency.
+
+Under the hood, the operating system gives you one tool for running code: the **thread**. Everything else is a way of using threads well. An **event loop** runs many tasks on **one** thread by asking the OS which I/O is ready. **Goroutines**, **Java’s virtual threads** and similar designs run many lightweight tasks on **a few** OS threads, with an event-loop-style poller underneath. Let’s take them one at a time.
+
+## Threads
+
+A **thread** is an **independent unit of execution** provided by the **operating system**, not the language. When one is created, the OS gives it a **stack**, which tracks **function calls** (main calls getUsers, which calls…) and **local variables**, and an **instruction pointer**, recording where it is, so it can **resume** after a switch.
+
+The **OS scheduler** decides which thread runs, stops, blocks and resumes. It gives each thread a **time slice** (a few milliseconds, perhaps), then **pauses** it, saves its state, and **switches** to the next. This is **preemptive** scheduling: threads are stopped mid-flight, whether they like it or not. (If you want to go deeper, *Operating Systems: Three Easy Pieces* is an excellent free book.)
+
+When a thread does **blocking** I/O (logging, network, a database call), it tells the OS it is waiting. The OS marks it **blocked** and runs another thread. When the I/O completes, the thread becomes **runnable** again: not instantly running, but eligible, exactly like request B above.
+
+Threads in **different processes** are **isolated** and can’t see each other’s memory, for security and safety. Threads in the **same process** **share memory**: the **heap**, global variables, anything allocated dynamically. That makes communication **very fast** (no copying, no serialization) and also **dangerous**, as we will see. With several cores, threads truly run **in parallel**, which speeds up CPU-bound work.
+
+## What Threads Cost
+
+1. **Memory.** Each thread reserves its own stack: on Linux, typically **8 MB of address space** (the `ulimit -s` default); Java reserves **1 MB** per thread by default. Only the pages a thread actually touches become real memory, but the reservation, the kernel’s bookkeeping and the touched pages add up. One thread per request with **10,000** concurrent requests means 10,000 stacks: **10 GB** of reserved address space at Java’s 1 MB, and a real chunk of RAM.
+2. **Creation.** Every thread needs **system calls** into the kernel to set up its stack and structures and register it with the scheduler: **tens of microseconds**, which is a lot at function-call scale. That is why servers keep **thread pools** instead of creating a thread per request.
+3. **Context switching**, the biggest cost. Each switch saves the current thread’s **registers**, updates bookkeeping, picks the next thread, and restores its state: on the order of **microseconds**, more when its data isn’t in the CPU cache any more. With 100 threads on four cores, the scheduler juggles constantly; with **thousands**, switching itself becomes a measurable share of the CPU.
+
+That is why the **thread-per-request** model has always struggled at **high concurrency**.
+
+## Event Loops
+
+An **event loop** usually runs on **one thread**, and does many things by **waiting and calling back** rather than by multiplying threads. **The golden rule: never block the event loop.** When request A needs a database query, it doesn’t block. Through the language’s async features, it says: "I want this result; **resume me when it arrives**; meanwhile, run something else." The task goes into a **queue** (real event loops have several queues and priorities).
+
+The operating system must cooperate. **epoll** on Linux, **kqueue** on macOS and BSD, and **IOCP** on Windows let one thread watch **thousands of connections** efficiently. On each turn, the loop asks which I/O operations have completed, queues their tasks, **runs their callbacks**, and goes round again.
+
+For **I/O-bound** work, this beats threads. More threads don’t make waiting faster; they only add **context switches** and memory. One thread means **no switching** and no gigabytes of stacks. The trade-off: **CPU-heavy code blocks everything**. A task that computes for 100 ms freezes the whole loop until it finishes, and every other request waits behind it. In typical SaaS backends such tasks are rare (image rendering, video, ML), which is why event-loop languages like JavaScript give us callbacks, promises and **async/await**: tools to **give up control** at every I/O point.
+
+## Inside Node.js’s Event Loop
+
+"Node.js is single-threaded" is only half true. **Your JavaScript** runs on one thread. Underneath, **libuv**, the C library Node is built on, uses the kernel for sockets and a small **thread pool** for work the kernel can’t do asynchronously:
+
+```arch title="Node.js: one JavaScript thread, helped by the kernel and a thread pool"
+direction down
+js: Event loop [thread] (your JavaScript, one callback at a time)
+os: epoll / kqueue / IOCP [cpu] (watches every socket)
+pool: libuv thread pool [worker] (files, dns.lookup, crypto, zlib)
+q: Callback queues [queue] (timers, I/O, setImmediate)
+js -> os: register socket
+js -> pool: hand off work
+os ~> q: socket readable
+pool ~> q: job done
+q -> js: next callback
+```
+
+- **Network I/O** (your HTTP server, database drivers, `fetch`) goes through the kernel’s readiness API. One thread can wait on tens of thousands of sockets this way.
+- **File system calls**, `dns.lookup`, the asynchronous `crypto` functions (`pbkdf2`, `scrypt`, `randomBytes`) and `zlib` compression run on the **libuv thread pool**, **four threads** by default (`UV_THREADPOOL_SIZE` changes it). Native add-ons such as `bcrypt` and `argon2` use it too.
+- Between callbacks, Node drains the **microtask queue**: resolved promises (the code after an `await`) and `process.nextTick` callbacks run before the loop moves on to the next timer or I/O callback.
+
+So `await fs.promises.readFile(...)` doesn’t block, but `fs.readFileSync(...)`, `crypto.pbkdf2Sync(...)`, a huge `JSON.parse` or a tight loop do: they run on the one JavaScript thread, and nothing else runs until they return. You can watch it happen. This script schedules a timer every 10 ms, then runs 200 ms of CPU work in the middle:
+
+```js title="blocked.mjs"
+const start = performance.now();
+let last = start;
+const timer = setInterval(() => {
+  const now = performance.now();
+  console.log(`tick at ${Math.round(now - start)} ms (${Math.round(now - last - 10)} ms late)`);
+  last = now;
+}, 10);
+
+setTimeout(() => {                       // at ~25 ms, a "request" does 200 ms of CPU work
+  const end = performance.now() + 200;
+  while (performance.now() < end) {}     // e.g. resizing an image in JavaScript
+}, 25);
+
+setTimeout(() => clearInterval(timer), 280);
+```
+
+```text frame="terminal" title="node blocked.mjs   (Node 24)"
+tick at 14 ms (4 ms late)
+tick at 29 ms (5 ms late)
+tick at 229 ms (191 ms late)
+tick at 249 ms (10 ms late)
+tick at 265 ms (6 ms late)
+tick at 281 ms (6 ms late)
+```
+
+A few milliseconds of lateness is ordinary timer jitter. **191 ms** is the blocked loop: for that whole time, no timer fired, no request was parsed, no database result was handled. In a server, every user in flight would have felt it.
+
+<Callout kind="production" title="The thread pool is small, and shared">
+
+Because the pool has only **four threads** by default, four slow password hashes or large file reads in flight at once make everything else that needs the pool **queue behind them**, including `dns.lookup` calls made by your HTTP client. If a service hashes passwords or touches files heavily, measure, and raise `UV_THREADPOOL_SIZE` (set it before Node starts, as an environment variable). Keep event-loop delay on your dashboards too: `perf_hooks.monitorEventLoopDelay()` measures it in production.
+
+</Callout>
+
+<MCQ q="Which of these blocks a Node.js event loop?" options={["`await fetch(url)`", "`await fs.promises.readFile(path)`", "`JSON.parse` on a 200 MB string", "`await pool.query(sql)`"]} answer={2}>
+
+`fetch` and database queries wait on sockets through the kernel; `fs.promises.readFile` runs on the libuv thread pool. `JSON.parse` is plain synchronous JavaScript: it runs on the event loop’s own thread, and on a 200 MB string it runs for a long time.
+
+</MCQ>
+
+## Two Requests, Three Models
+
+### The thread model
+
+Request A arrives on thread 1: parse, validate, then send `SELECT * FROM users` over a TCP connection (perhaps from a **pool**) and call **read** on the socket, which **blocks**. The OS switches to thread 2, handling request B: parse, validate, send `SELECT * FROM orders`, read, block. When packets reach the network card, the OS **wakes thread 1**, which deserializes the rows into native structures, serializes JSON, responds, and returns to the **thread pool**. In Python, without async:
+
+```python title="Blocking code in the thread model"
+def handle_request(request):
+    # the thread blocks here; the OS runs others
+    user = db.query("SELECT * FROM users WHERE id = %s", (user_id,))
+    return user
+```
+
+It **looks sequential**; the blocking and switching are **invisible**, but they happen.
+
+### The event-loop model
+
+The same steps and the same results; the difference is **how pausing and resuming work**. Request A parses, starts its query, **registers a callback** ("run this when the result arrives"), and **returns control** to the loop. Request B does the same. Each turn, the loop asks epoll whether A’s or B’s socket is ready, doing other work in between. When epoll reports "socket B is readable," B’s callback runs and responds; then A’s. Threads resume through **OS data structures**; event loops resume through **callbacks**. Before promises, Node.js code looked like this:
+
+```js title="Callbacks"
+function handler(req, res) {
+  db.query('SELECT * FROM users WHERE id = ?', [req.userId], function (err, user) {
+    sendResponse(res, user);
+  });
+}
+```
+
+With several sequential operations (fetch user, then orders, then call an API), callbacks nest deeper and deeper: **callback hell**. Then came **async/await**:
+
+```js title="async/await: callbacks without nesting"
+async function handler(req, res) {
+  const user = await db.query('SELECT * FROM users WHERE id = ?', [req.userId]);
+  sendResponse(res, user);
+}
+```
+
+It is **syntactic sugar**: everything after the `await` effectively becomes the callback. `await` means "hand control to the event loop until this completes, then continue here." One thread, no context switches, very light for I/O.
+
+### Go’s goroutines
+
+Go takes a third path: neither one OS thread per task nor a single-threaded loop, but **lightweight threads**, called **goroutines**, which exist only in the **Go runtime**. A program starts as the **main goroutine** and spawns more with the `go` keyword. **Go’s standard HTTP server starts a goroutine for every connection**: its `Serve` loop accepts a connection and runs `go c.serve(…)`, and with HTTP/2 each request (stream) gets its own goroutine too. Doing that with OS threads would exhaust memory; goroutines are cheap enough: each starts with a **2 KB stack** that grows only if needed.
+
+`GOMAXPROCS` sets how many OS threads may execute Go code **at the same time**, by default **one per CPU core** (since Go 1.25, it also respects a container’s CPU limit on Linux). The **Go scheduler**, not the OS, moves goroutines on and off those threads: each has a local **run queue**, and an idle one **steals** work from a busy one. When G1 waits on a database socket, the runtime **parks** it and hands the socket to its **netpoller**, which is epoll or kqueue underneath: Go has an event loop too, it just hides it from you. The thread immediately runs G2; the switch happens in user space and is far cheaper than an OS context switch. You can run **hundreds of thousands** of goroutines, even millions. You write simple blocking code, and get the event loop’s efficiency for I/O plus real parallelism for CPU work.
+
+```go title="Looks blocking, but only the goroutine waits"
+func handler(w http.ResponseWriter, r *http.Request) {
+	// the goroutine is parked here; its thread runs other goroutines
+	rows, err := db.QueryContext(r.Context(), "SELECT * FROM users WHERE id = $1", userID)
+	// ...respond
+}
+```
+
+Here are all three models serving the same three requests on one core:
+
+```timeline title="Three requests, each 5 ms CPU, 80 ms of Postgres, 5 ms CPU, on one core" unit="ms"
+Thread 1 (OS thread) | 0-5 cpu "1", 5-85 idle "blocked in read()", 85-90 cpu "1"
+Thread 2 (OS thread) | 5-10 cpu "2", 10-90 idle "blocked", 90-95 cpu "2"
+Thread 3 (OS thread) | 10-15 cpu "3", 15-95 idle "blocked", 95-100 cpu "3"
+Event loop (1 thread) | 0-5 cpu "1", 5-10 cpu "2", 10-15 cpu "3", 15-85 idle "3 queries in flight", 85-90 cpu "1", 90-95 cpu "2", 95-100 cpu "3"
+Go (1 thread) | 0-5 cpu "G1", 5-10 cpu "G2", 10-15 cpu "G3", 15-85 idle "parked; netpoller waits", 85-90 cpu "G1", 90-95 cpu "G2", 95-100 cpu "G3"
+```
+
+Look closely: for I/O-bound work, **the schedule is the same**. All three keep the core busy whenever there is work. What differs is **what each waiting task costs**, and **who does the switching**:
+
+| | OS threads | Event loop | Goroutines |
+| --- | --- | --- | --- |
+| Scheduled by | The kernel, preemptively | Your code, at every `await` or callback | The Go runtime (preemptively since Go 1.14) |
+| A waiting task costs | A whole thread and its stack | A closure or promise on the heap | A parked goroutine, a few KB of stack |
+| A switch costs | A kernel context switch | A function call | A user-space switch |
+| A blocking call | Blocks only that thread | Blocks **every** task | Parks the goroutine; the thread runs others |
+| CPU-bound work | Parallel across cores | Blocks the loop: needs workers | Parallel across `GOMAXPROCS` threads |
+| Code looks | Sequential | `async`/`await` everywhere | Sequential |
+
+## How async/await Really Works
+
+Take `fetchUserData(userId)`: `await` the user, `await` their orders, return both. Imagine the runtime rewriting it into a **state machine**: a `state` variable starting at 0, variables for `user` and `orders`, and a `step()` function with a `switch(state)`. In case 0, it sets state to 1, calls `getUser`, and, when the promise resolves, stores the user and calls `step()` again. Case 1 does the same for the orders. Case 2 returns the result. Between states, while it awaits, the event loop is **free** to run other functions.
+
+```js title="Roughly what an async function becomes"
+function fetchUserData(userId) {
+  let state = 0, user, orders;
+  return new Promise((resolve) => {
+    function step() {
+      switch (state) {
+        case 0: state = 1;
+          return db.getUser(userId).then((u) => { user = u; step(); });
+        case 1: state = 2;
+          return db.getOrders(userId).then((o) => { orders = o; step(); });
+        case 2: resolve({ user, orders });
+      }
+    }
+    step();
+  });
+}
+```
+
+This explains two things. **Why `await` only works inside `async` functions**: marking a function async is what turns it into a state machine. (ES modules also allow `await` at the top level, because the module itself is treated as one big async function.) And **why blocking the event loop is so bad**: while one callback runs, no other state machine can move from state 0 to 1 to 2.
+
+## Python: asyncio, Threads and the GIL
+
+Python gives you all of the models above: **threads** (`threading`, thread pools), an **event loop** (`asyncio`, which FastAPI runs on), and **processes** (`multiprocessing`). But standard CPython has a twist: the **Global Interpreter Lock**, the **GIL**. Only the thread holding it may execute Python bytecode, so **only one thread runs Python code at a time**, however many cores you have. The interpreter makes the running thread hand the GIL over regularly, every **5 ms** by default (`sys.getswitchinterval()`).
+
+For **I/O-bound** work, the GIL barely matters: a thread **releases it** while it waits on a socket, a file or `time.sleep`, so many threads can wait at once. For **CPU-bound** pure-Python code, it matters a lot: two threads just take turns.
+
+```timeline title="Two CPU-bound Python threads, 20 ms of work each, on a two-core machine" unit="ms"
+Thread 1, with GIL | 0-5 cpu "runs", 5-10 lock "waits", 10-15 cpu "runs", 15-20 lock "waits", 20-25 cpu "runs", 25-30 lock "waits", 30-35 cpu "runs"
+Thread 2, with GIL | 0-5 lock "waits", 5-10 cpu "runs", 10-15 lock "waits", 15-20 cpu "runs", 20-25 lock "waits", 25-30 cpu "runs", 30-35 lock "waits", 35-40 cpu "runs"
+Thread 1, free-threaded | 0-20 cpu "core 1"
+Thread 2, free-threaded | 0-20 cpu "core 2"
+```
+
+You don’t have to take the diagram’s word for it. This script runs the same CPU-bound function twice: one after another, in two threads, and in two processes (each process has its own interpreter, and so its own GIL):
+
+```python title="gil.py"
+import sys, time
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+
+def burn(n: int) -> int:
+    total = 0
+    for i in range(n):
+        total += i * i
+    return total
+
+N = 20_000_000
+
+def timed(label, fn):
+    t = time.perf_counter()
+    fn()
+    print(f"{label:<20} {time.perf_counter() - t:5.2f} s")
+
+if __name__ == "__main__":
+    print(sys.version.split()[0], "GIL enabled:", getattr(sys, "_is_gil_enabled", lambda: True)())
+    timed("one after another", lambda: (burn(N), burn(N)))
+    with ThreadPoolExecutor(2) as ex:
+        timed("two threads", lambda: list(ex.map(burn, [N, N])))
+    with ProcessPoolExecutor(2) as ex:
+        list(ex.map(burn, [1, 1]))                        # start both workers before timing
+        timed("two processes", lambda: list(ex.map(burn, [N, N])))
+```
+
+```text frame="terminal" title="python gil.py   (CPython 3.12 on a multi-core laptop)"
+3.12.10 GIL enabled: True
+one after another     3.84 s
+two threads           3.78 s
+two processes         1.93 s
+```
+
+Two threads: **no faster** than doing the work one after the other. Two processes: **twice as fast**. Your timings will differ; the ratio won’t.
+
+### The free-threaded build
+
+**PEP 703** makes the GIL optional. Python **3.13** shipped a separate, **experimental** free-threaded build (often installed as `python3.13t`), and from **3.14** that build is officially supported. It is still **optional**: the default CPython you download keeps the GIL, the free-threaded build is a separate install that you choose on purpose, its single-threaded code runs somewhat slower, and C extensions must declare support or the GIL is switched back on when they load. For now, treat it as something to test, not something to assume.
+
+### What the GIL doesn’t protect
+
+The GIL keeps the **interpreter’s own** data structures safe. It does **not** make your code atomic: the GIL can change hands between any two bytecodes, and every blocking call releases it. A read, an add and a write are still three steps, and another thread can slip in between them. We will see it fail in a moment.
+
+### FastAPI and asyncio
+
+FastAPI runs on an asyncio event loop, so the Node.js rules apply, with one convenience:
+
+- An `async def` endpoint runs **on the event loop**. Inside it, only `await` things; a blocking call (`requests.get`, `time.sleep`, a synchronous database driver, a slow password hash) freezes every other request.
+- A plain `def` endpoint runs in a **thread pool**, so blocking I/O inside it is fine.
+- CPU-heavy work belongs in a **process pool** or a **task queue** ([Chapter 14](/backend/task-queues/)), not on the loop and not in threads.
+
+<MCQ q="On standard CPython 3.12, you run a CPU-bound pure-Python function in two threads at once instead of one after the other. Roughly how long does it take?" options={["About half the time", "About the same time", "Exactly zero extra time: threads are free", "It fails: CPython forbids two threads"]} answer={1}>
+
+The GIL lets only one thread run Python bytecode at a time, so CPU-bound threads take turns. Use processes (or, experimentally, the free-threaded build) for parallel pure-Python computation. For I/O-bound work, threads do help, because waiting releases the GIL.
+
+</MCQ>
+
+<Ornament />
+
+## Race Conditions
+
+Most concurrency problems come from **shared state**. Two threads increment a shared `counter`, starting at 0. An increment is really **three steps**: **read** the value into a register, **add 1**, **write** it back.
+
+| Time | Thread A | Thread B | counter |
+| --- | --- | --- | --- |
+| 1 | read 0 |   | 0 |
+| 2 |   | read 0 | 0 |
+| 3 | register = 1 |   | 0 |
+| 4 |   | register = 1 | 0 |
+| 5 | write 1 |   | 1 |
+| 6 |   | write 1 | 1 |
+
+We expected **2** and got **1**. One increment was **lost**: the **lost-update problem**, a **race condition**. It is called a race because the result depends on **timing**: run it a thousand times and it may be right 999 of them, which is exactly what makes it so hard to find.
+
+### "But JavaScript is single-threaded"
+
+So it is safe? **No.**
+
+```js title="withdraw.mjs: a race condition on one thread"
+const processWithdrawal = () => new Promise((r) => setTimeout(r, 50)); // stands in for a DB call
+
+let balance = 100;
+async function withdraw(amount) {
+  if (balance >= amount) {             // check...
+    await processWithdrawal(amount);   // ...pause: the other call runs here...
+    balance -= amount;                 // ...act on a check that is now stale
+  }
+}
+
+await Promise.all([withdraw(100), withdraw(100)]);
+console.log('balance:', balance);
+```
+
+```text frame="terminal" title="node withdraw.mjs"
+balance: -100
+```
+
+Call 1 checks `100 >= 100`, passes, and reaches `await`, giving up control. Call 2 runs and checks `100 >= 100`: the balance hasn’t changed yet, so it passes too, and awaits. Call 1 resumes: balance becomes **0**. Call 2 resumes; its check happened **before** the change, so it deducts again: **−100**. An impossible state.
+
+```sequence title="Two withdrawals on one thread, interleaved at the await"
+W1: withdraw #1 [function]
+B: balance [memory] (100)
+W2: withdraw #2 [function]
+W1 -> B: 100 >= 100? yes
+note over W1: await: yields the thread
+W2 -> B: 100 >= 100? yes
+note over W2: await: yields the thread
+... 50 ms later ...
+W1 -> B: balance -= 100
+note over B: 0
+W2 -> B: balance -= 100
+note over B: −100 {err}
+```
+
+**Interleaving at `await` points creates race conditions, even on a single thread.** The flip side is useful: on an event loop, the code **between** two awaits runs without interruption. If the check and the update happen with no `await` between them, nothing can slip in:
+
+```js title="Check and act with no await in between" ins={2-3,5-8}
+async function withdraw(amount) {
+  if (balance < amount) throw new Error('insufficient funds');
+  balance -= amount;                   // reserve the money first: no await between check and act
+  try {
+    await processWithdrawal(amount);
+  } catch (err) {
+    balance += amount;                 // give it back if the slow part fails
+    throw err;
+  }
+}
+```
+
+That fixes one process. With several server instances, the balance lives in the database, and so must the fix, as we will see at the end of the chapter.
+
+## Locks and Atomic Operations
+
+When threads really do share memory, you need tools that make a group of steps **indivisible**:
+
+- **Atomic operations.** The CPU can read, add and write one number as a **single, indivisible instruction**. No other thread can see the halfway state. Perfect for counters and flags; no help for anything bigger.
+- **Locks (mutexes).** Acquire the lock before the **critical section**, release it after. The protected region is **mutually exclusive**: only one thread inside at a time; the others wait. In Python, `threading.Lock` (and `asyncio.Lock` for coroutines); in Go, `sync.Mutex`. Keep critical sections short, never wait on I/O while holding a lock if you can help it, and always acquire several locks in the same order, or two threads can each hold one and wait forever for the other: a **deadlock**.
+- **Channels (Go).** Instead of many goroutines updating a shared variable, they **send messages**, and **one goroutine** owns and updates the value. "Don’t communicate by sharing memory; share memory by communicating."
+- And many other mechanisms (semaphores, read-write locks, condition variables), a deep topic covered well in operating-systems books.
+
+Here is the lost update happening for real, and the fixes:
+
+<Tabs>
+<Tab label="Node.js">
+
+Plain JavaScript objects are never shared between threads, but a `SharedArrayBuffer` is: every `worker_thread` that receives it sees the same memory.
+
+```js title="counter.mjs: four worker threads, one shared counter"
+import { Worker, isMainThread, workerData } from 'node:worker_threads';
+
+const N = 1_000_000;
+
+if (isMainThread) {
+  for (const mode of ['plain', 'atomic']) {
+    const shared = new Int32Array(new SharedArrayBuffer(4));
+    const workers = Array.from({ length: 4 }, () =>
+      new Worker(new URL(import.meta.url), { workerData: { shared, mode } }));
+    await Promise.all(workers.map((w) => new Promise((r) => w.on('exit', r))));
+    console.log(`${mode.padEnd(6)} expected ${4 * N}, got ${shared[0]}`);
+  }
+} else {
+  const { shared, mode } = workerData;
+  if (mode === 'plain') for (let i = 0; i < N; i++) shared[0]++;            // read, add, write: three steps
+  else for (let i = 0; i < N; i++) Atomics.add(shared, 0, 1);               // one indivisible step
+}
+```
+
+```text frame="terminal" title="node counter.mjs   (run twice)"
+plain  expected 4000000, got 1373348
+atomic expected 4000000, got 4000000
+plain  expected 4000000, got 1487723
+atomic expected 4000000, got 4000000
+```
+
+Almost two thirds of the increments vanished, and a different number each run.
+
+</Tab>
+<Tab label="Python">
+
+```python title="race.py: four threads, one shared counter"
+import threading, time
+
+N = 100_000
+counter = 0
+lock = threading.Lock()
+
+def unsafe():
+    global counter
+    for _ in range(N):
+        value = counter        # read
+        value += 1             # add
+        time.sleep(0)          # any I/O here releases the GIL
+        counter = value        # write: another thread may have written in between
+
+def safe():
+    global counter
+    for _ in range(N):
+        with lock:             # only one thread at a time between read and write
+            counter += 1
+
+for fn in (unsafe, safe):
+    counter = 0
+    threads = [threading.Thread(target=fn) for _ in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    print(f"{fn.__name__:<7} expected {4 * N}, got {counter}")
+```
+
+```text frame="terminal" title="python race.py   (CPython 3.12, run twice)"
+unsafe  expected 400000, got 100206
+safe    expected 400000, got 400000
+unsafe  expected 400000, got 100349
+safe    expected 400000, got 400000
+```
+
+Without the `time.sleep(0)` line, CPython 3.12 printed the correct total every time on my machine, because the GIL happened not to change hands between the read and the write. That is luck, not safety: any I/O in the critical section, a different Python version, or the free-threaded build, and the updates vanish.
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go: four goroutines, three counters (Go 1.22+)"
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+func main() {
+	const n = 1_000_000
+	var plain, locked int64
+	var counted atomic.Int64
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range n {
+				plain++         // data race: read, add, write
+				counted.Add(1)  // one indivisible instruction
+				mu.Lock()
+				locked++        // only one goroutine at a time in here
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Println("plain:", plain, "atomic:", counted.Load(), "mutex:", locked)
+}
+```
+
+On a multi-core machine `plain` comes out short, while the other two are always 4,000,000. Run it with `go run -race main.go` and Go’s **race detector** reports the `plain++` line as a data race, with the stacks of both goroutines involved. Run your tests with `-race` in CI.
+
+</Tab>
+</Tabs>
+
+<MCQ q="On a single-threaded event loop, which code can never be interleaved with another task?" options={["Everything inside an `async` function", "The code between two `await`s", "The code that spans an `await`", "Nothing: the event loop preempts tasks every few milliseconds"]} answer={1}>
+
+An event loop never interrupts running JavaScript; tasks only switch at `await` (or when a callback returns). So a check and an update with no `await` between them are effectively atomic within one process.
+
+</MCQ>
+
+But the real goal of this chapter isn’t mastering locks. **If you understand I/O-bound versus CPU-bound, it has done its job.**
+
+| Workload | Examples | Best approach |
+| --- | --- | --- |
+| I/O-bound (high concurrency) | Web servers, API gateways, services making many calls | **async/await** (event loops), **goroutines**, **Java virtual threads**, or a thread pool |
+| CPU-bound | Number crunching, image and video work, password hashing, heavy string processing | **Parallelism** across cores: Node `worker_threads`, Python processes, goroutines, or a background queue |
+
+## Moving CPU Work Off the Event Loop
+
+What if a Node.js or FastAPI service does need heavy computation, such as resizing an image or generating a large report? Don’t run it on the event loop. Options, from lightest to heaviest:
+
+1. Use libraries that already do the work **off the loop**: Node’s asynchronous `crypto` functions and the `bcrypt` and `argon2` packages use the libuv thread pool; image libraries such as `sharp` do their work in native threads.
+2. Run **your own** CPU-heavy functions on **worker threads** (Node) or in a **process pool** (Python). Go needs nothing special: each request already has its own goroutine, and goroutines run in parallel.
+3. Hand the job to a **background queue** ([Chapter 14](/backend/task-queues/)) and answer `202 Accepted`. Its workers can even be written in a language better suited to the task, such as Go or Rust.
+
+```timeline title="A 120 ms image resize arrives just before two quick requests" unit="ms"
+Main thread (no worker) | 0-120 cpu "A: resize, blocking", 120-130 cpu "B", 130-140 cpu "C"
+Main thread (with worker) | 0-4 cpu, 4-14 cpu "B", 14-24 cpu "C", 24-124 idle "free for more requests", 124-128 cpu
+Worker thread | 4-124 cpu "A: resize"
+```
+
+With the worker, B and C are answered after 14 and 24 ms instead of 130 and 140, and the main thread stays free for everyone else.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/thumbnails.js (Express 5)"
+import { Worker } from 'node:worker_threads';
+
+function runInWorker(file, data) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL(file, import.meta.url), { workerData: data });
+    worker.once('message', resolve);
+    worker.once('error', reject);
+  });
+}
+
+app.post('/thumbnails', async (req, res) => {
+  const thumb = await runInWorker('./thumbnail-worker.js', { path: req.body.path, width: 320 });
+  res.json(thumb);              // the event loop served other requests while the worker computed
+});
+```
+
+```js title="thumbnail-worker.js"
+import { parentPort, workerData } from 'node:worker_threads';
+
+parentPort.postMessage(makeThumbnail(workerData));   // your CPU-heavy function
+```
+
+Starting a worker takes time and memory (each has its own V8 instance), so in production keep a **pool** of workers, for example with the Piscina library, rather than one per request.
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI)"
+import asyncio
+from concurrent.futures import ProcessPoolExecutor
+
+from fastapi import FastAPI
+
+app = FastAPI()
+pool = ProcessPoolExecutor(max_workers=4)   # separate processes: separate GILs, real parallelism
+
+def make_thumbnail(path: str, width: int) -> dict:
+    ...                                     # CPU-heavy, plain Python
+
+@app.post("/thumbnails")
+async def thumbnails(path: str):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(pool, make_thumbnail, path, 320)   # the loop stays free
+
+@app.get("/legacy-report")
+def legacy_report():                        # plain def: FastAPI runs it in a thread pool,
+    return blocking_sdk.fetch_report()      # so this blocking I/O can't freeze the loop
+```
+
+For a blocking **I/O** call inside an `async def`, `await asyncio.to_thread(fn, *args)` is enough; for **CPU** work, threads don’t help (the GIL), so use processes.
+
+</Tab>
+<Tab label="Go">
+
+```go title="thumbnails.go (net/http, Go 1.22+)"
+mux.HandleFunc("POST /thumbnails", func(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	paths := r.Form["path"]
+	thumbs := make([]Thumb, len(paths))
+
+	g, ctx := errgroup.WithContext(r.Context()) // golang.org/x/sync/errgroup
+	g.SetLimit(runtime.GOMAXPROCS(0))           // no more resizes at once than threads running Go code
+	for i, p := range paths {
+		g.Go(func() error { // Go 1.22+: i and p are fresh in every iteration
+			t, err := makeThumbnail(ctx, p, 320)
+			thumbs[i] = t // each goroutine writes its own slot: no race
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		http.Error(w, "thumbnail failed", http.StatusInternalServerError)
+		return
+	}
+	json.NewEncoder(w).Encode(thumbs)
+})
+```
+
+The request already runs on its own goroutine, so even a single slow resize doesn’t freeze other requests. The limit stops one big request from starting thousands of CPU-heavy goroutines at once.
+
+</Tab>
+</Tabs>
+
+<Callout kind="interview" title="Interview question">
+
+"Is Node.js single-threaded?" Your **JavaScript** runs on one thread per event loop. But Node itself uses the kernel’s async I/O for sockets, a libuv **thread pool** (four threads by default) for files, DNS lookups, crypto and compression, and you can start more JavaScript threads with `worker_threads`. The precise answer is: single-threaded **execution of your code**, multi-threaded **runtime**.
+
+</Callout>
+
+## Going deeper: Concurrency in the Database
+
+The balance example is really a database problem in disguise: two requests read the same row and both write. In-process locks don’t help when you run several server instances, each with its own memory. Push the safety into the database instead:
+
+- A **conditional update**: `UPDATE accounts SET balance = balance - 100 WHERE id = 1 AND balance >= 100`, then check how many rows changed. Zero means "insufficient funds", and the check and the write happen in one atomic statement.
+- A row lock with `SELECT … FOR UPDATE` inside a transaction: other transactions that want the same row wait until you commit.
+- **Optimistic locking**: each row carries a `version` number, and an update only succeeds if the version hasn’t changed since you read it (`… WHERE id = 1 AND version = 7`). If it has, re-read and retry.
+
+## Looking Back
+
+- Servers wait on **I/O** most of the time; **concurrency** puts that time to use.
+- **Concurrency** means dealing with many things on one core; **parallelism** means doing many things at once on several cores.
+- Most backends are **I/O-bound**; heavy **CPU-bound** work benefits from parallelism.
+- **Threads**: OS-managed and preemptive, sharing memory; costly in memory, creation and context switches.
+- **Event loops**: one thread plus epoll, kqueue or IOCP and callbacks; superb for I/O; never block them. Node adds a small thread pool for files, DNS and crypto.
+- **Goroutines**: cheap tasks scheduled by the Go runtime onto `GOMAXPROCS` threads, with a netpoller underneath.
+- **Python’s GIL** lets one thread run Python at a time: threads help I/O, processes help CPU; the free-threaded build is optional.
+- **async/await** is a state machine over callbacks.
+- **Race conditions** come from shared state, even on one thread. Use atomics, locks, channels, or the database’s own guarantees.
+
+<KeyPoints title="Remember">
+
+- Ask first: is this work **waiting** (I/O-bound) or **computing** (CPU-bound)? The answer picks the tool.
+- For I/O, threads, event loops and goroutines all keep the core busy; they differ in **cost per waiting task** and in how the code looks.
+- **Never block the event loop**: no sync file or crypto calls, no huge `JSON.parse`, no CPU loops on it. Move such work to workers, processes or a queue.
+- In Node, sockets go through the kernel and files, DNS and crypto through a **four-thread pool**.
+- In CPython, CPU-bound threads **take turns** under the GIL; use processes for parallel Python.
+- A race is an **interleaving**: any `await`, any thread switch, between a check and an act. Make the pair indivisible.
+- With several server instances, the only shared memory is the **database**: put the atomicity there.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| I/O-bound | Limited by waiting on external resources. |
+| CPU-bound | Limited by computation. |
+| Concurrency | Structuring work so tasks can pause and resume, interleaving on shared cores. |
+| Parallelism | Executing several instructions at the same instant on several cores. |
+| Thread | An OS-managed unit of execution with its own stack. |
+| Context switch | Saving one thread’s state and restoring another’s. |
+| Event loop | A loop running callbacks when I/O completes, usually on one thread. |
+| epoll / kqueue / IOCP | OS facilities to watch many connections efficiently (Linux, BSD and macOS, Windows). |
+| libuv thread pool | Node’s background threads for files, DNS lookups, crypto and compression. |
+| Worker thread | An extra JavaScript thread in Node, with its own event loop and memory. |
+| Goroutine | A lightweight thread managed by the Go runtime. |
+| GOMAXPROCS | The number of OS threads that may run Go code at the same time. |
+| GIL | CPython’s Global Interpreter Lock: one thread runs Python bytecode at a time. |
+| Free-threaded build | An optional CPython build without the GIL (experimental in 3.13, supported from 3.14). |
+| Race condition | A bug where the result depends on the timing of concurrent operations. |
+| Atomic operation | An operation other threads can never see half-done. |
+| Mutex | A lock allowing only one thread into a critical section. |
+| Deadlock | Two or more threads each waiting for a lock the other holds. |
+| Channel | A Go primitive for passing messages between goroutines. |
+
+## Check Your Understanding
+
+<Quiz>
+
+<Question q="Why is a typical server’s CPU idle most of the time?">
+
+Most of a request’s time is spent waiting on databases and external calls, while computation takes only a few milliseconds.
+
+</Question>
+
+<Question q="Distinguish concurrency from parallelism. Which needs several cores?">
+
+Concurrency deals with many tasks by interleaving them (one core is enough); parallelism runs them at the same instant and needs several cores.
+
+</Question>
+
+<Question q="Give two examples each of I/O-bound and CPU-bound work.">
+
+I/O-bound: database queries, external API calls, file access, logging. CPU-bound: image processing, password hashing, video encoding, compression.
+
+</Question>
+
+<Question q="What are the three costs of threads?">
+
+Memory for stacks, the cost of creating them, and context switching.
+
+</Question>
+
+<Question q="What is the golden rule of event loops, and why?">
+
+Never block it: one long computation freezes every other task sharing the loop.
+
+</Question>
+
+<Question q="Which Node.js operations use the libuv thread pool, and how big is it?">
+
+File system calls, `dns.lookup`, asynchronous crypto such as pbkdf2 and scrypt, zlib, and native add-ons such as bcrypt. Four threads by default, set by UV_THREADPOOL_SIZE.
+
+</Question>
+
+<Question q="How do goroutines differ from OS threads, and does Go use an event loop?">
+
+They are scheduled by the Go runtime onto GOMAXPROCS OS threads, start with tiny stacks and switch in user space, so you can run hundreds of thousands. Yes: a parked goroutine waits on the runtime’s netpoller, which uses epoll or kqueue underneath.
+
+</Question>
+
+<Question q="Does Go’s HTTP server start a goroutine per request?">
+
+Per connection: each accepted connection is served by its own goroutine, which handles that connection’s HTTP/1.1 requests in turn. With HTTP/2, each request (stream) also gets its own goroutine.
+
+</Question>
+
+<Question q="What does Python’s GIL do, and how do you get parallel CPU work in Python?">
+
+It lets only one thread execute Python bytecode at a time; threads still help I/O because waiting releases it. For parallel CPU work, use processes (ProcessPoolExecutor, multiprocessing), native libraries that release the GIL, or test the optional free-threaded build.
+
+</Question>
+
+<Question q="Why does `await` only work inside `async` functions?">
+
+async turns the function into a state machine, which is what makes pausing at await possible. (ES modules also allow top-level await.)
+
+</Question>
+
+<Question q="Explain how the withdraw example goes negative on a single thread, and how to fix it in one process.">
+
+Both calls check the balance before either has deducted, because each pauses at await; both then deduct. Fix: check and deduct with no await in between, and give the money back if the slow part fails.
+
+</Question>
+
+<Question q="Why does an atomic add fix the lost update?">
+
+It performs read, add and write as one indivisible instruction, so no other thread can read the old value in between.
+
+</Question>
+
+<Question q="Name three ways to prevent race conditions, and the one that works across server instances.">
+
+Atomic operations, locks or mutexes, Go channels (one owner of the value). Across instances, use database guarantees: conditional updates, SELECT … FOR UPDATE, or optimistic locking.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [The Node.js Event Loop](https://nodejs.org/learn/asynchronous-work/event-loop-timers-and-nexttick): the phases, timers, `setImmediate` and `process.nextTick`, from the Node.js docs.
+- [Don’t Block the Event Loop (or the Worker Pool)](https://nodejs.org/learn/asynchronous-work/dont-block-the-event-loop): the official guide to keeping a Node server responsive.
+- [Node.js worker_threads](https://nodejs.org/api/worker_threads.html): the API reference, including `SharedArrayBuffer` and `Atomics`.
+- [Python: free-threading HOWTO](https://docs.python.org/3/howto/free-threading-python.html) and [PEP 703](https://peps.python.org/pep-0703/): how the GIL is being made optional.
+- [FastAPI: Concurrency and async / await](https://fastapi.tiangolo.com/async/): when to write `async def` and when plain `def`.
+- [Effective Go: Concurrency](https://go.dev/doc/effective_go#concurrency) and [the Go race detector](https://go.dev/doc/articles/race_detector).
+- [Operating Systems: Three Easy Pieces](https://pages.cs.wisc.edu/~remzi/OSTEP/): free, and the best explanation of threads, scheduling, locks and deadlocks I know.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| The waste | Servers wait on I/O; concurrency uses that time. |
+| Two ideas | Concurrency: dealing with many things. Parallelism: doing many at once. |
+| Mechanisms | Threads; event loops; goroutines and virtual threads on top of threads. |
+| Node.js | One JavaScript thread; kernel for sockets; a four-thread pool for files, DNS, crypto; worker_threads for CPU work. |
+| Python | asyncio for I/O; the GIL serialises CPU-bound threads; processes for parallelism; free-threading is optional. |
+| Go | Goroutines per connection, scheduled onto GOMAXPROCS threads, with a netpoller underneath. |
+| async/await | Callbacks dressed as sequential code: a state machine. |
+| Dangers | Shared state causes race conditions, even on one thread. |
+| Fixes | Atomics, locks, channels; the database across instances. |
+| Choice | I/O-bound: async or goroutines. CPU-bound: parallelism, workers, processes or a queue. |

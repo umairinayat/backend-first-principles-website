@@ -1,0 +1,729 @@
+---
+title: "Logging, Monitoring"
+subtitle: "and Observability"
+navTitle: "Logging, Monitoring and Observability"
+kind: chapter
+number: 18
+module: production-readiness
+summary: "In which we give our backend a diary, a dashboard and a way to retrace every request: structured JSON logs, metrics chosen with RED, USE and the golden signals, p50 and p99 latency, OpenTelemetry traces made of spans, alerts people don’t ignore, a real incident followed from a Slack alert to the exact line that failed, and a Go service instrumented end to end."
+epigraph:
+  quote: "Monitoring tells you that something is wrong. Observability tells you what."
+  cite: "from this chapter"
+legacyId: 18
+---
+
+<Outcomes>
+
+- Explain logs, metrics and traces, and the question each one answers.
+- Write structured JSON logs with levels, request IDs and trace IDs, and keep personal data out of them.
+- Choose metrics with the RED and USE methods and the four golden signals, and read p50 and p99 correctly.
+- Read a distributed trace: spans, parents, attributes, and the `traceparent` header that ties services together.
+- Instrument a service with OpenTelemetry and ship its data to an open-source or commercial backend.
+- Write alerts people don’t ignore, and follow an incident from alert to root cause.
+
+</Outcomes>
+
+## A Spectrum, Not a Rulebook
+
+This is a **huge** topic; logging, monitoring and observability could each fill a book of their own. So let me set expectations. There are **no fixed rules** here. It is a **spectrum** of practices, and no company can claim to follow *all* of the good ones. Knowing that will stop you feeling intimidated by the endless keywords, products and tools in this space.
+
+This chapter also has plenty of **code**, because these practices only really make sense when you see how they are implemented.
+
+## Why We Need This
+
+Modern backends run in **distributed environments**: many servers, many regions, users all over the world. We need practices, tools and methods to **keep track** of what is happening across every service and every piece of infrastructure. (Frontends need this too, but we will stay on the backend.)
+
+## Logging: The Backend’s Diary
+
+**Logging** means **recording important events**, with **metadata**: suspicious events, security events, every event that matters. Which **user ID** triggered this request? How long did it take? Which **function** ran? Think of logs as a **journal** your backend keeps, so that later you know **what** happened, **when**, and **why**.
+
+A user logs in: log it. A database query runs: log it. Something fails: log the error with its **timestamp**, the **user ID**, the **query**, and every bit of context you would need to debug it.
+
+## Monitoring: The Vital Signs
+
+**Monitoring** keeps track of the **state** of your application and its components in near real time: server **CPU** and **memory**, **requests per second**, the number of open **database connections**, and so on. "Real time" usually means numbers collected every **10 to 60 seconds** (15 seconds is a common setting for Prometheus), so systems aren’t flooded with data every millisecond. Monitoring continuously checks **health and performance**, tracks **patterns over time**, and gives you **aggregated** numbers.
+
+## Observability and Its Three Pillars
+
+A system is **observable** if you can work out its **internal state** by looking at its **external outputs**. Observability stands on **three pillars**, often called the three **signals**, and in practice you need all three:
+
+```stack title="Three signals, joined by one trace ID"
+Logs | What happened? | one event in rich detail: "payment declined"
+Metrics | How much, how often? | cheap numbers over time: 5xx per second
+Traces | Where did the time go? | one request, every hop: 1.8 s in Postgres
+IDs | What ties them together | the same trace ID in all three {accent}
+```
+
+- **Logs** tell you **what** happened.
+- **Metrics** show **patterns and trends**.
+- **Traces** show **how components interacted**. A trace is like a **transaction**: it follows a request from where it **originated** (the frontend, a load balancer, the backend) through **every component** it touched: handler, validation, service, repository, database.
+
+The word comes from control theory, decades old; in software it became popular in the late 2010s. A decade ago, detecting problems in infrastructure relied mostly on **monitoring**. The difference: **monitoring tells you *that* there is a problem**, through an alert from a tool like Grafana, but not much more. **Observability tells you that, and exactly *what* is wrong**, provided you have implemented logs, metrics and traces, and connected them with shared IDs.
+
+## An Incident, Step by Step
+
+Here is how the three work together when something breaks:
+
+```flow title="From alert to root cause"
+alert: Alert fires [chat] (5xx rate over the limit) {err}
+metrics: Metrics [monitor] (which endpoint? since when?)
+deploy: Matches a deploy? [decision]
+rollback: Roll back first {warn}
+logs: Logs [search] (which errors? which users?)
+trace: Trace [thread] (which span failed or was slow?)
+fix: Fix, then verify on the metrics {ok}
+alert -> metrics {main}
+metrics -> deploy {main}
+deploy -> logs: no {main}
+logs -> trace {main}
+trace -> fix {main}
+deploy -> rollback: yes
+rollback -> logs: then dig in
+```
+
+1. An **alert rule** fires, say the error rate passes **80%**, and a **Slack** message arrives through a **webhook**: "something is wrong with your API service."
+2. You open the **metrics**: requests processed, requests failed (anything that isn’t 2xx), business numbers such as to-dos created and failed, over the last 30 minutes or hour. (Which metrics matter is something you decide when you set up both the code and the tooling.) If the problem started exactly when a deploy went out, **roll back first** and investigate second: stopping the damage comes before understanding it.
+3. From the metric, you jump to the related **logs**, for example every failed request.
+4. From one log line, say a 500, you jump to its **trace**: the request started in this function, went to that one, and **failed at exactly this point**.
+5. You find the root cause and **fix it**, fast, then watch the same metric come back to normal.
+
+## The Tools
+
+- **Open source**, the "Grafana stack" used in many companies: **Grafana** for dashboards and alerts, **Prometheus** for metrics, **Loki** for logs (shipped by **Grafana Alloy** or the OpenTelemetry Collector; **Promtail**, the older log shipper, has been deprecated in favour of Alloy), and **Jaeger** or **Grafana Tempo** for traces.
+- **Proprietary, all-in-one**: **New Relic**, **Datadog**. Simpler if you don’t have the team or resources to run the open-source stack yourself.
+
+Between your code and those tools, more and more teams put the **OpenTelemetry Collector**: your services send everything to it in one protocol (**OTLP**), and it batches, filters and routes the data to whichever backends you use. Switching vendors then means changing the Collector’s configuration, not your code.
+
+```arch title="A common open-source setup"
+direction down
+app: Your services [server] (OpenTelemetry SDK)
+col: OpenTelemetry Collector [gateway] (batch, filter, route)
+prom: Prometheus [monitor] (metrics)
+loki: Loki [search] (logs)
+tempo: Tempo or Jaeger [db] (traces)
+graf: Grafana [monitor] (dashboards, alerts)
+app -> col: OTLP
+col -> prom, loki, tempo
+prom, loki, tempo -> graf
+```
+
+## Log Levels
+
+| Level | When to use it |
+| --- | --- |
+| Debug | Detailed troubleshooting during development. Overwhelming in volume, so usually **turned off in production**. |
+| Info | Normal operations and **business events** ("a to-do was created"); successful operations. |
+| Warn | Not a success, but not critical either. A user typed a **wrong password**: not our fault. |
+| Error | Any error: validation failures, failed database queries. The most common reason to log. |
+| Fatal | Very serious: the application usually **shuts down** and is restarted by its infrastructure. |
+
+Make the level **configurable** (a `LOG_LEVEL` setting, as in the [configuration chapter](/backend/configuration/)), so you can turn on debug logs for one service during an investigation without a code change.
+
+## Structured and Unstructured Logs
+
+In **development**, use **unstructured console logs**: human-readable text, **coloured** and pleasant, easy to scan in your terminal. In **production**, use **structured logs**, as **JSON**, with fields such as status, message, user ID and request ID. Log tools (the **ELK stack**, **Loki** with **Grafana**) parse JSON easily; parsing free text is hard and error-prone.
+
+```text title="Development: one line for humans"
+10:42:07 INF todo created  title="Buy milk" user=u_81
+```
+
+In production, the same kind of event becomes one JSON object per line. Here is one, pretty-printed so we can annotate it; on disk it is a single line:
+
+```wire json label="stdout: one JSON object per line" title="One structured log line, field by field"
+{
+  "time": "2026-12-12T09:41:07.318Z",  # UTC, with milliseconds: sorts and compares across servers
+  "level": "error",  # Filter on it: show me only errors
+  "msg": "payment declined",  # A fixed message: easy to group and count
+  "service": "checkout-api",  # Where it came from
+  "env": "production",  # ^
+  "version": "2026.12.3",  # ^
+  "request_id": "req_7f3a9c",  # Every line of this request shares it
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",  # Jump from this line to its trace
+  "span_id": "00f067aa0ba902b7",  # ^
+  "user_id": "u_81",  # An ID, never an email address
+  "route": "POST /checkout",
+  "status": 402,
+  "duration_ms": 1834  # Numbers stay numbers, so you can graph them
+}
+```
+
+A few rules make logs useful instead of noisy:
+
+- Keep the **message fixed** and put the variables in **fields**: `"msg": "payment declined", "order_id": 991`, not `"msg": "payment for order 991 declined"`. Then you can count how often it happens.
+- Put the **request ID** and **trace ID** on **every** line, automatically, through middleware and the request context. That is what lets you jump between signals.
+- Never log **passwords, tokens, API keys, card numbers or email addresses**, as we saw in the [error-handling chapter](/backend/error-handling/). Use your logger’s **redaction** feature for known field names, so a careless `log.info(req.headers)` doesn’t leak an `Authorization` header.
+- Write logs to **standard output** and let the platform collect them. The app shouldn’t manage log files, rotation or shipping.
+
+Here is that setup in three stacks: a JSON logger, plus middleware that gives every request its own ID and a logger already tagged with it.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="logger.js (pino)"
+import pino from 'pino';
+
+export const logger = pino({
+  level: process.env.LOG_LEVEL ?? 'info',
+  timestamp: pino.stdTimeFunctions.isoTime,             // "2026-12-12T09:41:07.318Z"
+  formatters: { level: (label) => ({ level: label }) }, // "level":"info" instead of 30
+  redact: ['password', 'token', 'headers.authorization', 'headers.cookie'],
+});
+```
+
+```js title="app.js (Express 5)"
+import express from 'express';
+import { randomUUID } from 'node:crypto';
+import { logger } from './logger.js';
+
+const app = express();
+app.use(express.json());
+
+app.use((req, res, next) => {
+  const requestId = req.get('X-Request-Id') ?? randomUUID();
+  res.set('X-Request-Id', requestId);                        // the client can quote it to support
+  req.log = logger.child({ requestId, route: `${req.method} ${req.path}` });
+  const start = performance.now();
+  res.on('finish', () => {
+    req.log.info({ status: res.statusCode, durationMs: Math.round(performance.now() - start) },
+      'request finished');
+  });
+  next();
+});
+
+app.post('/todos', async (req, res) => {
+  const todo = await todos.create(req.body);                 // your service layer
+  req.log.info({ todoId: todo.id }, 'todo created');         // requestId and route come for free
+  res.status(201).json(todo);
+});
+```
+
+In development, pipe the output through `pino-pretty` for coloured, readable lines; production keeps the JSON.
+
+</Tab>
+<Tab label="Python">
+
+```python title="logging_setup.py (structlog)"
+import structlog
+
+structlog.configure(
+    processors=[
+        structlog.contextvars.merge_contextvars,             # request-scoped fields
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
+        structlog.processors.dict_tracebacks,                # exceptions as JSON, not text
+        structlog.processors.JSONRenderer(),                 # ConsoleRenderer() in development
+    ]
+)
+log = structlog.get_logger()
+```
+
+```python title="main.py (FastAPI)"
+import time
+import uuid
+
+import structlog
+from fastapi import FastAPI, Request
+
+from .logging_setup import log
+
+app = FastAPI()
+
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    structlog.contextvars.clear_contextvars()
+    request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+    structlog.contextvars.bind_contextvars(
+        request_id=request_id, route=f"{request.method} {request.url.path}")
+    start = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Request-Id"] = request_id
+    log.info("request finished", status=response.status_code,
+             duration_ms=round((time.perf_counter() - start) * 1000))
+    return response
+
+
+@app.post("/todos", status_code=201)
+async def create_todo(body: TodoIn):
+    todo = await todos.create(body)                          # your service layer
+    log.info("todo created", todo_id=todo.id)                # request_id and route come for free
+    return todo
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="logging.go (log/slog, Go 1.22+)"
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"log/slog"
+	"net/http"
+	"os"
+	"time"
+)
+
+func newLogger(env string) *slog.Logger {
+	if env == "development" {
+		return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+type logKey struct{}
+
+// Log returns the request's logger, already tagged with its request ID.
+func Log(ctx context.Context) *slog.Logger {
+	if l, ok := ctx.Value(logKey{}).(*slog.Logger); ok {
+		return l
+	}
+	return slog.Default()
+}
+
+type recorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *recorder) WriteHeader(code int) { r.status = code; r.ResponseWriter.WriteHeader(code) }
+
+func withRequestLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-Id")
+		if id == "" {
+			b := make([]byte, 8)
+			rand.Read(b)
+			id = hex.EncodeToString(b)
+		}
+		w.Header().Set("X-Request-Id", id)
+		log := slog.Default().With("request_id", id, "route", r.Method+" "+r.URL.Path)
+		rec := &recorder{ResponseWriter: w, status: http.StatusOK}
+		start := time.Now()
+		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), logKey{}, log)))
+		log.Info("request finished", "status", rec.status, "duration_ms", time.Since(start).Milliseconds())
+	})
+}
+
+// In a handler: Log(r.Context()).Info("todo created", "todo_id", todo.ID)
+```
+
+</Tab>
+</Tabs>
+
+## Instrumentation and OpenTelemetry
+
+Two terms you will meet everywhere:
+
+- **Instrumentation** is the practice of **measuring attributes** of your functions: timings, errors, the data they handled. It is what makes a system observable.
+- **OpenTelemetry** (OTel) is an **open standard**, with an ecosystem of **tools, SDKs and best practices**, for instrumenting code in every major language (Node.js, Go, Python and more). It is a CNCF project, formed in 2019 by merging two earlier projects, OpenTracing and OpenCensus. Even if you use New Relic, you can put an **OpenTelemetry Collector** in between for more control, and avoid being locked into one vendor: most commercial backends, New Relic and Datadog included, accept OTLP.
+
+You rarely start from zero. **Automatic instrumentation** creates spans for the HTTP server, outgoing HTTP calls and common database drivers without touching your code; you add **manual spans** only around the business logic that matters.
+
+<Tabs>
+<Tab label="Node.js">
+
+```sh title="Automatic instrumentation for a Node.js service"
+npm install @opentelemetry/api @opentelemetry/auto-instrumentations-node
+OTEL_SERVICE_NAME=checkout-api \
+node --require @opentelemetry/auto-instrumentations-node/register server.js
+```
+
+This loads the SDK before your app, with instrumentations for Express, `http`, `pg` and many more. Apps written as ES modules need an extra loader hook; the OpenTelemetry JavaScript docs show the current flags.
+
+</Tab>
+<Tab label="Python">
+
+```sh title="Automatic instrumentation for a Python service"
+pip install opentelemetry-distro opentelemetry-exporter-otlp
+opentelemetry-bootstrap -a install      # installs instrumentations for the libraries you use
+OTEL_SERVICE_NAME=checkout-api \
+opentelemetry-instrument uvicorn app.main:app
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="Wrapping the router (go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp)"
+// One span per request; an incoming traceparent header is picked up for you.
+handler := otelhttp.NewHandler(mux, "checkout-api")
+srv := &http.Server{Addr: ":8080", Handler: handler}
+```
+
+Go has no agent that patches your code at startup, so you set up the SDK (a tracer provider and an OTLP exporter) in a short function at the start of `main`; the OpenTelemetry Go getting-started guide gives you one to copy.
+
+</Tab>
+</Tabs>
+
+By default the SDKs send to a Collector on `localhost`; set `OTEL_EXPORTER_OTLP_ENDPOINT` to send somewhere else.
+
+## Inside an Instrumented Service
+
+Let me walk you through a **Go to-do backend** that ships its data to **New Relic**. Don’t memorise the code; I am showing it to illustrate the practices.
+
+### The logger
+
+A file creates the logger before the app starts. A `getLogLevel` function returns **debug** in development and **info** in production. A format switch chooses **console** output (the development default) or **JSON**. Switched to JSON and production, the logs become unreadable to us, but perfectly parseable. Switched back, we see friendly lines: "connecting to database," "started background job server," "starting server."
+
+### The middleware
+
+The router wraps the app in a **New Relic middleware** that **instruments** every request. Then a **tracing middleware**, the **first point of contact** in the request lifecycle, creates a **transaction** and attaches attributes: the **service name** (from configuration), the **environment**, the **IP address**, the **user agent**, the **request ID**, the **user ID**, the user’s email, and the **tenant ID**. It stores the transaction in the **request context** ([Chapter 10](/backend/controllers-services-repositories/)), so everything that follows (middleware, validation, service) becomes part of **one trace**.
+
+<Callout kind="warning" title="Attributes leave your building">
+
+In the demo I attached the user’s **email** to every transaction. In a real system, don’t: span attributes and log fields are copied to your observability vendor and kept for weeks, which makes them personal data you now have to protect. The **user ID** is enough to look the person up when you need to.
+
+</Callout>
+
+### The createTodo service
+
+1. Take the **transaction** from the context, and **defer** ending this segment when the function returns.
+2. Add attributes: the **user ID** and the to-do’s **title**. Log the operation.
+3. If a **priority** was passed, add it as an attribute and log it.
+4. An **info** log: starting to create the to-do; validating parent and child relationships.
+5. Run the **database operation**. On error: an **error** log, the **error attached to the trace**, and `operation=create`. On success: attributes for the operation and the **new to-do’s ID**, and a **debug** log, "to-do created successfully," which is invisible in production.
+6. Finally, a **business-event** log, "todo created," with the **ID, title, category and priority**.
+
+### The dashboard
+
+With JSON and production mode on, the logs flow to New Relic. At first there is no data. I fire `GET /todos` several times from the API’s OpenAPI page **without a token**, getting **401 Unauthorized** each time.
+
+- Under **Errors**, the unauthorized errors appear, with their **related logs**.
+- The **Summary** shows metrics: average **transaction time**, **throughput**, and **errors**, here about 80%: concrete numbers describing the system’s state.
+- Opening one log shows the app name, environment, **error code**, host name, IP, level, message, **method** (GET), **route** (/todos), **span ID** and timestamp, and it **links to its trace**.
+- The **Transactions** view breaks things down per route, with error rates and response times. The **Go runtime** view shows **garbage collection** time, **memory** (about 3 MB), throughput and response time.
+
+This is a **collective effort**. Developers must instrument **in code**; DevOps and infrastructure must collect the **metrics, logs and traces**. There is no single skill to "learn" here, but it is a **vital part of every production system**.
+
+<Ornament />
+
+## Metrics That Matter: RED, USE and the Golden Signals
+
+Not sure which metrics to start with? Three well-known lists help, and they overlap a lot:
+
+| Method | Apply it to | Track |
+| --- | --- | --- |
+| **RED** | Every request-driven service or endpoint | **Rate** (requests per second), **Errors** (failed requests per second), **Duration** (how long they take, as a distribution) |
+| **USE**, by Brendan Gregg | Every **resource**: CPU, memory, disks, network, connection pools | **Utilisation** (how busy), **Saturation** (how much work is queued), **Errors** |
+| **Four golden signals**, from Google’s SRE book | Any user-facing system | **Latency**, **traffic**, **errors** and **saturation** (how full your resources are) |
+
+RED tells you how your **users** experience a service; USE tells you why a **machine** is struggling. A Postgres connection pool is a perfect USE example: utilisation is connections in use out of the maximum, saturation is requests **waiting** for a connection, errors are acquire timeouts. When RED says "checkout got slow", USE often says why: "the pool is saturated".
+
+### Averages lie: use percentiles
+
+Track latency as **percentiles**, not averages. The **p50** (median) is the value half your requests beat; the **p99** is the value **99%** of requests beat, so **one request in a hundred is slower than it**. A p99 of 2 seconds means one request in a hundred takes at least 2 seconds, even if the average looks fine. And since one page view often makes dozens of requests, far more than one **user** in a hundred feels it.
+
+```chart line unit="ms" x="minute" title="An illustration: the average barely moves while p99 jumps"
+x: 1 2 3 4 5 6 7 8 9 10 11 12
+p50: 41 40 42 41 43 42 44 43 42 41 42 41
+average: 55 54 56 55 58 66 69 67 57 55 56 55
+p99: 180 175 190 185 200 820 910 860 210 190 185 180 {err}
+```
+
+Between minutes 6 and 8, one request in a hundred got four times slower. The average rose by a dozen milliseconds or so, easy to miss; the p99 line is impossible to miss.
+
+You can’t compute percentiles by averaging percentiles from several servers, so metrics libraries record latency as a **histogram**: counts of requests in fixed buckets, which can be added up across servers and turned into percentiles at query time. Here is what Prometheus scrapes from a service:
+
+```wire label="GET /metrics" dir="your service → Prometheus" title="A latency histogram, as Prometheus scrapes it"
+http_request_duration_seconds_bucket{route="/orders",le="0.05"} 8120  # Cumulative: requests that took at most `le` seconds
+http_request_duration_seconds_bucket{route="/orders",le="0.1"} 9410  # ^
+http_request_duration_seconds_bucket{route="/orders",le="0.25"} 9790  # ^
+http_request_duration_seconds_bucket{route="/orders",le="0.5"} 9871  # ^
+http_request_duration_seconds_bucket{route="/orders",le="1"} 9890  # ^
+http_request_duration_seconds_bucket{route="/orders",le="+Inf"} 9902  # ^
+http_request_duration_seconds_sum{route="/orders"} 412.7  # Total seconds spent: sum ÷ count is the mean
+http_request_duration_seconds_count{route="/orders"} 9902  # ^
+```
+
+And the query that turns those buckets into a p99 over the last five minutes:
+
+```text title="PromQL: p99 latency of /orders"
+histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{route="/orders"}[5m])))
+```
+
+From the numbers above, the mean is about 42 ms while the p99 falls between 250 and 500 ms, which Prometheus estimates at roughly 0.29 seconds: the same data, two very different stories.
+
+<Callout kind="production" title="Never put IDs in metric labels">
+
+Every unique combination of label values is a separate **time series** that the metrics database must store and index. `route="/orders"` has a handful of values; `user_id="u_81"` has millions, and one such label can take down your Prometheus. This is called a **cardinality explosion**. Keep metric labels to small, fixed sets (route **templates** like `/orders/:id`, not real paths; methods; status classes), and put user IDs, order IDs and request IDs in **logs** and **span attributes**, which are built for that.
+
+</Callout>
+
+<MCQ q="An endpoint reports an average latency of 120 ms and a p99 of 2 s. What do you know for sure?" options={["Almost every request takes about 120 ms", "One request in a hundred takes 2 s or more", "One user in a hundred sees slow pages", "The server is overloaded"]} answer={1}>
+
+That is the definition of p99: 99% of requests are faster, 1% are at least that slow. It says nothing directly about users, who make many requests each (so usually more than 1% of them are affected), or about the cause.
+
+</MCQ>
+
+## Traces and Spans
+
+A **trace** is made of **spans**, one per unit of work: the HTTP handler, the service call, each database query, each outbound API call. Spans nest inside each other and record their start time, duration and attributes. Laid out on a timeline, a trace shows you at a glance where the time went:
+
+```timeline title="One trace: POST /checkout took 412 ms" unit="ms"
+POST /checkout (checkout-api, root span) | 0-412 recv "412 ms"
+validate cart (checkout-api) | 3-11 cpu
+SELECT cart_items (Postgres) | 12-30 io "18 ms"
+POST /charges (payments service) | 34-380 wait "346 ms"
+create payment intent (Stripe API) | 41-372 send "331 ms"
+INSERT INTO orders (Postgres) | 384-399 io "15 ms"
+publish order.placed (message queue) | 401-407 send
+```
+
+No dashboard average would have told you this: of 412 ms, **331 ms** were spent waiting for the payment provider, and our own code and database took less than 50. Optimising your SQL would not help; a shorter timeout, a faster region or an asynchronous payment flow might.
+
+When services call each other, the **trace context** travels in a header, so the payments service’s spans join the same trace. The W3C standard header is **`traceparent`**:
+
+```wire http label="checkout-api → payments service" dir="service → service" title="The traceparent header carries the trace across services"
+POST /charges HTTP/1.1
+Host: payments.internal
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01  # version, trace ID, parent span ID, flags
+Content-Type: application/json
+```
+
+Read it in four parts, separated by dashes: `00` is the **version**; `4bf92f…4736` is the **trace ID**, 16 bytes in hex, the same for every span of this request in every service; `00f067aa0ba902b7` is the **parent span ID**, the caller’s span; and `01` is the **flags**, here meaning "this trace is sampled". OpenTelemetry’s HTTP instrumentation writes and reads this header for you.
+
+### Adding your own spans
+
+Automatic instrumentation gives you the HTTP and database spans. Wrap the business logic yourself, and record what you would want to know during an incident:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="orders.js (@opentelemetry/api)"
+import { trace, SpanStatusCode } from '@opentelemetry/api';
+
+const tracer = trace.getTracer('checkout');
+
+export async function createOrder(input) {
+  return tracer.startActiveSpan('createOrder', async (span) => {
+    try {
+      span.setAttribute('order.items', input.items.length);
+      const order = await orders.insert(input);   // the database span becomes a child of this one
+      span.setAttribute('order.id', order.id);
+      return order;
+    } catch (err) {
+      span.recordException(err);
+      span.setStatus({ code: SpanStatusCode.ERROR });
+      throw err;
+    } finally {
+      span.end();
+    }
+  });
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="orders.py (opentelemetry-api)"
+from opentelemetry import trace
+
+tracer = trace.get_tracer("checkout")
+
+
+async def create_order(data):
+    # Records any exception and marks the span as an error for you.
+    with tracer.start_as_current_span("create_order") as span:
+        span.set_attribute("order.items", len(data.items))
+        order = await orders.insert(data)   # the database span becomes a child of this one
+        span.set_attribute("order.id", order.id)
+        return order
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="orders.go (go.opentelemetry.io/otel)"
+var tracer = otel.Tracer("checkout")
+
+func (s *Service) CreateOrder(ctx context.Context, in OrderInput) (Order, error) {
+	ctx, span := tracer.Start(ctx, "CreateOrder")
+	defer span.End()
+	span.SetAttributes(attribute.Int("order.items", len(in.Items)))
+
+	order, err := s.repo.Insert(ctx, in) // pass ctx on: the database span becomes a child
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "insert failed")
+		return Order{}, err
+	}
+	span.SetAttributes(attribute.String("order.id", order.ID))
+	return order, nil
+}
+```
+
+</Tab>
+</Tabs>
+
+### Sampling
+
+Recording every span of every request gets expensive at scale, so traces are usually **sampled**. **Head sampling** decides at the start of a request (keep 10% of traces, say) and passes the decision along in the `traceparent` flags, so all services agree. **Tail sampling** waits until a trace is complete and then decides, so it can keep **every** error and every slow trace and drop most of the boring ones; it runs in the Collector, which has to hold traces in memory while it waits. Many teams combine a low head rate with tail rules for errors.
+
+## Alerts People Don’t Ignore
+
+An alert that fires constantly trains people to ignore it: **alert fatigue**. Good alerts are:
+
+- **Actionable**: someone can do something about them right now. If the answer is "wait and see", it is not an alert; it is a dashboard.
+- Based on **symptoms users feel** (error rate, latency) rather than every internal wobble. High CPU with happy users is not an emergency.
+- **Given context**: a link to the dashboard, recent deploys, and a **runbook** that says what to check first.
+- **Routed by urgency**: send urgent ones to a pager, and everything else to a channel that is reviewed during working hours.
+
+The most mature form is alerting on a **service level objective (SLO)**, for example "99.9% of checkout requests succeed in under 500 ms over 30 days". Instead of paging on every spike, you page when you are spending your **error budget** (the 0.1% you are allowed to fail) fast enough to run out before the month ends. The Google SRE workbook, linked below, walks through the maths.
+
+## Looking Back
+
+Observability is a habit more than a product. Give every request an ID, carry it through logs, metrics and traces, measure what users feel, and write alerts a tired human can act on. The tools change every few years; those habits don’t.
+
+<KeyPoints title="Remember">
+
+- **Logs** = what happened; **metrics** = how much and how often; **traces** = where the time went. Join them with **request and trace IDs**.
+- Monitoring says **something is wrong**; observability says **what** is wrong.
+- Use log **levels** deliberately, with **debug off in production**. **Readable logs in development; JSON to stdout in production**, with fixed messages and variables in fields.
+- Never log or attach **secrets or personal data**; IDs are enough.
+- Pick metrics with **RED** (services), **USE** (resources) and the **golden signals**; read latency as **p50 and p99**, recorded as **histograms**. Keep metric labels low-cardinality.
+- A trace is a tree of **spans**; `traceparent` carries it across services; **sampling** keeps the cost down.
+- Instrument with **OpenTelemetry**, send OTLP to a **Collector**, and stay free to change backends.
+- The incident path: **alert → metrics → (roll back?) → logs → trace → root cause**. Alerts must be **actionable** and based on **symptoms**.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Log | A recorded event with metadata. |
+| Structured log | A log entry in a machine-parseable format such as JSON. |
+| Metric | A numeric measurement tracked over time. |
+| Histogram | A metric that counts observations in buckets, so percentiles can be computed later. |
+| Percentile (p99) | The value below which 99% of measurements fall. |
+| Cardinality | The number of distinct label combinations, and so time series, a metric produces. |
+| RED / USE | Rate, Errors, Duration for services; Utilisation, Saturation, Errors for resources. |
+| Golden signals | Latency, traffic, errors and saturation. |
+| Trace / span | A request’s journey / one unit of work within it. |
+| traceparent | The W3C header that carries the trace ID and parent span ID between services. |
+| Sampling | Keeping only some traces: decided at the start (head) or at the end (tail). |
+| Observability | Being able to infer internal state from external outputs. |
+| Instrumentation | Adding measurements to code. |
+| OpenTelemetry | An open standard and toolkit for instrumentation. |
+| OTLP / Collector | OpenTelemetry’s protocol / the service that receives, processes and forwards telemetry. |
+| SLO / error budget | A target for reliability / the amount of failure that target allows. |
+| Alert fatigue | Ignoring alerts because too many fire. |
+
+## Check Your Understanding
+
+<MCQ q="You want to know which customers are hitting errors on `POST /checkout`. Where should the customer’s ID go?" options={["A label on the `http_requests_total` metric", "A field on the log line and an attribute on the span", "The metric name itself, such as `errors_customer_81`", "Nowhere: IDs are personal data"]} answer={1}>
+
+Logs and spans are built for high-cardinality detail. As a metric label, millions of customer IDs would create millions of time series. An opaque ID is fine to record; an email address is not.
+
+</MCQ>
+
+<MCQ q="Which method would you use to check whether a database connection pool is the bottleneck?" options={["RED: rate, errors, duration", "USE: utilisation, saturation, errors", "Neither: pools can only be checked in logs", "p50 latency alone"]} answer={1}>
+
+A pool is a resource, which is what USE is for: how many connections are busy, how many requests are waiting for one, and how many gave up.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Define logging, monitoring and observability in one sentence each.">
+
+Logging records important events with metadata; monitoring tracks the system’s state and trends in near real time; observability lets you infer internal state from logs, metrics and traces.
+
+</Question>
+
+<Question q="What does each pillar of observability tell you, and what connects them?">
+
+Logs: what happened. Metrics: patterns and trends. Traces: how components interacted and where the time went. Shared request and trace IDs connect them.
+
+</Question>
+
+<Question q="Walk through an incident from alert to root cause.">
+
+An alert fires (for example in Slack) → check the metrics → if it matches a deploy, roll back first → jump to related logs → open the trace → find the failing point, fix it, and confirm on the metrics.
+
+</Question>
+
+<Question q="Which log level would you use for a wrong password, and why?">
+
+Warn: it isn’t a success, but it is the user’s mistake, not a system error.
+
+</Question>
+
+<Question q="Why use JSON logs in production but coloured text locally, and why keep the message text fixed?">
+
+Tools parse JSON reliably; humans read coloured text more easily. A fixed message with variables in fields can be grouped and counted.
+
+</Question>
+
+<Question q="Why are averages misleading for latency, and how do metrics systems compute percentiles across many servers?">
+
+A small fraction of very slow requests barely moves the average. Percentiles can’t be averaged, so latency is recorded as histograms (bucket counts), which can be summed across servers and turned into percentiles at query time.
+
+</Question>
+
+<Question q="What is a cardinality explosion?">
+
+Adding a label with many possible values (such as user IDs) to a metric, which creates a separate time series per value and can overwhelm the metrics database.
+
+</Question>
+
+<Question q="What are the four parts of a traceparent header?">
+
+Version, trace ID (the same for the whole request across services), parent span ID (the caller’s span), and flags (for example, sampled).
+
+</Question>
+
+<Question q="What is the difference between head and tail sampling?">
+
+Head sampling decides at the start of a trace and passes the decision along; tail sampling decides after the trace completes, so it can keep all errors and slow traces.
+
+</Question>
+
+<Question q="What is instrumentation, and what is OpenTelemetry?">
+
+Instrumentation is measuring attributes of your functions; OpenTelemetry is an open standard and toolset for doing it in any language, with OTLP as its protocol and the Collector to route data.
+
+</Question>
+
+<Question q="How does storing the transaction in the request context help?">
+
+Every later step of the request can add to the same transaction, so the whole request becomes one trace.
+
+</Question>
+
+<Question q="What makes an alert worth sending to a pager?">
+
+It is actionable now, based on a symptom users feel, comes with context (dashboard, deploys, runbook), and ideally reflects fast consumption of an SLO’s error budget.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [OpenTelemetry documentation](https://opentelemetry.io/docs/): concepts, and getting-started guides for every language.
+- [OpenTelemetry: Signals](https://opentelemetry.io/docs/concepts/signals/): traces, metrics and logs as OpenTelemetry defines them.
+- [W3C Trace Context](https://www.w3.org/TR/trace-context/): the `traceparent` and `tracestate` headers.
+- [Google SRE book: Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/): the four golden signals, and what makes a good alert.
+- [Google SRE workbook: Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/): error budgets and burn-rate alerts, step by step.
+- [The USE Method](https://www.brendangregg.com/usemethod.html), by Brendan Gregg.
+- [Prometheus: Histograms and summaries](https://prometheus.io/docs/practices/histograms/): how percentiles are really computed.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Pillars | Logs, metrics, traces, joined by request and trace IDs. |
+| Difference | Monitoring: that something is wrong. Observability: what is wrong. |
+| Tools | Grafana, Prometheus, Loki, Tempo or Jaeger; or New Relic, Datadog; OpenTelemetry Collector in between. |
+| Logging | Levels debug→fatal; text locally, JSON to stdout in production; fixed messages; no personal data. |
+| Metrics | RED, USE, golden signals; p50 and p99 from histograms; low-cardinality labels. |
+| Traces | Spans in a tree; `traceparent` across services; head and tail sampling. |
+| Instrumentation | Automatic plus manual spans with OpenTelemetry; context carries the trace. |
+| Practice | A spectrum and a team effort; alert → metrics → logs → traces; actionable, symptom-based alerts. |

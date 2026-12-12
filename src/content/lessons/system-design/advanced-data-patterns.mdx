@@ -1,0 +1,623 @@
+---
+title: "Advanced: Database Internals and Data Patterns"
+kind: concepts
+number: 12
+module: building-blocks
+summary: "B-tree page splits, locks and deadlocks, offset and cursor pagination, Kafka log compaction, denormalised read models and caching at every layer, with the settings and numbers that matter."
+concepts:
+  - { id: "btree", title: "B-Tree Inserts and Page Splits", type: interactive }
+  - { id: "deadlocks", title: "Locks and Deadlocks", type: interactive }
+  - { id: "pagination", title: "Pagination: Offset vs Cursor", type: interactive }
+  - { id: "log-compaction", title: "Log Compaction (Kafka)", type: interactive }
+  - { id: "denormalization", title: "Denormalization and Federation", type: flow }
+  - { id: "cache-layers", title: "Caching at Every Layer", type: flow }
+---
+
+<Outcomes>
+
+- Explain why random keys make B-tree indexes bigger and slower than time-ordered keys.
+- Read a PostgreSQL deadlock report and prevent the deadlock with a lock order.
+- Implement keyset pagination with a unique sort key and an opaque cursor.
+- Predict when Kafka compacts a topic and how long tombstones survive.
+- Keep a denormalised read model in sync with an outbox and change data capture.
+- Calculate traffic and worst-case staleness across stacked caches.
+
+</Outcomes>
+
+## B-Tree Inserts and Page Splits
+
+<Lead>Most database indexes are B-trees (strictly, B+trees). Nodes hold several sorted keys; when a node overflows, it splits and pushes its middle key up, so the tree grows from the top and stays balanced. Insert keys and search for one.</Lead>
+
+<Viz kind="btree" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Each node (a disk page) holds up to M keys; this demo uses at most 3 per node.
+- Insert into the right leaf; if it overflows, split it and promote the middle key to the parent.
+- Splits can cascade to the root; a root split adds a level.
+- All leaves stay at the same depth, so every lookup reads the same number of pages.
+- Sequential keys always insert at the right edge, which is why time-ordered IDs index well.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Predictable O(log n) reads, range scans in key order.</Pro>
+  <Con>Random inserts cause splits and fragmentation; in-place updates cost random I/O.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A PostgreSQL B-tree page is 8 KB. Leaf pages hold index entries (key plus the row's address) and are linked to their neighbours, so a range scan walks sideways along the leaves without going back up. Inner pages hold separator keys and pointers to children. Splits follow the Lehman–Yao design: a page that has split keeps a link to its new right sibling, so a concurrent reader that lands on the wrong half just follows the link instead of locking the whole path.
+
+**Where** a split happens decides how full pages stay. When a key lands on the rightmost leaf, PostgreSQL splits so the left page stays `fillfactor` full (90% by default) and starts a fresh page for new keys. Random keys split pages in the middle, and a tree built from random inserts settles at about 69% full on average (ln 2, Yao's 1978 result). InnoDB behaves the same way with different numbers: it leaves 1/16 of each page free, so sequential inserts fill pages to about 15/16 and random inserts leave them between 1/2 and 15/16 full. InnoDB also stores the table itself in the primary-key B-tree, so a random primary key scatters the rows, not just the index.
+
+```chart bar unit="GB" title="Leaf pages for 100 million keys in a PostgreSQL B-tree (estimate from the page layout)"
+bigint, appended, 90% full: 2.24 {ok}
+UUIDv7, appended, 90% full: 3.14
+UUIDv4, random, about 69% full: 4.08 {warn}
+```
+
+### Worked example: UUIDv4 against UUIDv7
+
+The chart's numbers come from the page layout: an 8 KB page fits 407 bigint entries (16-byte entry plus a 4-byte pointer) or 291 UUID entries. For 100 million rows, random UUIDv4 keys produce about 4.1 GB of leaf pages, time-ordered UUIDv7 keys about 3.1 GB.
+
+Size is the smaller problem. With UUIDv7 every insert touches the same rightmost leaf, which is always in memory. With UUIDv4 each insert lands on a random one of about 500,000 leaves, so the whole 4 GB must stay cached or inserts start reading from disk. After every checkpoint, the first change to each page also writes a full 8 KB page image to the WAL, and random inserts touch far more distinct pages, so WAL volume grows too. PostgreSQL 18 has a built-in `uuidv7()` function; older versions can generate v7 in the application.
+
+### Common mistakes
+
+- A random UUID as the InnoDB primary key: every secondary index also stores it, and rows land in random pages.
+- An index on every column "just in case". Each insert updates every index, and an update to an indexed column cannot use PostgreSQL's HOT shortcut, which skips index updates.
+- Expecting `DELETE` to shrink an index. Empty pages are recycled by `VACUUM`, but half-empty ones stay half empty.
+
+<Callout kind="production" title="Rebuild a bloated index without blocking writes">
+
+After a mass delete or years of churn, compare the index size with a fresh build. `REINDEX INDEX CONCURRENTLY` (PostgreSQL 12+) builds a new copy and swaps it in without blocking reads or writes. Like `CREATE INDEX CONCURRENTLY`, it can leave an invalid index behind if it fails; check and drop it.
+
+</Callout>
+
+<UseWhen>Default index in Postgres, MySQL (InnoDB), SQLite, and most relational databases.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Real pages hold hundreds of keys, so even billions of rows need only 3–5 levels.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Locks and Deadlocks
+
+<Lead>Two transactions each hold a lock the other needs, and both wait forever. Databases detect the cycle in a wait-for graph and abort one transaction. Step through a deadlock, then the same work with consistent lock ordering.</Lead>
+
+<Viz kind="deadlock" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Row locks are taken by UPDATE, DELETE and SELECT … FOR UPDATE and held until commit.
+- A deadlock is a cycle in the wait-for graph (T1 waits for T2 waits for T1).
+- Postgres checks for cycles after deadlock_timeout (1 s by default) and aborts a victim with an error.
+- Prevention: lock rows in a consistent order (e.g. by primary key), keep transactions short, use lock timeouts.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Detection keeps the system moving automatically.</Pro>
+  <Con>Victims must be retried by the application; frequent deadlocks hurt throughput.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+PostgreSQL stores a row lock in the row itself, by writing the locking transaction's ID into the row header. A second transaction that wants the row waits on the **first transaction's ID**, which is why deadlock reports say "waits for ShareLock on transaction 1207" rather than naming a row. Checking for cycles is expensive, so a waiting backend sleeps for `deadlock_timeout` first, and only then searches the wait-for graph. If it finds a cycle, it aborts its own transaction.
+
+```timeline title="A deadlock in PostgreSQL with deadlock_timeout = 1 s (example timings)" unit="ms"
+T1 | 0-20 cpu "row 1", 20-1020 lock "waits for row 2", 1020-1100 err "aborted: 40P01"
+T2 | 10-30 cpu "row 2", 30-1020 lock "waits for row 1", 1020-1100 ok "gets row 1"
+mark 1020 "T1's check finds the cycle" {err}
+```
+
+Both transactions sat idle for a second, holding locks that every other writer of those rows also waits for. The loser gets SQLSTATE `40P01` (format from PostgreSQL; process and transaction IDs illustrative):
+
+```text title="The error the aborted transaction receives"
+ERROR:  deadlock detected
+DETAIL:  Process 9301 waits for ShareLock on transaction 1207; blocked by process 9288.
+Process 9288 waits for ShareLock on transaction 1208; blocked by process 9301.
+HINT:  See server log for query details.
+```
+
+InnoDB checks for cycles immediately when a transaction starts waiting, rolls back the transaction that has changed the fewest rows, and returns error 1213 (SQLSTATE `40001`). Waits that are not deadlocks end after `innodb_lock_wait_timeout`, 50 seconds by default.
+
+### Worked example: a transfer that cannot deadlock
+
+Alice (account 7) pays Bob (account 3) while Bob pays Alice. If each transaction debits the payer first, one locks 7 then 3 and the other 3 then 7: a cycle. Updating in **account-ID order** regardless of direction removes the cycle, because both transactions queue for account 3 first:
+
+```sql title="Transfer 50 from account 7 to account 3: lower ID first, whatever the direction"
+BEGIN;
+UPDATE accounts SET balance = balance + 50 WHERE id = 3;
+UPDATE accounts SET balance = balance - 50 WHERE id = 7;
+COMMIT;
+```
+
+### Common mistakes
+
+- Lock order that depends on data: `UPDATE … WHERE id IN (…)` without a sort can lock rows in a different order each time. Lock explicitly with `SELECT … ORDER BY id FOR UPDATE`.
+- Forgetting foreign-key locks. In InnoDB, inserting a child row takes a shared lock on the parent row, so two transactions that each add an order and then update the same customer deadlock. (PostgreSQL takes a weaker key-share lock that ordinary updates do not conflict with.)
+- Treating deadlock errors as bugs to log. They are a normal outcome under concurrency; retry the whole transaction.
+- Raising `deadlock_timeout` to "reduce" deadlocks. It only makes each one take longer to resolve.
+
+<UseWhen>Any code that updates several rows in one transaction (transfers, inventory, bookings).</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+For money transfers, always lock the lower account ID first.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 23: Concurrency and Parallelism](/backend/concurrency/)</Related>
+
+## Pagination: Offset vs Cursor
+
+<Lead>Offset pagination (LIMIT 5 OFFSET 10) is simple but breaks when data changes between pages: new items shift everything, causing duplicates, and deletions cause skipped items. Cursor (keyset) pagination remembers the last item seen. Page through a live feed while posts arrive.</Lead>
+
+<Viz kind="pagination" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Offset: the database still reads and discards all skipped rows, so deep pages get slower.
+- Cursor: WHERE id \< :last_seen_id ORDER BY id DESC LIMIT 5 uses the index and is stable under inserts.
+- Encode the cursor (often base64 of the sort key plus a tie-breaker) and return it as next_cursor.
+- Cursors cannot jump to page 37; offsets can.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Cursor: fast at any depth, no duplicates or gaps.</Pro>
+  <Con>Cursor: no random access; sort key must be unique (add the ID as a tie-breaker).</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+`OFFSET` is not a seek. The executor produces rows in order and throws the first n away, so page 50,000 of a feed with 20 rows per page reads a million rows to return 20. A keyset query starts where the last page ended. With an index on `(created_at, id)`, PostgreSQL turns the row comparison `(created_at, id) < ($1, $2)` into a single index range, descends the tree once and reads 20 entries:
+
+```chart bar unit="rows" scale=log title="Rows the database reads to return one page of 20"
+OFFSET 0 (page 1): 20
+OFFSET 9,980 (page 500): 10000 {warn}
+OFFSET 999,980 (page 50,000): 1000000 {err}
+Keyset, any page: 20 {ok}
+```
+
+The `id` is in the key because `created_at` alone is not unique: two posts in the same microsecond would be split across pages and one would be skipped. MySQL accepts the same row comparison; if a plan there does not use the index range, write the expanded form `created_at < ? OR (created_at = ? AND id < ?)`.
+
+### Worked example: an opaque cursor
+
+Fetch one row more than the page size to learn whether a next page exists, and hand the client the last row's sort key, encoded so it treats the value as opaque:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="posts.js (node-postgres)"
+const encode = (ts, id) => Buffer.from(JSON.stringify([ts, id])).toString('base64url');
+const decode = (cursor) => JSON.parse(Buffer.from(cursor, 'base64url').toString());
+
+export async function listPosts(pool, cursor, limit = 20) {
+  const [ts, id] = cursor ? decode(cursor) : ['infinity', 0];
+  const { rows } = await pool.query(
+    `SELECT id, created_at::text AS ts, title FROM posts   -- text keeps microseconds; a JS Date would round them
+     WHERE (created_at, id) < ($1::timestamptz, $2)
+     ORDER BY created_at DESC, id DESC
+     LIMIT $3`, [ts, id, limit + 1]);
+  const page = rows.slice(0, limit);
+  const last = page.at(-1);
+  return { items: page, next_cursor: rows.length > limit ? encode(last.ts, last.id) : null };
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="posts.py (psycopg 3)"
+import base64, json
+
+def encode(ts, id) -> str:
+    return base64.urlsafe_b64encode(json.dumps([ts.isoformat(), id]).encode()).decode()
+
+def list_posts(conn, cursor: str | None, limit: int = 20):
+    ts, id = json.loads(base64.urlsafe_b64decode(cursor)) if cursor else ("infinity", 0)
+    rows = conn.execute(
+        """SELECT id, created_at, title FROM posts
+           WHERE (created_at, id) < (%s::timestamptz, %s)
+           ORDER BY created_at DESC, id DESC
+           LIMIT %s""", (ts, id, limit + 1)).fetchall()
+    page = rows[:limit]
+    next_cursor = encode(page[-1][1], page[-1][0]) if len(rows) > limit else None
+    return page, next_cursor
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="posts.go (pgx v5)"
+type cursor struct {
+	T  time.Time `json:"t"`
+	ID int64     `json:"id"`
+}
+
+func ListPosts(ctx context.Context, db *pgxpool.Pool, token string, limit int) ([]Post, string, error) {
+	c := cursor{T: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)} // first page: after everything
+	if token != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil || json.Unmarshal(raw, &c) != nil {
+			return nil, "", errors.New("bad cursor")
+		}
+	}
+	rows, err := db.Query(ctx, `SELECT id, created_at, title FROM posts
+		WHERE (created_at, id) < ($1, $2) ORDER BY created_at DESC, id DESC LIMIT $3`,
+		c.T, c.ID, limit+1)
+	if err != nil {
+		return nil, "", err
+	}
+	posts, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Post]) // Post{ID, CreatedAt, Title}
+	if err != nil || len(posts) <= limit {
+		return posts, "", err
+	}
+	posts = posts[:limit]
+	raw, _ := json.Marshal(cursor{posts[limit-1].CreatedAt, posts[limit-1].ID})
+	return posts, base64.RawURLEncoding.EncodeToString(raw), nil
+}
+```
+
+</Tab>
+</Tabs>
+
+### Common mistakes
+
+- Sorting on a column the index does not match (or in a different direction per column), so the database sorts the whole result anyway.
+- Losing precision in the cursor: PostgreSQL timestamps have microseconds, JavaScript dates only milliseconds.
+- Returning a total page count. `COUNT(*)` on a large table reads the whole table or index; show "more results" or an estimate.
+- Letting clients build cursors themselves. Once they parse them, you cannot change the sort key.
+
+<UseWhen>Cursor for feeds, timelines and APIs; offset for small, static admin tables.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention that infinite-scroll feeds must use cursors.
+
+</Callout>
+
+<Related>[Ch. 11: Complete REST API Design](/backend/rest-api-design/)</Related>
+
+## Log Compaction (Kafka)
+
+<Lead>A compacted topic keeps at least the latest value for every key instead of deleting by age. It turns a log into a durable, replayable table of current state. Append updates and compact the log.</Lead>
+
+<Viz kind="compaction" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- The log is split into segments; only closed segments are compacted, never the active one.
+- Compaction keeps the last record for each key and drops older ones; offsets are preserved, leaving gaps.
+- A record with a null value (tombstone) deletes the key; tombstones are removed after a retention period.
+- New consumers read the compacted log to rebuild the full current state.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Bounded storage per key with full current state available.</Pro>
+  <Con>History is lost; compaction uses I/O in the background.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Each partition is a series of segment files. The broker's log cleaner threads divide a partition into a **clean** part, already compacted, and a **dirty** part written since. A cleaner picks the partition with the highest dirty ratio, as long as it is at least `min.cleanable.dirty.ratio`. It scans the dirty part to build a map from each key's hash to its latest offset, then rewrites the segments, dropping every record whose key appears later:
+
+```stack title="One partition of a compacted topic, oldest records first"
+Cleaned segments | one record per key; offsets have gaps {ok}
+Dirty segments | written since the last clean: duplicates {warn}
+Active segment | still being appended to: never cleaned {accent}
+```
+
+The defaults decide how far behind compaction runs:
+
+```wire title="Topic settings that decide when a compacted log is cleaned (Kafka defaults)"
+cleanup.policy=compact  # the default is delete
+min.cleanable.dirty.ratio=0.5  # clean when half the log is dirty
+segment.ms=604800000  # active segment rolls after 7 days
+segment.bytes=1073741824  # … or at 1 GiB, whichever comes first
+min.compaction.lag.ms=0  # records can be compacted at once
+delete.retention.ms=86400000  # tombstones live 1 day after cleaning
+```
+
+### Worked example: disk for a profile topic
+
+A topic holds the latest profile of 10 million users at about 1 KB each: 10 GB of current state. With the default dirty ratio of 0.5, cleaning waits until duplicates make up half the log, so each replica can hold about **20 GB**, plus the active segment. With replication factor 3, plan for about 60 GB across the cluster. Lowering the ratio to 0.2 cleans more often (more I/O) and keeps the log nearer 12.5 GB per replica.
+
+A quiet topic has the opposite problem: if it receives 10 MB a day, the active segment does not roll for 7 days, and nothing in it is compacted until then.
+
+### Common mistakes
+
+- Expecting exactly one record per key. Consumers still see duplicates from the dirty part and the active segment; process updates idempotently.
+- Producing records without a key: the broker rejects them on a compacted topic.
+- Using a compacted topic as an event history. Older values are deleted by design.
+
+<Callout kind="production" title="Rebuilds must finish before tombstones disappear">
+
+A consumer rebuilding state from offset 0 must read past each tombstone before it is removed. Kafka's documentation states that `delete.retention.ms` (1 day by default) is also the time limit for such a consumer. A rebuild that takes longer can miss deletes and keep records that should be gone. Raise the setting, or make rebuilds faster.
+
+</Callout>
+
+<UseWhen>Changelogs for caches and materialised views, CDC topics, configuration and user profile streams.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Contrast with time-based retention: compaction keeps state, retention keeps recent history.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Denormalization and Federation
+
+<Lead>Normalised schemas avoid duplicate data but need joins. At scale, teams denormalise (copy data where it is read) and federate (split databases by function) to make reads cheap and spread load.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["app","Feed service",110,190,"svc"],["users","Users DB",400,60,"db"],["posts","Posts DB",400,190,"db"],["prod","Products DB",400,320,"db"],["feed","Feed table (denormalised)",680,190,"db"]],"scenarios":[{"name":"Normalised + joins","steps":[["app","posts","SELECT posts","Read posts…"],["app","users","JOIN users for names, avatars","…and join author data for every post. Fine for small data; joins across machines are expensive.","err"],["users","app","rows",""]]},{"name":"Federation","steps":[["!","users","ok","Split databases by function: users, posts and products each get their own database."],["app","posts","posts query","Each database handles less traffic and fits in memory better."],["app","users","user query","No cross-database joins: the application combines results.","async"]]},{"name":"Denormalised read model","steps":[["posts","feed","new post event","When a post is written, copy the author name and avatar into the feed row.","async"],["users","feed","user renamed event","When a user renames, update their copies (asynchronously).","async"],["app","feed","SELECT * FROM feed WHERE user=7","Reads need no joins: one fast query.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Normalise for writes and correctness; denormalise for hot read paths.
+- Keep copies in sync with events, CDC or materialised views.
+- Federation is splitting by feature; sharding is splitting one dataset by key.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Fast reads without joins; independent scaling per domain.</Pro>
+  <Con>Duplicate data, more complex writes, eventual consistency of copies.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+There are three ways to keep a copy current, from most to least coupled. **In the same transaction**: the write path updates the copy too (in code or a trigger), which is consistent but only works inside one database. **Materialised views**: `REFRESH MATERIALIZED VIEW CONCURRENTLY` recomputes the whole view without blocking readers (it needs a unique index), fine for dashboards, too slow for a feed. **Change data capture**: a connector such as Debezium reads the database's log and publishes each change, and a projector applies it to the read model.
+
+The trap with the last one is the **dual write**: saving the post and then publishing an event as two separate steps. If the process dies between them, the copy never hears about the post. The **outbox pattern** fixes this: write the event into an `outbox` table in the same transaction as the post, and let CDC publish it.
+
+```arch title="Keeping a denormalised feed in sync with an outbox and CDC"
+direction down
+posts: Posts DB [db] (post + outbox row)
+users: Users DB [db]
+cdc: Debezium to Kafka [stream] (reads the WAL)
+proj: Feed projector [worker]
+feed: Feed table [db] (denormalised)
+posts, users -> cdc: WAL changes
+cdc -> proj: change events
+proj -> feed: upsert
+```
+
+### Worked example: a rename fans out
+
+A popular author has written 50,000 posts, and each feed and search document carries a copy of the author's name. A rename becomes 50,000 updates. If the projector is throttled to 2,000 updates per second to protect the database, readers see a mix of old and new names for **25 seconds**. That is fine for a display name, and not fine for a price at checkout. Copy fields that rarely change and tolerate lag; look up the rest at read time, from a cache if needed.
+
+### Common mistakes
+
+- Dual writes from application code instead of an outbox, as above.
+- No way to rebuild the read model from scratch. Projector bugs happen; you need to replay from the source.
+- Letting other services write to the copy, so it is no longer clear which one is the truth.
+- Federating databases and then joining them in application code with one query per row (N + 1 queries).
+
+<UseWhen>Read-heavy feeds, dashboards, search documents, analytics.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Say how copies are updated and what users see while they lag.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Caching at Every Layer
+
+<Lead>A request can be answered from many caches before reaching the database: browser, CDN, reverse proxy, application memory, a distributed cache, and the database’s own buffer cache. Each layer is faster and closer, but harder to invalidate.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["br","Browser cache",80,190,"client"],["cdn","CDN edge",230,190,"cdn"],["rp","Reverse proxy",380,190,"lb"],["app","App (in-memory)",530,190,"svc"],["redis","Redis",680,90,"cache"],["db","DB buffer pool",680,300,"db"]],"scenarios":[{"name":"Full miss","steps":[["br","cdn","GET /product/42","Browser cache expired."],["cdn","rp","miss","","err"],["rp","app","miss","","err"],["app","redis","get","Local memory miss; ask the shared cache."],["redis","app","miss","","err"],["app","db","query","The database usually serves from RAM (buffer pool) before disk."],["db","app","row",""],["app","br","response (Cache-Control: max-age=60)","Every layer stores a copy on the way back.","ok"]]},{"name":"Refresh-ahead","steps":[["!","redis","hot","A popular key is about to expire."],["app","db","refresh in background","Refresh-ahead reloads hot keys before they expire…","async"],["db","redis","new value","","async"],["br","cdn","GET","…so users never pay for a miss."],["cdn","br","hit","","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Client caching: HTTP Cache-Control, ETags, service workers.
+- CDN and reverse proxy caching for shared, mostly public responses.
+- Application caches: in-process (fastest, per instance) and distributed (shared).
+- Refresh-ahead predicts hot keys; write-through keeps the cache current on writes.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Each layer removes load from everything behind it.</Pro>
+  <Con>More layers, more places for stale data; invalidation must reach all of them.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+HTTP caches follow the response headers. `Cache-Control: max-age=60` lets any cache reuse the response for 60 seconds; `s-maxage` overrides it for shared caches such as CDNs; `private` forbids shared caches from storing it at all; `no-store` forbids everyone. When a copy expires, a cache can **revalidate** instead of downloading again: it sends the `ETag` it holds, and the server answers `304 Not Modified` with no body if nothing changed. `stale-while-revalidate` lets it serve the old copy while it checks in the background.
+
+```wire title="Revalidating an expired copy: headers only, no body"
+GET /products/42 HTTP/1.1
+If-None-Match: "v7-3f9a"  # the ETag the cache holds
+  #
+HTTP/1.1 304 Not Modified  # still current: reuse the copy
+ETag: "v7-3f9a"
+Cache-Control: public, max-age=60, s-maxage=300  # browsers 60 s, CDN 5 min
+```
+
+Behind the HTTP layers, an in-process cache lives separately in each app instance, Redis is shared by all of them, and the database keeps hot pages in its buffer pool and the operating system's page cache.
+
+### Worked example: load and staleness add up
+
+At 100,000 requests per second, suppose the CDN answers 80%, each app instance's memory answers 30% of what reaches it, and Redis answers 90% of the rest. The database sees 100,000 × 0.2 × 0.7 × 0.1 = **1,400 requests per second**:
+
+```chart bar unit="requests/s" scale=log title="Traffic reaching each layer at 100,000 requests/s (example hit ratios)"
+CDN edge: 100000
+App servers (CDN hits 80%): 20000
+Redis (in-process hits 30%): 14000
+Database (Redis hits 90%): 1400 {ok}
+```
+
+Staleness adds up the same way. With a Redis TTL of 600 s, an in-process TTL of 60 s and a CDN `s-maxage` of 300 s, a value cached in Redis just before a change can be copied into process memory at second 599, and into the CDN at second 658, which serves it until second 958. Users can see data **16 minutes** old (more with a browser `max-age` on top), though no single TTL is longer than 10.
+
+### Common mistakes
+
+- Purging from the outside in. If you purge the CDN before Redis, the CDN refills from the stale Redis copy. Invalidate the innermost layer first.
+- In-process caches on 50 instances with no invalidation channel. Publish invalidations (Redis pub/sub, a topic) or keep TTLs very short.
+- Caching error responses, or caching a 404 for a resource that is about to be created, for the full TTL.
+
+<Callout kind="production" title="A shared cache must never store a personalised response">
+
+Responses that depend on the user need `Cache-Control: private` (or `no-store`), or a cache key that includes the user. On Christmas Day 2015 a caching configuration change at Steam served some users' account pages to other users. Review the caching headers of every authenticated route, and test with two accounts.
+
+</Callout>
+
+<UseWhen>Layer caches according to how shared and how personal the data is.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Personalised data rarely belongs in CDN or proxy caches.
+
+</Callout>
+
+<Related>[Ch. 13: Caching for Backend Engineers](/backend/caching/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="An events table uses random UUIDv4 primary keys and inserts are getting slower as it grows. What is the main cause?" options={["UUIDs are compared more slowly than integers", "Each insert lands on a random leaf page, so the whole index must stay in memory, and pages split in the middle", "B-trees cannot hold more than a billion keys", "The table needs more autovacuum workers"]} answer={1}>
+
+Random keys spread inserts over every leaf. Once the index no longer fits in memory, inserts read pages from disk, and mid-page splits leave pages about 69% full. Time-ordered keys (UUIDv7, bigint) append to the rightmost leaf.
+
+</MCQ>
+
+<MCQ q="A feed sorted by `created_at DESC` paginates with `WHERE created_at < :last`. Some posts never appear. Why?" options={["The index is missing", "Several posts share a timestamp, so the ones after the page boundary are skipped", "OFFSET would be faster", "PostgreSQL timestamps are only accurate to a second"]} answer={1}>
+
+The sort key must be unique. Add the ID as a tie-breaker: `WHERE (created_at, id) < (:t, :id) ORDER BY created_at DESC, id DESC`.
+
+</MCQ>
+
+<MCQ q="You purge a product page from the CDN after a price change, but the CDN keeps serving the old price. Redis has a 10-minute TTL. What went wrong?" options={["CDNs ignore purges", "The CDN refetched the page from the app, which still read the old price from Redis", "The browser cached the page", "ETags prevent purges"]} answer={1}>
+
+Invalidate from the inside out: update the database, delete the Redis key (and in-process copies), then purge the CDN.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does PostgreSQL report a deadlock about a second after it happens?">
+
+A waiting backend sleeps for `deadlock_timeout` (1 s by default) before it searches the wait-for graph, because the search is expensive and most waits end on their own. InnoDB checks immediately.
+
+</Question>
+
+<Question q="Two concurrent transfers between accounts 3 and 7 deadlock. What is the fix that removes the cycle?">
+
+Make every transaction lock the accounts in the same order, for example by ascending ID, regardless of the direction of the transfer. Still retry on `40P01` as a safety net.
+
+</Question>
+
+<Question q="How many rows does `LIMIT 20 OFFSET 999980` read, and what does keyset pagination read instead?">
+
+It reads 1,000,000 rows and discards 999,980 of them. A keyset query seeks in the index to the last row seen and reads 20.
+
+</Question>
+
+<Question q="A compacted topic holds 10 GB of current state. With default settings, about how much disk does each replica need?">
+
+About 20 GB plus the active segment. Cleaning starts only when the dirty part reaches half the log (`min.cleanable.dirty.ratio` 0.5).
+
+</Question>
+
+<Question q="Why is writing a row and then publishing an event from application code unsafe, and what replaces it?">
+
+The process can fail between the two steps, so one happens without the other. The outbox pattern writes the event to a table in the same transaction, and a CDC connector publishes it from the log.
+
+</Question>
+
+<Question q="Redis TTL 600 s, in-process TTL 60 s, CDN s-maxage 300 s. What is the worst-case age of data a user sees?">
+
+About 960 s. Each layer can fill from the layer below just before that layer's copy expires, so the TTLs add up.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Sequential keys keep B-tree pages about 90% full and the hot set tiny; random keys leave them about 69% full and spread inserts over the whole index.
+- PostgreSQL finds deadlocks after `deadlock_timeout`; prevent them with a fixed lock order and retry the losers.
+- Keyset pagination reads the same 20 rows at any depth, but needs a unique sort key and a cursor that keeps full precision.
+- Kafka compaction runs behind the head: duplicates remain until the dirty ratio is reached, and tombstones last `delete.retention.ms`.
+- Keep denormalised copies in sync with an outbox and CDC, never with dual writes, and keep a way to rebuild them.
+- Cached traffic multiplies down the layers, and so does staleness: invalidate from the inside out.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [PostgreSQL: B-Tree implementation](https://www.postgresql.org/docs/current/btree.html): page layout, deduplication and bottom-up deletion.
+- [MySQL: The physical structure of an InnoDB index](https://dev.mysql.com/doc/refman/8.4/en/innodb-physical-structure.html): page fill on sequential and random inserts.
+- [PostgreSQL: Explicit locking and deadlocks](https://www.postgresql.org/docs/current/explicit-locking.html): row locks, lock modes and how deadlocks are resolved.
+- [Use The Index, Luke: Paging through results](https://use-the-index-luke.com/sql/partial-results/fetch-next-page): keyset pagination with execution plans across databases.
+- [Apache Kafka: Log compaction](https://kafka.apache.org/documentation/#compaction): guarantees, the cleaner and its settings.
+- [Debezium: Outbox event router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html): publishing outbox rows with CDC.
+- [RFC 9111: HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111): what shared and private caches may store, and for how long.
+- [RFC 5861: stale-while-revalidate and stale-if-error](https://www.rfc-editor.org/rfc/rfc5861): serving stale copies safely.
+
+</Reading>

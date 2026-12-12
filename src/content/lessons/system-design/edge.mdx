@@ -1,0 +1,1006 @@
+---
+title: "Networking and the Edge"
+kind: concepts
+number: 2
+module: building-blocks
+summary: "How traffic gets to your servers, and how you protect them: proxies, load balancing, health checks, CDNs, gateways, rate limits and realtime connections."
+concepts:
+  - { id: "proxies", title: "Forward and Reverse Proxies", type: flow }
+  - { id: "load-balancing", title: "Load Balancing Algorithms", type: interactive }
+  - { id: "health-checks", title: "Health Checks and Failover", type: flow }
+  - { id: "cdn", title: "Content Delivery Networks", type: flow }
+  - { id: "api-gateway", title: "API Gateway", type: flow }
+  - { id: "rate-limiting", title: "Rate Limiting", type: interactive }
+  - { id: "realtime", title: "Polling, Long Polling, SSE and WebSockets", type: flow }
+---
+
+<Outcomes>
+
+- Explain what a forward and a reverse proxy see, and configure a reverse proxy with timeouts and upstream keep-alive.
+- Compare balancing algorithms with numbers, and implement power of two choices.
+- Work out how long a load balancer takes to notice a dead instance, and shut instances down without dropping requests.
+- Read CDN response headers, set Cache-Control for each kind of content, and predict origin load from the hit ratio.
+- Trace a request through an API gateway, and keep its retries from multiplying.
+- Build a Redis rate limiter and return the headers clients need.
+- Pick polling, SSE or WebSockets by cost, and stream SSE through proxies correctly.
+
+</Outcomes>
+
+## Forward and Reverse Proxies
+
+<Lead>A forward proxy acts for clients (hiding them from servers); a reverse proxy acts for servers (hiding them from clients). Nginx, Caddy, Envoy and HAProxy are typical reverse proxies.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["c1","Client A",80,90,"client"],["c2","Client B",80,290,"client"],["fp","Forward proxy",260,190,"lb"],["net","Internet",420,190,"svc"],["rp","Reverse proxy",580,190,"lb"],["a1","App 1",720,100,"svc"],["a2","App 2",720,280,"svc"]],"scenarios":[{"name":"Both proxies","steps":[["c1","fp","GET site.com","Corporate clients send traffic through a forward proxy (filtering, caching, anonymity)."],["fp","net","GET (proxy IP)","The site sees the proxy’s IP, not the client’s."],["net","rp","GET","On the server side, a reverse proxy receives every request."],["rp","a2","forward","It terminates TLS, compresses, caches, rate-limits and routes to an app server."],["a2","rp","200","Clients never learn how many servers exist or where they are."],["rp","net","200",""],["net","fp","200",""],["fp","c1","200","Response delivered.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Reverse proxies: TLS termination, compression, static files, caching, routing, rate limiting.
+- Forward proxies: egress control, content filtering, shared caching.
+- An L7 load balancer is a reverse proxy that specialises in distribution. An L4 balancer may not be a proxy at all: some only forward packets and never end the client's connection.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Single entry point for security and cross-cutting concerns.</Pro>
+  <Con>Another hop and another component to run highly available.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A **forward proxy** handles HTTPS with the `CONNECT` method. The client asks for a tunnel, the proxy opens a TCP connection to the target and from then on only copies bytes. It sees the host name and port, never the URL or the body, unless the organisation installs its own certificate authority on every client and decrypts traffic on purpose.
+
+```wire http title="HTTPS through a forward proxy"
+CONNECT api.example.com:443 HTTP/1.1  # The client asks for a tunnel
+Host: api.example.com:443
+Proxy-Authorization: Basic (credentials)  # Optional: who is asking
+HTTP/1.1 200 Connection established  # From now on the proxy copies bytes both ways
+(TLS ClientHello, then encrypted records, through the tunnel)
+```
+
+A **reverse proxy** ends the client's connection, TLS included, and makes its own request to an app server over a pooled connection. Because the app now sees the proxy's address, the proxy adds the client's details in headers: `X-Forwarded-For`, `X-Forwarded-Proto`, or the standard `Forwarded` (RFC 7239). L4 proxies, which cannot add HTTP headers, can prepend a PROXY protocol header (defined by HAProxy) instead. A reverse proxy also buffers: it reads a slow client's upload completely before passing it on, so a slow phone does not hold an app worker for a minute.
+
+### Worked example: an nginx reverse proxy
+
+```nginx title="nginx.conf"
+upstream app {
+    server 10.0.1.11:8080;
+    server 10.0.1.12:8080;
+    keepalive 32;                                   # idle connections kept open to the apps
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name api.example.com;
+    ssl_certificate     /etc/nginx/tls/fullchain.pem;   # the full chain, not just the leaf
+    ssl_certificate_key /etc/nginx/tls/privkey.pem;
+
+    location / {
+        proxy_pass http://app;
+        proxy_http_version 1.1;                     # required for upstream keep-alive
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-Id $request_id;  # one ID through every log
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 30s;
+    }
+}
+```
+
+Without the `keepalive` block and the two lines under `proxy_pass`, nginx opens a new connection to an app server for every request, and a busy proxy runs into the TIME_WAIT port exhaustion described in the networking chapter.
+
+### Common mistakes
+
+- **Trusting `X-Forwarded-For` from anyone.** The client can send its own. Take the address added by the last proxy you control, counting from the right: Express's `trust proxy` setting and Werkzeug's `ProxyFix` do exactly this when told how many proxies you run.
+- **Proxy timeouts shorter than the app's.** The proxy gives up and returns 504 while the app keeps working on a request nobody will receive.
+- **A forward proxy for egress that allows internal addresses.** An SSRF filter must block `169.254.169.254` (cloud metadata) and private ranges after DNS resolution, not just by name.
+
+<UseWhen>Put a reverse proxy in front of every production web app.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Outbound requests from your servers (webhooks, fetching URLs) should go through an egress proxy to block SSRF.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Load Balancing Algorithms
+
+<Lead>A load balancer decides which server handles each request. Round robin is blind to load; least connections follows the real work. Start the simulation, then switch algorithms and watch how long requests pile up.</Lead>
+
+<Viz kind="lb" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Round robin / weighted round robin: take turns, optionally by capacity.
+- Least connections: pick the server with the fewest active requests.
+- Least response time and resource-based: use measured latency or CPU.
+- Consistent hashing on a key (user ID, IP) keeps related requests on one server.
+- L4 balancers route TCP/UDP connections; L7 balancers understand HTTP and can route by path, header or cookie.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Horizontal scale and redundancy.</Pro>
+  <Pro>Health checks remove failed servers automatically.</Pro>
+  <Con>Becomes a single point of failure unless redundant.</Con>
+  <Con>Sticky sessions break even distribution and statelessness.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+- **Round robin** assumes every request costs the same. One slow request type (a report, an export) piles up on whichever servers it happens to land on.
+- **Least connections** needs a count of in-flight requests. Each balancer instance only knows its own count, so a fleet of balancers, or many clients balancing for themselves, each see part of the picture.
+- **Power of two choices** picks two servers at random and sends the request to the less busy one. It needs no global view, avoids the herd behaviour of "everyone picks the least loaded server at once", and gets most of the benefit of checking every server. Envoy's least-request balancer and nginx's `random two least_conn` work this way.
+- **Consistent hashing** (a ring, or Google's Maglev table) sends the same key to the same server, so each server's cache holds a share of the keys. Adding a server moves only about 1/n of them.
+
+How much does the second choice buy? A simulation, placing 10,000 requests on 100 servers with none finishing, measured the busiest server over 1,000 runs:
+
+```chart bar unit="requests" title="Requests on the busiest of 100 servers (10,000 requests, mean of 1,000 simulated runs)"
+Random choice: 126.1 {err}
+Power of two choices: 101.9 {ok}
+Round robin (ideal split): 100
+```
+
+With 1,000 requests on 1,000 servers the gap is the classic result: the busiest server averaged 5.51 requests with random choice and 3.00 with two choices. Round robin looks perfect here only because every request in the simulation costs the same.
+
+### Worked example: power of two choices
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="p2c.mjs"
+// backends: [{ url: 'http://10.0.1.11:8080', inFlight: 0 }, …]
+function pick(backends) {
+  const a = backends[Math.floor(Math.random() * backends.length)];
+  const b = backends[Math.floor(Math.random() * backends.length)];
+  return a.inFlight <= b.inFlight ? a : b;
+}
+
+export async function call(backends, path) {
+  const target = pick(backends);
+  target.inFlight++;
+  try {
+    return await fetch(target.url + path, { signal: AbortSignal.timeout(2000) });
+  } finally {
+    target.inFlight--;
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="p2c.py"
+import random
+
+def pick(backends):
+    a, b = random.sample(backends, 2)  # two different backends
+    return a if a.in_flight <= b.in_flight else b
+
+async def call(client, backends, path):
+    target = pick(backends)
+    target.in_flight += 1
+    try:
+        return await client.get(target.url + path, timeout=2.0)  # an httpx.AsyncClient
+    finally:
+        target.in_flight -= 1
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="p2c.go"
+type Backend struct {
+	URL      string
+	InFlight atomic.Int64
+}
+
+func pick(backends []*Backend) *Backend {
+	a := backends[rand.IntN(len(backends))]
+	b := backends[rand.IntN(len(backends))]
+	if a.InFlight.Load() <= b.InFlight.Load() {
+		return a
+	}
+	return b
+}
+
+func call(ctx context.Context, client *http.Client, backends []*Backend, path string) (*http.Response, error) {
+	t := pick(backends)
+	t.InFlight.Add(1)
+	defer t.InFlight.Add(-1)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, t.URL+path, nil)
+	return client.Do(req) // the count drops when headers arrive, not when the body is read
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="Least-loaded loves a broken server">
+
+A server that fails instantly, returning 500 in a millisecond, always has the fewest requests in flight. Least connections and two choices then send it *more* traffic, and a small fault becomes a large outage. Count errors, not just load: Envoy's outlier detection, for example, ejects a host after 5 consecutive 5xx responses for 30 seconds by default, and never ejects more than 10% of hosts.
+
+</Callout>
+
+### Common mistakes
+
+- **Balancing connections when you mean requests.** HTTP/2 and gRPC send many requests over one connection; only an L7 balancer can spread them.
+- **Sticky sessions as a habit.** They pin users to servers, so a hot user overloads one machine and a restart logs people out. Keep session state in a shared store instead.
+
+<UseWhen>Least connections for mixed workloads; round robin for uniform, short requests; hashing for cache locality.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention health checks and that the load balancer itself runs as a redundant pair or a managed service.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Health Checks and Failover
+
+<Lead>Load balancers probe every instance. Failing instances are removed from rotation; recovered ones are added back. Readiness decides traffic; liveness decides restarts.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["lb","Load balancer",150,190,"lb"],["a","Instance A",480,70,"svc"],["b","Instance B",480,190,"svc"],["c","Instance C",480,310,"svc"],["u","Users",150,60,"client"]],"scenarios":[{"name":"Failure","steps":[["lb","a","GET /health","Every second, the balancer probes each instance."],["a","lb","200","","ok"],["lb","b","GET /health",""],["b","lb","200","","ok"],["!","c","down","Instance C crashes."],["lb","c","GET /health","The probe times out.","err"],["u","lb","requests","After a few failures in a row, C leaves the pool."],["lb","a","req","Traffic only goes to healthy instances; users see no errors.","ok"],["lb","b","req","","ok"],["!","c","reset","C restarts and passes several checks in a row…"],["lb","c","req","…so it rejoins the pool.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Use thresholds (e.g. 3 failures to remove, 2 successes to re-add) to avoid flapping.
+- Readiness should fail during startup and graceful shutdown.
+- Liveness should only check the process itself, never shared dependencies.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Automatic recovery without human action.</Pro>
+  <Con>Badly designed checks can remove every instance at once (cascading failure).</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+- **Active checks** probe each instance on a schedule. **Passive checks** (outlier detection) watch real responses and eject instances that keep failing; they react to actual errors, but only for traffic that is flowing.
+- **Detection takes interval × threshold.** With AWS ALB defaults (every 30 s, 5 s timeout, unhealthy after 2 failures, healthy after 5 successes) a dead instance gets traffic for up to about a minute, and a recovered one waits about 150 seconds to come back. Kubernetes readiness probes default to every 10 s with 3 failures: about 30 seconds.
+- **Kubernetes has three probes.** A failing *readiness* probe removes the pod from Service endpoints without restarting it. A failing *liveness* probe restarts the container. A *startup* probe holds off the other two while a slow application starts.
+- **Removal is not instant.** When a pod is deleted, its removal from endpoints spreads to every proxy and load balancer over a few seconds, in parallel with the shutdown signal.
+
+That last point is why instances must keep serving for a moment after they are told to stop:
+
+```timeline title="A graceful shutdown in Kubernetes (default grace period 30 s)" unit="s"
+Endpoints update | 0-5 wait "removal spreading to proxies"
+preStop hook | 0-5 idle "sleep 5: still serving"
+App after SIGTERM | 5-20 cpu "stop accepting, finish in-flight"
+mark 30 "SIGKILL" {err}
+```
+
+### Worked example: health endpoints and draining
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="health.mjs"
+let draining = false;
+
+app.get('/livez', (req, res) => res.sendStatus(200));                   // is the process alive?
+app.get('/readyz', (req, res) => res.sendStatus(draining ? 503 : 200)); // should it get traffic?
+
+process.on('SIGTERM', () => {
+  draining = true;                        // balancers that poll /readyz stop sending
+  setTimeout(() => server.close(() => process.exit(0)), 5_000); // then drain and exit
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="health.py"
+# Flask under gunicorn: SIGTERM already means "graceful stop". gunicorn stops
+# accepting connections and waits up to graceful_timeout (30 s by default)
+# for workers to finish, so the app only needs honest endpoints.
+@app.get("/livez")
+def livez():
+    return "", 200  # the process answers: nothing else is checked
+
+@app.get("/readyz")
+def readyz():
+    return ("", 200) if app_ready() else ("", 503)  # e.g. caches warmed, config loaded
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="health.go"
+var draining atomic.Bool
+
+mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+	if draining.Load() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+})
+
+ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+defer stop()
+<-ctx.Done()
+draining.Store(true)
+time.Sleep(5 * time.Second) // let balancers notice
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+defer cancel()
+srv.Shutdown(shutdownCtx) // stop accepting, wait for in-flight requests
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="When every instance fails at once">
+
+If all targets in an ALB target group are unhealthy, the ALB sends traffic to all of them anyway: it fails open, on the theory that a check is more likely broken than every server. Envoy caps ejection at a percentage for the same reason. A deep health check that fails whenever the database is slow defeats this: every instance turns unhealthy together, and the fleet drops out at the worst moment.
+
+</Callout>
+
+### Common mistakes
+
+- **A liveness probe that checks dependencies.** A database blip then restarts every pod, which makes recovery slower.
+- **Probe timeouts shorter than a garbage-collection pause.** Kubernetes's default probe timeout is 1 second; a busy JVM or a blocked event loop fails it while serving traffic fine.
+- **No draining.** Killing a process with requests in flight turns every deploy into a burst of 502s.
+
+<UseWhen>Always, for every service behind a load balancer.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+If the health check calls the database, a slow database makes every instance "unhealthy" together. Keep liveness shallow.
+
+</Callout>
+
+<Related>[Ch. 19: Graceful Shutdown](/backend/graceful-shutdown/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/) · [Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Content Delivery Networks
+
+<Lead>CDNs cache content in edge locations close to users. The first request in a region goes to your origin; later ones are served nearby in a few milliseconds.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["t1","User (Tokyo)",80,90,"client"],["t2","User 2 (Tokyo)",80,290,"client"],["edge","CDN edge Tokyo",330,190,"cdn"],["origin","Origin (Virginia)",650,190,"svc"],["s3","Object storage",650,330,"db"]],"scenarios":[{"name":"Miss then hit","steps":[["t1","edge","GET /app.js","DNS sends the user to the nearest edge (~2–5 ms away)."],["edge","origin","miss → fetch","The edge does not have it yet and fetches from the origin (~150 ms round trip).","err"],["origin","s3","read","The origin (or a bucket) serves the file."],["s3","origin","bytes",""],["origin","edge","200 + Cache-Control","Cache-Control: max-age tells the edge how long to keep it."],["edge","t1","200","First user waited for the long trip."],["t2","edge","GET /app.js","A second user in the same region asks."],["edge","t2","HIT (3 ms)","Served from the edge; the origin never sees it.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Push CDNs upload content ahead of time; pull CDNs fetch on first request.
+- Use content-hashed filenames and long TTLs for static assets.
+- Purge by URL or tag when content changes.
+- Edges also absorb DDoS traffic and can run small functions.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Lower latency worldwide, less origin load, DDoS protection.</Pro>
+  <Con>Cache invalidation; personalised content is hard to cache; cost per GB.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+- **The cache key** decides what counts as "the same" response: usually scheme, host, path and query string. Anything else that changes the response must be added to the key, or named in a `Vary` header.
+- **Freshness** comes from your headers (RFC 9111). `max-age` applies to every cache, `s-maxage` only to shared caches such as CDNs, `no-cache` means "store it but check with the origin every time", `private` keeps it out of shared caches, and `stale-while-revalidate` (RFC 5861) lets the edge serve a slightly old copy while it fetches a new one in the background.
+- **Revalidation** is cheap: the edge sends `If-None-Match` with the stored ETag, and an unchanged object comes back as a body-less `304 Not Modified`.
+- **Tiered caching** puts an upper tier (a "shield") between the edges and the origin, so a new object is fetched from the origin once, not once per edge location.
+
+A real response from a CDN edge, captured with `curl` on 12 December 2026 (abridged):
+
+```wire http title="Response headers from example.com, served by a CDN"
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+last-modified: Sat, 12 Dec 2026 00:05:39 GMT  # Lets caches revalidate cheaply
+Age: 3364  # This copy has been cached for 56 minutes
+cf-cache-status: HIT  # Served from the edge; the origin was not asked
+```
+
+```arch title="Tiered caching: misses from many edges become one origin fetch"
+u1: Users in Tokyo [user]
+u2: Users in Paris [user]
+u3: Users in São Paulo [user]
+e1: Edge Tokyo [cdn]
+e2: Edge Paris [cdn]
+e3: Edge São Paulo [cdn]
+t: Upper tier [cdn] (near the origin) {accent}
+o: Origin [server]
+u1 -> e1
+u2 -> e2
+u3 -> e3
+e1, e2, e3 -> t: misses
+t -> o: one fetch per object
+```
+
+### Worked example: hit ratio and headers
+
+At 50,000 requests per second, a 95% hit ratio leaves 2,500 requests per second for the origin; at 99%, 500. Those four points of hit ratio cut origin load by a factor of five, which is why the cache key and TTLs matter more than the CDN's price. Set the headers per kind of content:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="cache-headers.mjs"
+// Express. Hashed file names (app.3f9c2a.js) never change, so cache them for a year.
+app.use('/assets', express.static('dist/assets', { maxAge: '365d', immutable: true }));
+
+app.get('/', (req, res) => {
+  res.set('Cache-Control', 'no-cache');  // HTML: revalidate every time, so new deploys show at once
+  res.send(renderHome());
+});
+
+app.get('/api/products', (req, res) => {
+  res.set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=30');
+  res.json(listProducts());
+});
+
+app.get('/api/me', (req, res) => {
+  res.set('Cache-Control', 'private, no-store');  // per-user: never in a shared cache
+  res.json(req.user);
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="cache_headers.py"
+# Flask
+@app.get("/api/products")
+def products():
+    resp = jsonify(list_products())
+    resp.headers["Cache-Control"] = "public, s-maxage=60, stale-while-revalidate=30"
+    return resp
+
+@app.get("/api/me")
+def me():
+    resp = jsonify(current_user())
+    resp.headers["Cache-Control"] = "private, no-store"  # never in a shared cache
+    return resp
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="cache_headers.go"
+func immutable(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable") // hashed names only
+		next.ServeHTTP(w, r)
+	})
+}
+
+// in main:
+mux.Handle("GET /assets/", http.StripPrefix("/assets/", immutable(http.FileServer(http.Dir("dist/assets")))))
+mux.HandleFunc("GET /api/products", func(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "public, s-maxage=60, stale-while-revalidate=30")
+	json.NewEncoder(w).Encode(listProducts())
+})
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="A full purge is a load test">
+
+With a 99% hit ratio the origin above sees 500 requests per second. Purge everything and, for a while, every edge misses: the origin can face up to the full 50,000 requests per second until caches refill. Purge by URL or by tag, use a tiered cache so misses collapse, and keep `stale-while-revalidate` on what you can.
+
+</Callout>
+
+### Common mistakes
+
+- **Cookies in the cache key.** If every visitor's analytics cookie makes their request unique, the hit ratio drops to near zero.
+- **`Vary: User-Agent`.** There are thousands of user-agent strings, so the cache splits into thousands of copies. Normalise to a few device classes first.
+- **Long TTLs on file names that do not change.** `app.js` cached for a year cannot be updated; put a content hash in the name.
+
+<UseWhen>Static assets, images, video segments, public API responses.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention cache keys (vary by language or device) and signed URLs for private content.
+
+</Callout>
+
+<Related>[Ch. 13: Caching for Backend Engineers](/backend/caching/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/) · [Ch. 25: Object Storage, Part Two](/backend/object-storage-part-2/)</Related>
+
+## API Gateway
+
+<Lead>An API gateway is a smart reverse proxy at the front door of many services. It handles authentication, rate limiting, routing, request shaping and metrics once, so each service does not have to.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["m","Mobile app",80,110,"client"],["w","Web app",80,280,"client"],["gw","API gateway",320,190,"lb"],["auth","Auth service",320,50,"svc"],["users","User service",600,80,"svc"],["orders","Order service",600,200,"svc"],["pay","Payment service",600,320,"svc"]],"scenarios":[{"name":"Routing","steps":[["m","gw","GET /orders (token)","Every client talks to one endpoint."],["gw","auth","verify token","Authenticate once at the edge (or verify a JWT locally)."],["auth","gw","user 42","","ok"],["!","gw","hot","Check the rate limit for user 42 and log the request."],["gw","orders","GET /orders?user=42","Route by path to the right service."],["orders","gw","orders",""],["gw","m","200","The client never knows how many services exist.","ok"],["w","gw","GET /dashboard","Some gateways aggregate several calls into one response (backend-for-frontend)."],["gw","users","profile","","async"],["gw","orders","recent orders","","async"],["gw","w","combined","One round trip for the browser.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Routing by path, host or version.
+- Auth, rate limiting, quotas, CORS, request validation.
+- Response aggregation and protocol translation (REST to gRPC).
+- Central metrics and access logs.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Consistent cross-cutting concerns; clients decoupled from service layout.</Pro>
+  <Con>Extra hop; risk of becoming a bloated "god" component.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A gateway runs each request through a chain of plugins, and any of them can answer early: match a route, authenticate, check the rate limit, transform the request, call the upstream with a timeout, transform the response, log. Authentication is usually local. The gateway fetches the identity provider's public keys (a JWKS document) once, caches them, and checks each token's signature, expiry (`exp`) and audience (`aud`) without a network call.
+
+```sequence title="One request through a gateway"
+C: Mobile app [mobile]
+G: Gateway [gateway]
+O: Order service [service]
+C -> G: GET /v1/orders
+    Authorization: Bearer (JWT)
+note over G: JWT checked with cached keys
+note over G: user 42: 17 of 600 this minute
+G -> O: GET /orders?user=42
+    timeout 2 s, X-Request-Id
+alt answer within 2 s
+O --> G: 200 + body
+G --> C: 200 {ok}
+else no answer
+G --> C: 504 Gateway Timeout {err}
+end
+```
+
+### Worked example: a declarative gateway config
+
+The same route in Kong's declarative format:
+
+```yaml title="kong.yaml"
+_format_version: "3.0"
+services:
+  - name: orders
+    url: http://orders.internal:8080
+    connect_timeout: 2000      # milliseconds; the default is 60,000
+    read_timeout: 2000
+    retries: 1                 # the default is 5
+    routes:
+      - name: orders-v1
+        paths: ["/v1/orders"]
+    plugins:
+      - name: jwt              # verify tokens before anything reaches the service
+      - name: rate-limiting
+        config:
+          minute: 600
+          policy: local        # counters per gateway node; "redis" shares them
+```
+
+Two defaults are worth overriding on purpose: Kong waits 60 seconds for an upstream by default, and retries a failed upstream call 5 times.
+
+<Callout kind="production" title="Retries multiply">
+
+If the gateway, the service it calls and the service behind that each make up to 3 attempts, one user request can become 3 × 3 × 3 = 27 calls to the bottom service, arriving exactly when it is already failing. Retry in one layer only, usually the one closest to the user, with backoff, a retry budget and only for idempotent requests.
+
+</Callout>
+
+### Common mistakes
+
+- **A gateway timeout longer than the client's.** The mobile app gives up after 10 seconds while the gateway keeps waiting 60: wasted work on both sides. Pass a deadline down instead.
+- **One gateway for everything.** A shared gateway that every team configures becomes a release bottleneck and a single point of failure; run it redundantly and keep its config in version control.
+- **`policy: local` with a global limit in mind.** Ten gateway nodes with a local limit of 600 per minute allow up to 6,000.
+
+<UseWhen>When you expose several services to external clients.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Keep business logic out of the gateway; it should route and protect, not decide.
+
+</Callout>
+
+<Related>[Ch. 8: Authentication and Authorization](/backend/authentication-and-authorization/) · [Ch. 10: Controllers, Services, Repositories, Middleware and Context](/backend/controllers-services-repositories/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Rate Limiting
+
+<Lead>Rate limiters protect systems from abuse and overload by rejecting requests beyond a budget, usually with 429 Too Many Requests. Try a burst under each algorithm and watch which requests get through.</Lead>
+
+<Viz kind="ratelimit" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Token bucket: tokens refill at a steady rate; each request spends one; allows short bursts up to the bucket size.
+- Leaky bucket: requests drain at a fixed rate; smooths bursts into a steady stream.
+- Fixed window: count per clock window; simple but allows double bursts at window edges.
+- Sliding window log/counter: counts over the last N seconds; fairer at boundaries.
+- Distributed limiters keep counters in Redis with atomic operations (INCR with expiry, or a Lua script).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Protects capacity and fairness; slows brute-force attacks.</Pro>
+  <Con>Shared counters add latency; limits that are too strict hurt real users.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+- **Token bucket** stores two numbers per client: tokens and the time of the last update. On each request: tokens = min(capacity, tokens + rate × elapsed), then allow and subtract one if tokens ≥ 1. Capacity sets the burst; rate sets the long-run average.
+- **Fixed window** is one counter per client per window. Its flaw is the boundary: with 100 per minute, a client can send 100 at 0:59 and 100 more at 1:00, which is 200 in two seconds.
+- **Sliding window counter** fixes most of that with two counters: estimate = current window's count + previous window's count × the share of the previous window still inside the last 60 seconds. At 15 seconds into a minute, with 80 requests last minute and 30 so far: 30 + 80 × 45/60 = 90, so with a limit of 100 the request is allowed.
+- **Where the counters live** matters as much as the algorithm. Counters in each gateway's memory are fast but each node sees only its share; counters in Redis are shared but add a round trip per request.
+
+Rejections should tell clients what to do:
+
+```wire http title="A 429 response that clients can act on"
+HTTP/1.1 429 Too Many Requests
+Retry-After: 30  # Seconds to wait before trying again
+x-ratelimit-limit: 5000  # GitHub-style headers: the budget for this window
+x-ratelimit-remaining: 0
+x-ratelimit-reset: 1797084000  # Unix time when the window resets
+Content-Type: application/json
+```
+
+The `x-ratelimit-*` names are a convention, not a standard; the IETF is standardising `RateLimit` and `RateLimit-Policy` headers for the same job.
+
+### Worked example: a fixed window in Redis
+
+Key the counter by client and window number, increment it, and set an expiry only if none exists (`EXPIRE … NX`, Redis 7.0+). Both commands go in one transaction:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="limit.mjs"
+// ioredis
+export async function allow(redis, clientId, limit = 100, windowSec = 60) {
+  const window = Math.floor(Date.now() / 1000 / windowSec);
+  const key = `rl:${clientId}:${window}`;
+  const [[, count]] = await redis.multi().incr(key).expire(key, windowSec, 'NX').exec();
+  return count <= limit;
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="limit.py"
+import time
+
+def allow(r, client_id, limit=100, window_sec=60):  # r: a redis.Redis client
+    window = int(time.time()) // window_sec
+    key = f"rl:{client_id}:{window}"
+    pipe = r.pipeline()  # MULTI/EXEC by default
+    pipe.incr(key)
+    pipe.expire(key, window_sec, nx=True)
+    count, _ = pipe.execute()
+    return count <= limit
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="limit.go"
+// github.com/redis/go-redis/v9
+func allow(ctx context.Context, rdb *redis.Client, clientID string, limit int64, window time.Duration) (bool, error) {
+	n := time.Now().Unix() / int64(window.Seconds())
+	key := fmt.Sprintf("rl:%s:%d", clientID, n)
+	pipe := rdb.TxPipeline()
+	incr := pipe.Incr(ctx, key)
+	pipe.ExpireNX(ctx, key, window)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return false, err
+	}
+	return incr.Val() <= limit, nil
+}
+```
+
+</Tab>
+</Tabs>
+
+For a token bucket, read, refill and spend must happen in one step, which in Redis means a Lua script so no other request can interleave.
+
+<Callout kind="production" title="Decide what happens when the limiter is down">
+
+If Redis is unreachable, the limiter must either let everything through (fail open) or reject everything (fail closed). For general API limits, failing open usually hurts less than an outage of the whole API. For login and password-reset limits, which exist to stop guessing, fail closed or fall back to a strict local limit.
+
+</Callout>
+
+### Common mistakes
+
+- **Limiting only by IP.** Thousands of mobile users can share one carrier NAT address, while one IPv6 user usually gets a whole /64 block of addresses. Limit by account or API key where you can, and by /64 prefix for IPv6.
+- **Clients that retry 429s at once.** Honour `Retry-After` and add jitter, or the retries arrive as a second burst.
+
+<UseWhen>Per user, per API key and per IP at the gateway; tighter limits on login and expensive endpoints.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Return Retry-After and X-RateLimit-\* headers so well-behaved clients can back off.
+
+</Callout>
+
+<Related>[Ch. 10: Controllers, Services, Repositories, Middleware and Context](/backend/controllers-services-repositories/) · [Ch. 20: Backend Security](/backend/security/)</Related>
+
+## Polling, Long Polling, SSE and WebSockets
+
+<Lead>How does a server tell a client that something changed? Choose by direction and frequency of updates.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",120,190,"client"],["s","Server",560,190,"svc"],["ev","Event source",560,330,"queue"]],"scenarios":[{"name":"Short polling","steps":[["c","s","any news?","Ask every few seconds."],["s","c","no","Most responses are empty: wasted work.","err"],["c","s","any news?",""],["s","c","no","","err"],["ev","s","event","Something happens…"],["c","s","any news?","…but the client only learns at the next poll."],["s","c","yes: data","Delay up to one polling interval.","ok"]]},{"name":"Long polling","steps":[["c","s","any news? (wait)","The server holds the request open until something happens or a timeout."],["ev","s","event","An event arrives."],["s","c","data","Respond immediately.","ok"],["c","s","any news? (wait)","The client reconnects right away."]]},{"name":"WebSocket","steps":[["c","s","HTTP Upgrade","One HTTP handshake upgrades to a persistent, full-duplex connection."],["s","c","101 Switching","","ok"],["ev","s","event",""],["s","c","push","Server pushes whenever it wants.","ok"],["c","s","message","Client sends on the same connection (chat, games, collaboration).","async"],["ev","s","event",""],["s","c","push","No per-message HTTP overhead.","ok"]]},{"name":"Server-Sent Events","steps":[["c","s","GET /stream","A normal HTTP request with Accept: text/event-stream."],["ev","s","event",""],["s","c","data: …","Server streams events one way; browsers reconnect automatically.","ok"],["ev","s","event",""],["s","c","data: …","Great for notifications, dashboards and AI token streaming.","ok"]]}]}} />
+
+| Technique | Direction | Best for |
+| --- | --- | --- |
+| Short polling | Client pulls | Rare updates, simplest setup |
+| Long polling | Client pulls, server waits | Fallback when WebSockets are blocked |
+| SSE | Server → client | Notifications, live feeds, progress |
+| WebSocket | Both ways | Chat, multiplayer, collaborative editing |
+
+<Columns>
+<div>
+
+#### How it works
+
+- Persistent connections are stateful: scale them with a pub/sub layer (Redis, NATS) between servers.
+- Load balancers must allow long-lived connections: idle timeouts longer than your heartbeat interval. A WebSocket or SSE stream is one connection, so it stays on one server by itself; stickiness only matters for transports made of many requests, such as long polling.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Push-based techniques cut latency and wasted requests.</Pro>
+  <Con>Persistent connections complicate scaling, deploys and load balancing.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+- **Short polling** costs a full request per client per interval, whether or not anything changed, and delivers each event up to one interval late.
+- **Long polling** holds each request open until an event arrives or a timeout (often 30 seconds) passes, then the client asks again. Delivery is fast, but each event still costs a new request, and events that happen between two polls need a cursor ("everything after ID 41") or they are lost.
+- **Server-Sent Events** are one long HTTP response with `Content-Type: text/event-stream`. Each event is a few `field: value` lines ended by a blank line. The browser's `EventSource` reconnects by itself and sends the last ID it saw in a `Last-Event-ID` header, so the server can resume.
+- **WebSockets** upgrade the connection to a two-way framed protocol; the details are in the advanced networking chapter.
+
+```wire http title="A Server-Sent Events stream on the wire"
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+X-Accel-Buffering: no  # Tells nginx not to buffer this response
+
+retry: 5000  # If the stream drops, reconnect after 5 s
+id: 41  # The browser sends this back as Last-Event-ID
+event: order.updated
+data: {"order":42,"status":"shipped"}
+  # A blank line ends the event
+: keep-alive  # A comment line: a heartbeat that keeps proxies from closing the stream
+```
+
+### Worked example: what 100,000 idle clients cost
+
+```chart bar unit="requests/s" title="New requests per second from 100,000 clients when nothing is happening"
+Poll every 5 s: 20000 {err}
+Poll every 30 s: 3333 {warn}
+Long poll, 30 s timeout: 3333 {warn}
+```
+
+An idle SSE or WebSocket client sends no new requests at all; a heartbeat every 15 seconds is about 6,700 tiny frames per second across all 100,000 connections, with no HTTP parsing, authentication or logging per frame. The price is 100,000 open connections, which servers built on an event loop handle well. A minimal SSE endpoint that resumes from `Last-Event-ID`:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="events.mjs"
+app.get('/events', (req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'X-Accel-Buffering': 'no',
+  });
+  const send = (e) => res.write(`id: ${e.id}\nevent: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
+
+  eventsSince(Number(req.get('Last-Event-ID') ?? 0)).forEach(send); // replay what was missed
+  const unsubscribe = subscribe(send);
+  const heartbeat = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
+  req.on('close', () => { clearInterval(heartbeat); unsubscribe(); });
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="events.py"
+# Flask. Each open stream holds a worker thread; for many clients use an async server.
+@app.get("/events")
+def events():
+    last_id = int(request.headers.get("Last-Event-ID", 0))
+
+    def stream():
+        for e in events_since(last_id):          # replay what was missed
+            yield f"id: {e.id}\nevent: {e.type}\ndata: {json.dumps(e.data)}\n\n"
+        for e in subscribe(timeout=15):          # yields None after 15 s of silence
+            yield ": keep-alive\n\n" if e is None else \
+                f"id: {e.id}\nevent: {e.type}\ndata: {json.dumps(e.data)}\n\n"
+
+    return Response(stream(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="events.go"
+func events(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	rc := http.NewResponseController(w)
+	rc.SetWriteDeadline(time.Time{}) // no server WriteTimeout for this stream
+
+	lastID, _ := strconv.Atoi(r.Header.Get("Last-Event-ID"))
+	ch := subscribe(r.Context(), lastID) // replays missed events, then live ones
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case e := <-ch:
+			fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", e.ID, e.Type, e.JSON)
+		case <-ticker.C:
+			fmt.Fprint(w, ": keep-alive\n\n")
+		}
+		if err := rc.Flush(); err != nil {
+			return
+		}
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+### Common mistakes
+
+- **Buffering proxies.** nginx buffers upstream responses by default, so events arrive in bursts or not at all. Send `X-Accel-Buffering: no` or set `proxy_buffering off` for the stream's location.
+- **SSE over HTTP/1.1.** Browsers allow about 6 connections per domain over HTTP/1.1, so a seventh tab with an open stream stalls. Over HTTP/2 many streams share one connection.
+- **No heartbeat.** Load balancers and proxies close connections that stay quiet longer than their idle timeout, often 60 seconds.
+
+<UseWhen>SSE for one-way updates; WebSockets for interactive two-way traffic.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Explain how a message reaches a user connected to a different server: via pub/sub fan-out.
+
+</Callout>
+
+<Related>[Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="One instance starts returning 500 errors in 1 ms for every request. Under least-connections balancing, what happens?" options={["It is removed at once because its latency is abnormal", "It receives more traffic than the others, because it always has the fewest requests in flight", "Nothing: least connections ignores errors and spreads load evenly", "The balancer switches to round robin"]} answer={1}>
+
+Failing fast keeps its in-flight count near zero, so a least-loaded policy prefers it. Pair load-based balancing with outlier detection or health checks that count errors.
+
+</MCQ>
+
+<MCQ q="With AWS ALB's default health check settings (every 30 s, unhealthy after 2 failures), roughly how long can a crashed instance keep receiving requests?" options={["About 1 second", "About 10 seconds", "About 60 seconds", "Until the next deploy"]} answer={2}>
+
+Two failed checks 30 seconds apart: up to about a minute, plus the 5-second timeout. Shorten the interval, add passive outlier detection, or both, if that is too long.
+
+</MCQ>
+
+<MCQ q="Your CDN hit ratio rises from 95% to 99% at 50,000 requests per second. What happens to origin traffic?" options={["It falls by 4%", "It halves", "It falls from 2,500 to 500 requests per second: five times less", "It does not change; only latency improves"]} answer={2}>
+
+The origin serves the misses: 5% of 50,000 is 2,500 per second, 1% is 500. Small changes in hit ratio make large changes at the origin.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What can a forward proxy see of an HTTPS request sent through it with CONNECT?">
+
+The host name and port from the CONNECT line, the timing and the volume of bytes. The URL, headers and body are inside TLS, unless the organisation installs its own CA on clients and decrypts deliberately.
+
+</Question>
+
+<Question q="Why should an instance keep serving for a few seconds after Kubernetes tells it to stop?">
+
+Removing the pod from endpoints spreads to proxies and load balancers over a few seconds, at the same time as the shutdown signal. Requests already routed to it keep arriving; a preStop sleep lets them land before the app stops accepting and drains.
+
+</Question>
+
+<Question q="What do `s-maxage`, `no-cache` and `private` each mean in Cache-Control?">
+
+`s-maxage` is a freshness lifetime for shared caches such as CDNs only. `no-cache` allows storing but requires revalidation before every use. `private` forbids shared caches from storing the response at all.
+
+</Question>
+
+<Question q="Three layers each retry a failing call up to 3 attempts. How many calls can one user request cause at the bottom layer?">
+
+3 × 3 × 3 = 27, arriving while that service is already struggling. Retry in one layer only, with backoff and a budget.
+
+</Question>
+
+<Question q="With a limit of 100 per minute, a sliding window counter sees 80 requests last minute and 30 so far, 15 seconds into this minute. Is the next request allowed?">
+
+Yes. The estimate is 30 + 80 × 45/60 = 90, which is below 100.
+
+</Question>
+
+<Question q="Does a WebSocket need sticky sessions on the load balancer?">
+
+No. A WebSocket is a single TCP connection, so it stays on one server for its whole life. Stickiness matters for transports made of many separate requests, like long polling. What a WebSocket does need is an idle timeout longer than its heartbeat interval.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- A reverse proxy ends the connection and adds the client's details in headers; trust those headers only from proxies you run. Pool connections to the apps.
+- Two random choices get close to perfect balance without a global view. Count errors as well as load, or a failing server attracts traffic.
+- Detection time is interval × threshold. Readiness controls traffic, liveness controls restarts; drain before exiting.
+- The cache key and Cache-Control decide your hit ratio, and the hit ratio decides origin load. Purge narrowly.
+- A gateway authenticates locally, limits and routes. Override its timeout and retry defaults, and retry in one layer only.
+- Rate limits need an algorithm, a place for counters and a failure mode. Always send Retry-After.
+- Polling costs requests; streams cost open connections. SSE needs no buffering, a heartbeat and Last-Event-ID to resume.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110) and [RFC 7239: Forwarded HTTP Extension](https://www.rfc-editor.org/rfc/rfc7239): CONNECT, Retry-After and the standard client-address header.
+- [The PROXY protocol](https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt): how L4 proxies pass on the client's address.
+- [nginx: proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) and [upstream module](https://nginx.org/en/docs/http/ngx_http_upstream_module.html): timeouts, buffering, keep-alive and `random two least_conn`.
+- [Mitzenmacher: The Power of Two Choices in Randomized Load Balancing](https://www.eecs.harvard.edu/~michaelm/postscripts/mythesis.pdf) and [Maglev](https://research.google/pubs/maglev-a-fast-and-reliable-software-network-load-balancer/).
+- [Google SRE book: Load Balancing in the Datacenter](https://sre.google/sre-book/load-balancing-datacenter/) and [Envoy outlier detection](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/outlier).
+- [Kubernetes: liveness, readiness and startup probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/) and [ALB target group health checks](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html).
+- [RFC 9111: HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111) and [RFC 5861: stale-while-revalidate and stale-if-error](https://www.rfc-editor.org/rfc/rfc5861).
+- [Kong: Gateway Services](https://developer.konghq.com/gateway/entities/service/): the timeout and retry defaults.
+- [Stripe: Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters) and [IETF draft: RateLimit header fields for HTTP](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/).
+- [WHATWG HTML: Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) and [MDN: Using server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events).
+
+</Reading>

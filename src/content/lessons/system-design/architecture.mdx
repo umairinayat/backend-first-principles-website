@@ -1,0 +1,510 @@
+---
+title: "Architecture Patterns"
+kind: concepts
+number: 7
+module: building-blocks
+summary: "How to structure systems and teams: monoliths and microservices, how services find each other, what a sidecar mesh really does, and how serverless functions scale."
+concepts:
+  - { id: "microservices", title: "Monolith vs Microservices", type: flow }
+  - { id: "service-discovery", title: "Service Discovery", type: flow }
+  - { id: "service-mesh", title: "Sidecars and Service Mesh", type: flow }
+  - { id: "serverless", title: "Serverless and Event-Driven Compute", type: flow }
+---
+
+<Outcomes>
+
+- Decide when to split a monolith, and price each network hop in latency and availability.
+- Trace how a Service name becomes a connection to a ready pod, and why long-lived connections defeat that balancing.
+- Explain how a sidecar intercepts traffic, gets routes over xDS and certificates over SDS, and which defaults it ships with.
+- Size serverless concurrency as requests per second × duration, and protect the database behind it.
+
+</Outcomes>
+
+## Monolith vs Microservices
+
+<Lead>A monolith is one deployable unit; microservices are independently deployed services, each owning its data. Microservices mainly scale teams, at the price of distributed-systems complexity.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",90,190,"client"],["mono","Monolith",330,190,"svc"],["mdb","One DB",330,330,"db"],["gw","Gateway",330,60,"lb"],["a","Users",600,60,"svc"],["b","Orders",600,190,"svc"],["d","Payments",600,320,"svc"]],"scenarios":[{"name":"Monolith","steps":[["c","mono","request","One process handles everything; modules call each other in memory."],["mono","mdb","one transaction","One database, real ACID transactions.","ok"],["mono","c","response","Simple to develop, test and deploy.","ok"]]},{"name":"Microservices","steps":[["c","gw","request","Requests enter through a gateway."],["gw","b","create order",""],["b","a","get user (network)","Function calls become network calls: latency and failures.","async"],["b","d","charge (network)","Each service owns its own database; consistency needs sagas.","async"],["d","b","ok","","ok"],["b","gw","done","Teams deploy and scale services independently.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Start with a modular monolith with clear boundaries.
+- Extract services where teams, scaling or technology genuinely differ.
+- Each service owns its data; no shared database.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Microservices: independent deploys, scaling and tech choices per team.</Pro>
+  <Con>Network failures, distributed transactions, tracing, operational overhead.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Moving a module into its own service changes three things at once.
+
+1. **Calls become remote.** An in-process call takes nanoseconds and cannot half-fail. A remote call crosses the network (about half a millisecond per round trip inside a data centre) and can time out with the work done, not done, or unknown, so it needs a timeout, a retry rule and an idempotency key.
+2. **Data gets an owner.** A join across orders and users becomes an API call or a local read model fed by events. A transaction across them becomes a saga, or an outbox read by [CDC](/system-design/advanced-architecture/#cdc).
+3. **Deploys decouple, versions do not.** Teams ship independently only while APIs stay backward compatible: add fields, never change what an existing one means.
+
+Dependencies in series multiply. If a request needs every service in a chain, each up 99.9% of the time, it succeeds 0.999ⁿ of the time:
+
+```chart bar unit="min" title="Expected failure time a month for a request that needs n services in series (each 99.9%)"
+1 service (99.9%): 43
+5 services (99.50%): 216
+10 services (99.00%): 430
+20 services (98.02%): 856 {err}
+```
+
+A **modular monolith** gets the boundaries without the network: modules talk through public interfaces and own their own tables. Split along business capabilities, not technical layers.
+
+### Worked example: one page, three downstream calls
+
+An order page needs users, pricing and inventory, which answer in an assumed 10, 18 and 9 ms. In series the page waits for the sum; in parallel, for the slowest:
+
+```timeline title="Three downstream calls, in series and in parallel (assumed latencies)" unit="ms"
+In series | 0-10 io "users", 10-28 io "pricing", 28-37 io "inventory"
+users (parallel) | 0-10 io "10 ms"
+pricing (parallel) | 0-18 io "18 ms"
+inventory (parallel) | 0-9 io "9 ms"
+mark 18 "parallel: 18 ms" {ok}
+mark 37 "series: 37 ms" {warn}
+```
+
+Parallelism fixes the average, not the tail. If each call is slower than its own p99 1% of the time, at least one of three is slow 1 − 0.99³ ≈ 3% of the time; with ten calls, 9.6%.
+
+### Common mistakes
+
+- **A distributed monolith:** services that share a database or must deploy together. You pay for the network and get no independence.
+- **Chatty calls:** one remote call per item in a loop is an N+1 query over the network. Add batch endpoints.
+- **Timeouts that ignore the caller:** every hop waits 30 s, so one slow leaf holds threads at every layer. Propagate a deadline (gRPC does) and stop work once it has passed.
+
+<Callout kind="production" title="Move data ownership in steps">
+
+Never let the monolith and the new service write the same table. The service first reads through the monolith's API, then takes over writes, then the monolith reads through the service. Move one endpoint at a time behind the gateway (the "strangler fig") so you can switch back.
+
+</Callout>
+
+<UseWhen>Monolith first; microservices for large organisations with clear domain boundaries.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Say why you are splitting a service; "because microservices are modern" is not a reason.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Service Discovery
+
+<Lead>Instances come and go with changing IP addresses. Service discovery keeps a live registry so callers can find healthy instances by name.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["o","Order service",120,190,"svc"],["reg","Registry (DNS, Consul, k8s)",400,60,"db"],["p1","Payment 10.0.1.5",650,150,"svc"],["p2","Payment 10.0.2.9",650,290,"svc"]],"scenarios":[{"name":"Lookup","steps":[["p1","reg","register + heartbeat","Instances register on startup and send heartbeats.","async"],["p2","reg","register + heartbeat","","async"],["o","reg","where is payments?","Client-side discovery: ask the registry."],["reg","o","[10.0.1.5, 10.0.2.9]","Only healthy instances are returned."],["o","p2","call","Pick one (round robin). In Kubernetes, a Service name does this for you.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Client-side discovery: callers query the registry and balance themselves.
+- Server-side discovery: callers hit a load balancer that knows the instances.
+- Kubernetes Services provide stable DNS names over changing pods.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Dynamic scaling without config changes.</Pro>
+  <Con>The registry must be highly available.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Discovery means registering instances, checking health, answering lookups and keeping cached answers fresh. In Kubernetes:
+
+1. A **Service** gets a stable virtual IP (the ClusterIP) and a DNS name: `payments.shop.svc.cluster.local` is service, namespace, `svc`, cluster domain.
+2. The **EndpointSlice controller** lists the IPs of pods matching the Service's selector (up to 100 per slice by default). A pod is `ready` only while its readiness probe passes and it is not terminating.
+3. **kube-proxy** on each node turns EndpointSlices into kernel rules (iptables, IPVS or nftables). A new connection to the ClusterIP is rewritten (DNAT) to a randomly chosen ready pod; connection tracking keeps the rest of that connection there.
+4. A **headless Service** (`clusterIP: None`) has no virtual IP: DNS returns every ready pod's IP and the client balances per request, as gRPC clients do.
+
+```sequence title="Calling payments from inside the cluster"
+O: Orders pod [service]
+K: Node kernel [server] (netfilter)
+D: CoreDNS [dns]
+P: Payments pod [service]
+O -> D: A? payments.shop.svc.cluster.local
+D --> O: 10.96.41.7 (ClusterIP)
+O -> K: SYN 10.96.41.7:80
+note over K: DNAT, random ready pod
+K -> P: SYN 10.244.2.17:8080
+P --> O: SYN-ACK, then HTTP {ok}
+```
+
+### Worked example: four clients, six pods
+
+Four orders pods each keep one HTTP/2 (gRPC) connection to the payments ClusterIP for hours. Six payments pods are ready, and each connection lands on one at random.
+
+- A given pod gets none of the four connections with probability (5/6)⁴ ≈ 0.48.
+- So on average 6 × 0.48 ≈ 2.9 pods sit idle while the rest take all the load.
+- Scale to 12 pods and the new six get nothing from these clients until they reconnect.
+
+Fixes: a headless Service with the client's `round_robin` policy, a mesh proxy, or a server-side maximum connection age (gRPC's `MaxConnectionAge`) so clients reconnect regularly.
+
+### Common mistakes
+
+- **A liveness probe that checks the database:** one database blip and Kubernetes restarts every pod. Liveness checks the process; readiness decides who gets traffic.
+- **No graceful shutdown:** a deleted pod gets SIGTERM while some nodes still route to it. Keep serving a few seconds (a `preStop` sleep), then drain.
+- **Resolving once at startup:** some clients cache a DNS answer forever. Honour the TTL.
+
+<Callout kind="production" title="kube-proxy balances connections, not requests">
+
+Keep-alive pools, gRPC channels and database drivers hold connections for hours, so load follows connections, not requests. If one pod is hot while others idle, check connection lifetimes first.
+
+</Callout>
+
+<UseWhen>Any environment where instances are created and destroyed automatically.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+In Kubernetes, mention Services and DNS rather than a separate registry.
+
+</Callout>
+
+<Related>[Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Sidecars and Service Mesh
+
+<Lead>A service mesh puts a proxy next to every service instance. The proxies handle mTLS, retries, timeouts, metrics and traffic shifting, so application code does not have to.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["a","Service A",130,110,"svc"],["pa","Sidecar proxy A",130,290,"lb"],["pb","Sidecar proxy B",620,290,"lb"],["b","Service B",620,110,"svc"],["cp","Control plane",380,60,"svc"]],"scenarios":[{"name":"Call through the mesh","steps":[["cp","pa","config, certs","The control plane pushes routing rules and certificates to every proxy.","async"],["cp","pb","config, certs","","async"],["a","pa","plain HTTP to B","Service A just calls localhost."],["pa","pb","mTLS, retries, timeout","Proxies encrypt, authenticate and apply policies, and record metrics."],["pb","b","request",""],["b","pb","response",""],["pb","pa","mTLS",""],["pa","a","response","The app code contains none of this logic.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Data plane: the proxies (Envoy in Istio; Linkerd uses its own Rust proxy). Control plane: pushes configuration and certificates to them (istiod, Linkerd's control plane).
+- Features: mTLS, traffic splitting, retries, circuit breaking, telemetry.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Uniform security and reliability across languages.</Pro>
+  <Con>Resource overhead, latency per hop, operational complexity.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Using Istio's sidecar mode as the example:
+
+1. **Interception.** An init container (or the Istio CNI plugin) adds iptables rules in the pod: outbound TCP goes to Envoy on port 15001, inbound to 15006. The app still dials `payments:8080`.
+2. **Configuration over xDS.** Envoy keeps a gRPC stream open to istiod, which pushes listeners, routes, clusters and endpoints (LDS, RDS, CDS, EDS) as they change, with no restart.
+3. **Identity.** The Istio agent in the pod gets a certificate for the pod's service account from the mesh CA and hands it to Envoy over SDS. The identity is a SPIFFE ID such as `spiffe://cluster.local/ns/shop/sa/orders`; in Kubernetes the certificate lasts 24 hours by default and rotates automatically.
+4. **Per-request policy.** The proxy parses HTTP and gRPC, so it balances each request, applies timeouts and retries, and emits the same metrics for every language.
+
+```sequence title="One call through two sidecars"
+A: Orders [service]
+EA: Envoy [lb] (orders pod)
+EB: Envoy [lb] (payments pod)
+B: Payments [service]
+A -> EA: GET /charge (plain)
+note over EA: caught on :15001
+EA => EB: mTLS, 10.244.2.17:8080
+    cert: spiffe://…/sa/orders
+note over EB: caught on :15006
+EB -> B: GET /charge
+B --> EB: 200 OK
+EB --> EA: 200 OK
+EA --> A: 200 OK {ok}
+```
+
+Istio's ambient mode drops the per-pod proxy for a per-node `ztunnel` (mTLS) plus optional waypoint proxies (HTTP).
+
+### Worked example: a canary with a timeout budget
+
+Send 10% of traffic to version 2, cap the call at 2 seconds, and retry only failures where the app never saw the request. A DestinationRule defines the subsets.
+
+```wire label="virtualservice-payments.yaml" title="A 90/10 canary with an overall timeout and bounded retries"
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: payments
+spec:
+  hosts: [payments]  # Calls addressed to this service
+  http:
+  - timeout: 2s  # The whole call, retries included
+    retries:
+      attempts: 2  # Up to 2 retries after the first try
+      perTryTimeout: 600ms  # ^
+      retryOn: connect-failure,refused-stream  # The app never saw the request
+    route:
+    - destination: {host: payments, subset: v1}
+      weight: 90
+    - destination: {host: payments, subset: v2}
+      weight: 10  # The canary
+```
+
+Worst case: 3 tries × 600 ms = 1.8 s plus short back-offs, inside the 2 s budget. Without `timeout` there is no overall cap: Istio leaves it off by default.
+
+### Common mistakes
+
+- **Stacked retries:** 3 app attempts × 3 proxy tries (Istio retries twice by default) = 9 requests to a sick pod. Retry in one layer.
+- **mTLS as authorisation:** a certificate proves who is calling, not that they may. Without an AuthorizationPolicy, any workload in the mesh can call any other.
+- **Start and stop order:** an app that starts before its proxy fails its first calls; a proxy that never exits keeps a Job from completing. Native sidecars (init containers with `restartPolicy: Always`, stable since Kubernetes 1.33) start first and stop last.
+
+<Callout kind="production" title="Read the defaults before you rely on them">
+
+Istio documents three defaults: HTTP requests are retried twice, the HTTP request timeout is disabled, and mesh-wide peer authentication is PERMISSIVE (plain text is still accepted). All three suit adoption, not a hardened mesh. Set timeouts, retries and STRICT mTLS explicitly.
+
+</Callout>
+
+<UseWhen>Large microservice estates with many languages and strict security needs.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+For small systems, libraries or the platform’s built-ins are simpler than a mesh.
+
+</Callout>
+
+<Related>[Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Serverless and Event-Driven Compute
+
+<Lead>With serverless functions you deploy code, not servers. The platform runs instances per event and bills per execution, which suits spiky and event-driven work.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u","User upload",100,190,"client"],["s3","Object storage",340,190,"db"],["f","Function: resize",580,90,"svc"],["f2","Function: scan",580,300,"svc"],["out","Thumbnails bucket",760,190,"db"]],"scenarios":[{"name":"Event pipeline","steps":[["u","s3","PUT photo.jpg","A file lands in a bucket."],["s3","f","ObjectCreated event","The event triggers functions; the platform starts instances on demand (cold start).","async"],["s3","f2","ObjectCreated event","Many functions can react to the same event in parallel.","async"],["f","out","write thumbnail","Each invocation is short-lived and stateless.","ok"],["!","f","reset","When idle, instances disappear and cost drops to zero."]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Pay per execution; scale to zero.
+- Limits: execution time, memory, cold starts, statelessness.
+- Pair with managed queues, storage and serverless databases.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>No server management; great for irregular workloads.</Pro>
+  <Con>Cold starts, vendor lock-in, harder local testing, limited long-running work.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Using AWS Lambda's standard functions as the example:
+
+1. **One request per execution environment.** An environment handles one request at a time, then the next. So concurrency = requests per second × average duration.
+2. **Init, then invoke.** A new environment runs your code outside the handler (imports, clients, pools) once, in an Init phase capped at 10 s. The handler then runs within the function timeout (3 s by default). Between requests the environment is frozen and reused until the platform retires it.
+3. **Scaling has a speed limit.** Each function adds at most 1,000 environments every 10 seconds, up to the account limit (1,000 per Region by default, shared by all functions). Beyond that, requests get a 429.
+4. **Events arrive at least once.** Asynchronous sources (S3 notifications) are queued and retried twice by default; poll sources (SQS, Kinesis) are read in batches by an event source mapping. Either way, handlers must be idempotent.
+
+```state title="One execution environment, from creation to shutdown"
+s: start [start]
+init: Init, up to 10 s {warn}
+busy: Invoke: handler runs {accent}
+frozen: Frozen, warm {ok}
+gone: Shutdown {muted}
+s -> init: no idle environment
+init -> busy {main}
+busy -> frozen: handler returns
+frozen -> busy: next request
+busy -> init: crash or timeout
+frozen -> gone: idle, or retired
+```
+
+### Worked example: sizing a queue consumer
+
+A function handles SQS order messages in 250 ms each.
+
+- **Load:** 600 messages/s × 0.25 s = **150** concurrent environments. A spike to 4,000/s needs 1,000, the whole default account limit, throttling every other function. A **reserved concurrency** of 300 caps this one and protects the rest.
+- **The database:** 300 environments with a pool of 5 each want 1,500 connections; PostgreSQL's default `max_connections` is 100. Open one connection per environment during Init, behind a pooler (RDS Proxy, PgBouncer).
+- **Timeouts:** a 30 s function timeout calls for a visibility timeout of at least 180 s (AWS recommends 6×), or messages are redelivered mid-processing.
+
+The handler reports only failed messages (with `ReportBatchItemFailures` enabled), so one bad message does not send the other nine in its batch back to the queue:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="handler.mjs (npm: pg)"
+import pg from 'pg';
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 1 }); // Init phase
+
+export const handler = async (event) => {
+  const batchItemFailures = [];
+  for (const r of event.Records) {
+    try {
+      const { orderId } = JSON.parse(r.body);
+      await pool.query('INSERT INTO shipped (order_id) VALUES ($1) ON CONFLICT DO NOTHING', [orderId]);
+    } catch {
+      batchItemFailures.push({ itemIdentifier: r.messageId });
+    }
+  }
+  return { batchItemFailures }; // only these go back to the queue
+};
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="handler.py (pip: psycopg[binary])"
+import json, os
+import psycopg
+
+conn = psycopg.connect(os.environ["DATABASE_URL"], autocommit=True)  # Init phase
+
+def handler(event, context):
+    failures = []
+    for r in event["Records"]:
+        try:
+            order_id = json.loads(r["body"])["orderId"]
+            conn.execute("INSERT INTO shipped (order_id) VALUES (%s) ON CONFLICT DO NOTHING", (order_id,))
+        except (ValueError, KeyError, psycopg.Error):
+            failures.append({"itemIdentifier": r["messageId"]})
+    return {"batchItemFailures": failures}  # only these go back to the queue
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go, excerpt (aws-lambda-go, pgx v5)"
+var conn *pgx.Conn // opened in main(), during the Init phase
+
+func handler(ctx context.Context, ev events.SQSEvent) (events.SQSEventResponse, error) {
+	var resp events.SQSEventResponse
+	for _, r := range ev.Records {
+		var msg struct{ OrderID string `json:"orderId"` }
+		err := json.Unmarshal([]byte(r.Body), &msg)
+		if err == nil {
+			_, err = conn.Exec(ctx, "INSERT INTO shipped (order_id) VALUES ($1) ON CONFLICT DO NOTHING", msg.OrderID)
+		}
+		if err != nil {
+			resp.BatchItemFailures = append(resp.BatchItemFailures, events.SQSBatchItemFailure{ItemIdentifier: r.MessageId})
+		}
+	}
+	return resp, nil // only the failed messages go back to the queue
+}
+```
+
+</Tab>
+</Tabs>
+
+### Common mistakes
+
+- **Connecting inside the handler:** every request pays for a handshake and a login, and the database runs out of connections.
+- **A trigger that triggers itself:** writing thumbnails into the bucket that invokes the function makes it call itself forever. Write to another bucket or prefix.
+- **Raising only the function timeout:** Lambda checks it against the visibility timeout when the mapping is created, not later. Messages then reappear mid-processing and run twice.
+
+<Callout kind="production" title="Concurrency is one pool per account">
+
+One runaway function (a retry loop, a flood of events) can use the whole account's concurrency and throttle unrelated ones, including your API. Reserve concurrency for critical functions and cap the ones that write to fragile downstreams; the cap also bounds their database connections.
+
+</Callout>
+
+<UseWhen>Event processing, glue code, spiky APIs, scheduled jobs.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Avoid opening a new database connection per invocation; use a pooler or a serverless driver.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="Six payments pods sit behind a ClusterIP. Four client pods each keep one long-lived gRPC connection to it. You scale payments to 12 pods. What happens?" options={["Traffic spreads evenly over all 12 pods within seconds", "The 6 new pods get no traffic from these clients until they reconnect", "kube-proxy moves existing connections onto the new pods", "CoreDNS returns the new pod IPs and the clients rebalance"]} answer={1}>
+
+kube-proxy picks a pod when a connection opens and connection tracking keeps it there, so new pods only get new connections. Balance per request, or cap connection age.
+
+</MCQ>
+
+<MCQ q="A Lambda function averages 200 ms per request at 3,000 requests per second. How many execution environments are busy at once?" options={["15", "600", "3,000", "15,000"]} answer={1}>
+
+Concurrency = 3,000 × 0.2 = 600, since each standard environment handles one request at a time. That is 60% of the default account limit.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="A request needs 5 services in series, each 99.9% available. What is its best-case availability?">
+
+All five must succeed: 0.999⁵ ≈ 99.5%, about 216 minutes of failure a month instead of 43.
+
+</Question>
+
+<Question q="How does a request to payments.shop.svc.cluster.local reach a pod?">
+
+CoreDNS returns the ClusterIP; kube-proxy's kernel rules rewrite the connection to a random ready pod from the EndpointSlices, and connection tracking keeps it there.
+
+</Question>
+
+<Question q="Why should a liveness probe not check the database?">
+
+A failed liveness probe restarts the container, so a database blip would restart every pod at once and turn a short blip into an outage.
+
+</Question>
+
+<Question q="Your app makes up to 3 attempts per call, and Istio retries twice by default. How many requests can one failing call send?">
+
+Each app attempt becomes up to 3 proxy tries: 3 × 3 = 9. Retry in one layer only.
+
+</Question>
+
+<Question q="Why should the SQS visibility timeout be well above the function timeout?">
+
+If processing (including retries after throttling) outlasts the visibility timeout, the message reappears and runs twice. AWS recommends six times the function timeout.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Start with a modular monolith. Calls in series multiply: availability falls as 0.999ⁿ, and fan-out makes slow tails common.
+- Kubernetes discovery is DNS to a ClusterIP, then kernel rules to a ready pod: per connection, not per request.
+- A mesh proxy intercepts with iptables, gets config over xDS and certificates over SDS, and balances per request.
+- Check mesh defaults (PERMISSIVE mTLS, two retries, no HTTP timeout) and retry in one layer only.
+- Serverless concurrency = requests per second × duration. Reserve and cap it, and open one connection per environment.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [Martin Fowler: MonolithFirst](https://martinfowler.com/bliki/MonolithFirst.html): why microservice systems usually start as monoliths.
+- [Dean and Barroso: The Tail at Scale](https://research.google/pubs/the-tail-at-scale/): why fan-out makes rare slow responses common.
+- [Kubernetes: Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/): how kube-proxy programs iptables, IPVS and nftables.
+- [Envoy: xDS protocol](https://www.envoyproxy.io/docs/envoy/latest/api-docs/xds_protocol): how a control plane streams configuration to proxies.
+- [Istio: Traffic management](https://istio.io/latest/docs/concepts/traffic-management/): routing, retries, timeouts and their defaults.
+- [AWS Lambda: understanding function scaling](https://docs.aws.amazon.com/lambda/latest/dg/lambda-concurrency.html): the concurrency formula, reserved and provisioned concurrency.
+
+</Reading>

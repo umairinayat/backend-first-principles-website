@@ -1,0 +1,176 @@
+---
+title: "Production Readiness"
+kind: module
+module: production-readiness
+summary: "Errors, configuration, observability and shutdown"
+---
+
+## Overview
+
+Code that works on your laptop is the beginning. This module is about the qualities that let code survive production: errors that are classified and handled deliberately, configuration that is validated before the app starts, telemetry that tells you what happened, and shutdowns that never drop a request.
+
+## How the chapters fit together
+
+The four chapters follow the life of one server process, from the moment it starts to the moment it exits. Each stage of that life is governed by one chapter.
+
+```state title="The life of a server process, and the chapter behind each stage"
+direction down
+start: start [start]
+cfg: Loading config (Ch 17: validate or refuse)
+dead: Exit 1 (never serves bad config) {err}
+serve: Serving (Ch 18: logs, metrics, traces) {ok}
+fail: Handling a failure (Ch 16: retry, break, degrade) {warn}
+drain: Draining (Ch 19: finish in-flight work, exit 0)
+end: end [end]
+start -> cfg {main}
+cfg -> dead: invalid
+cfg -> serve: valid {main}
+serve -> fail: dependency fails
+fail -> serve: recovered
+serve -> drain: SIGTERM {main}
+drain -> end {main}
+```
+
+[Production-Grade Configuration Management](/backend/configuration/) decides whether the process may start at all: it loads defaults, files and environment variables into one typed structure, and refuses to boot if anything required is missing or malformed. While the process serves, [Logging, Monitoring and Observability](/backend/observability/) records what it does, so you can see a problem before users report it, and [Error Handling and Fault-Tolerant Systems](/backend/error-handling/) decides what happens when something fails: retry, open a circuit breaker, serve a degraded answer, or return a clean error and log it once. Finally, [Graceful Shutdown](/backend/graceful-shutdown/) handles the end of the process’s life, which in production happens on every deploy: stop taking new work, finish what is in flight, release resources, and exit before the platform loses patience.
+
+## What you will be able to do
+
+<Outcomes>
+
+- Classify errors (operational vs programmer, retryable vs not) and map them to responses.
+- Apply timeouts, retries with backoff and jitter, and circuit breakers.
+- Load configuration from layered sources into a validated, typed structure; keep secrets out of code.
+- Emit structured logs, RED/USE metrics and distributed traces correlated by IDs.
+- Implement graceful shutdown for web servers and workers within a grace period.
+
+</Outcomes>
+
+## Key concepts
+
+<Definitions>
+  <Term name="Fail fast">Detect invalid state (like bad config) at startup, not mid-request.</Term>
+  <Term name="Circuit breaker">Stops calling a failing dependency for a while to let it recover.</Term>
+  <Term name="Structured logging">Logs as key-value JSON, searchable and machine-readable.</Term>
+  <Term name="RED metrics">Rate, errors and duration for every service.</Term>
+  <Term name="Trace and span">A request’s journey and each timed step within it.</Term>
+  <Term name="SIGTERM">The catchable “please stop” signal sent by Kubernetes, Docker and systemd. If the process is still running when the grace period ends (30 seconds by default on Kubernetes, 10 for `docker stop`), it gets SIGKILL, which cannot be caught.</Term>
+</Definitions>
+
+## Cheat sheet
+
+| Signal | What it tells you |
+| --- | --- |
+| Logs | What happened to one request, in detail |
+| Metrics | How much and how often, over time; drives alerts |
+| Traces | Where time went across services |
+| p99 latency | The time 99% of requests beat; the slowest 1% take longer |
+| Error rate | Share of requests failing; the core of most SLOs |
+| Readiness probe failing | Stop sending this instance traffic (it is not restarted) |
+| Liveness probe failing | The process is stuck; restart it |
+
+## Hands-on project: Make your bookstore production-ready
+
+Harden the Module 3 project.
+
+### Project architecture
+
+```arch title="The hardened bookstore you will build"
+direction down
+lb: Load balancer [lb] (sends traffic to ready instances)
+prom: Prometheus [monitor] (scrapes /metrics)
+group app "Bookstore API process" [server] {
+  cfg: Typed config [lock] (validated at boot)
+  h: Handlers [code] (one error middleware)
+  cb: Timeouts, retries, breaker [firewall] (around every call out)
+}
+mail: Email provider [email]
+pay: Payment stub [payment]
+otel: OTel Collector [monitor] (traces to Jaeger or Tempo)
+graf: Grafana [monitor] (RED dashboard)
+lb -> h {main}
+prom -> h
+prom -> graf
+h -> cb {main}
+cb -> mail, pay
+h ~> otel
+```
+
+### Steps
+
+<ProjectSteps id="backend-m4">
+  <Step>Define a typed config struct loaded from defaults, a file and environment variables; refuse to start if required values are missing.</Step>
+  <Step>Introduce an AppError type with codes and HTTP statuses; one error-handling middleware turns errors into responses and logs them once.</Step>
+  <Step>Wrap outbound calls (email provider, payment stub) with timeouts, retries with jitter and a circuit breaker. Retry the payment call only with an idempotency key.</Step>
+  <Step>Emit JSON logs with request IDs; expose Prometheus metrics; add OpenTelemetry tracing for HTTP, database and Redis.</Step>
+  <Step>Build a Grafana dashboard with request rate, error rate and p50/p95/p99 latency per route.</Step>
+  <Step>Implement graceful shutdown: on SIGTERM fail readiness, keep serving for a few seconds while the load balancer stops sending traffic, then stop accepting, finish in-flight requests and jobs, close pools, and exit within 25 seconds.</Step>
+  <Step>Send SIGTERM (`kill -TERM`, not `kill -9`) during a load test (`hey` or `k6`) and confirm no request fails.</Step>
+</ProjectSteps>
+
+### Definition of done
+
+- Starting with `DATABASE_URL` unset exits with a non-zero code within a second, names the missing variable, and never opens the port.
+- `curl -i http://localhost:8080/books/999999` returns 404 with your JSON error envelope; a deliberately thrown bug returns 500 with a generic message, and produces exactly one log line containing the stack trace and the request ID.
+- Every log line is one JSON object with at least `level`, `time`, `msg` and `request_id`, and no line contains a password, token or full card number.
+- With the email stub returning 503, the breaker opens after your failure threshold; while it is open, calls fail in milliseconds without touching the network; after the cool-down, one trial call is let through.
+- `curl -s http://localhost:8080/metrics` shows a request-duration histogram labelled by route template (`/books/:id`, not `/books/42`), method and status code.
+- One `POST /orders` appears in Jaeger or Tempo as a single trace with spans for the handler, each SQL query and the Redis call, and its trace ID appears in that request’s log lines.
+- Right after `kill -TERM`, `/readyz` returns 503 while `/livez` still returns 200; the process exits with code 0 in under 25 seconds.
+- `k6` running at a steady rate through a SIGTERM reports 0 failed requests.
+
+## Practice exercises
+
+1. Write a retry policy for an idempotent GET and explain why you would not reuse it for a payment POST.
+2. List every configuration value your project needs and mark which are secrets.
+3. Design three alerts that would page a human, and three dashboards that would not.
+4. Explain the difference between readiness and liveness for a graceful shutdown.
+
+## Interview questions
+
+<QA q="Why add jitter to retries?">
+
+Exponential backoff spaces out one client’s retries, but clients that failed at the same moment still retry at the same moments, creating synchronised load spikes (a thundering herd) against a service that is trying to recover. Jitter randomises each delay (for example, a random value between zero and the current backoff) so the retries spread out.
+
+</QA>
+
+<QA q="Logs, metrics or traces first?">
+
+Structured logs with request IDs give the most value early; metrics for alerting and dashboards next; traces when requests cross several services.
+
+</QA>
+
+<QA q="What should happen on SIGTERM?">
+
+Fail the readiness check so the load balancer stops sending new requests, keep serving briefly while it notices, then stop accepting new connections, finish in-flight requests and jobs, close database pools and other resources, flush telemetry, and exit with code 0 before the grace period ends and SIGKILL arrives.
+
+</QA>
+
+<QA q="Which errors should a client retry?">
+
+Transient ones: timeouts, dropped connections, 502, 503 and 504, and 429 after waiting as long as `Retry-After` says. Not 400, 401, 403, 404, 409 or 422, which will fail the same way again. Retry a non-idempotent operation such as a payment only if it carries an idempotency key. Cap both the attempts and the total time, and retry at one layer only: three layers that each make three attempts turn one failing call at the bottom into 27.
+
+</QA>
+
+<QA q="What are RED and USE?">
+
+Two checklists for what to measure. RED (rate, errors, duration) describes request-driven services from the caller’s side: how many requests, how many fail, how long they take. USE (utilization, saturation, errors) describes resources such as CPUs, disks, memory and connection pools: how busy they are, how much work is queued waiting for them, and how often they fail. RED tells you users are suffering; USE often tells you why.
+
+</QA>
+
+<QA q="Where should secrets live?">
+
+Not in the code, the repository or the container image. Inject them at runtime from a secret manager (Vault, AWS Secrets Manager, GCP Secret Manager) or the platform’s secret store, as environment variables or mounted files, validate that they are present at startup, never log them, and rotate them. Anyone who can read your image or your Git history should learn nothing they can use.
+
+</QA>
+
+## Further reading
+
+<Reading>
+
+- [OpenTelemetry documentation](https://opentelemetry.io/docs/) — opentelemetry.io
+- [Prometheus: metric and label naming](https://prometheus.io/docs/practices/naming/) — prometheus.io
+- [Google SRE book: Monitoring distributed systems](https://sre.google/sre-book/monitoring-distributed-systems/) — sre.google
+- [Kubernetes: Pod lifecycle and termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) — kubernetes.io
+- [The Twelve-Factor App: Config](https://12factor.net/config) — 12factor.net
+
+</Reading>

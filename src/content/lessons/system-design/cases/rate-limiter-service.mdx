@@ -1,0 +1,455 @@
+---
+title: "Distributed Rate Limiter"
+kind: case
+number: 5
+level: easy
+module: cases-easy
+summary: "Limit how many requests each client can make across a fleet of servers: token bucket and sliding windows compared, an atomic Redis script, 429 with Retry-After, rules without deploys, and what to do when the limiter itself fails."
+---
+
+A rate limiter protects a service from its own clients: a buggy retry loop, a scraper, a credential-stuffing botnet, or one big customer who would otherwise starve everyone else. On one server it is a counter in memory. The interesting problem starts with a fleet: 200 gateway instances each see a slice of a client's traffic, so the count has to live somewhere shared, be updated atomically, and add almost nothing to every request. And because the limiter sits in front of everything, its own failure mode matters as much as its accuracy.
+
+<Outcomes>
+
+- Compare fixed window, sliding log, sliding window counter and token bucket, and pick one for a given rule.
+- Implement a token bucket and make it atomic across servers with a single Redis script.
+- Size the counter store and its throughput from the request rate.
+- Return `429` with `Retry-After` and rate-limit headers that clients can act on.
+- Decide per rule whether the limiter fails open or closed, and handle hot keys and multiple regions.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Limit requests per API key, user or IP address, per rule (for example 100 per minute, bursts allowed).
+- Different rules for different plans, endpoints and methods.
+- Rejected requests get `429 Too Many Requests` with `Retry-After`.
+- Rules change without a deploy.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Adds well under 1 ms to each request.
+- Consistent across the whole fleet: a client cannot multiply its limit by hitting many servers.
+- The limiter failing must not take the API down with it.
+- Scales with traffic: about **1 million requests per second**.
+
+</div>
+</Columns>
+
+Out of scope: billing quotas measured over months (a metering system, not a limiter), and DDoS protection at the network layer, which belongs to the edge provider before requests ever reach us.
+
+## 2. Estimates
+
+Assumptions: **1 million requests per second** across the fleet and **10 million distinct clients** active in any few minutes.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Checks      1 check per request                       = 1 M Redis script calls /s
+Memory      10 M buckets × ~100 B (key, two fields,   ≈ 1 GB
+            hash overhead)
+Shards      assume ~100,000 script calls /s per Redis primary
+            1 M ÷ 100,000                              = 10 primaries; ×2 headroom = 20
+Latency     one round trip inside a zone, assume 0.2–0.5 ms, plus ~10 µs of script time
+Rules       hundreds of rules, a few KB in total       → cached in every gateway
+```
+
+Two conclusions:
+
+1. **Memory is trivial; operations are not.** 1 GB fits on one node, but one round trip per request needs a sharded cluster. The key (one bucket per client per rule) is a natural shard key, and each check touches exactly one key, so Redis Cluster spreads the load with no cross-shard work.
+2. **Rules must never cost a network call.** They are read on every request, so every gateway keeps them in memory and receives changes by push or periodic poll.
+
+## 3. API
+
+The limiter has no public endpoint of its own: it runs inside the gateway as middleware, and clients see it only through headers. An allowed request carries the client's budget:
+
+```wire http label="GET /v1/orders/ord_9 → 200" dir="gateway → client" title="Allowed: the budget travels with every response"
+HTTP/1.1 200 OK  # The request went through
+X-RateLimit-Limit: 100  # Bucket size for the matching rule
+X-RateLimit-Remaining: 41  # Tokens left after this request
+X-RateLimit-Reset: 36  # Here: seconds until the bucket is full (GitHub's API uses a Unix time; document yours)
+Content-Type: application/json  # How to read the body
+Content-Length: 30  # ^
+  # Empty line: headers end
+{"id":"ord_9","status":"paid"}  # Exactly 30 bytes
+```
+
+```wire http label="GET /v1/orders/ord_9 → 429" dir="gateway → client" title="Throttled: rejected at the edge, the backend never sees it"
+HTTP/1.1 429 Too Many Requests  # RFC 6585
+Retry-After: 3  # Seconds until one token is back (RFC 9110)
+X-RateLimit-Limit: 100  # Same headers, so clients can pace themselves
+X-RateLimit-Remaining: 0  # ^
+Content-Type: application/json  # How to read the body
+Content-Length: 64  # ^
+  # Empty line: headers end
+{"error":"rate_limited","limit":"100 per minute","retryAfter":3}  # Exactly 64 bytes
+```
+
+Rules are managed through a small admin API, stored with a version, and pushed to every gateway:
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| Any API call | Checked against every matching rule | the API's own status | `429` with `Retry-After` |
+| `GET /admin/v1/rules` | List rules and the current version | `200` | `403` |
+| `PUT /admin/v1/rules/{name}` | Create or replace a rule | `200` | `400` invalid rule, `409` stale version |
+| `DELETE /admin/v1/rules/{name}` | Remove a rule | `204` | `404` |
+| `POST /v1/check` | Check-and-take for services that cannot embed the library | `200` with `allowed` | `400` unknown rule |
+
+## 4. Data model
+
+Two kinds of state with opposite profiles. Rules are tiny, read constantly and changed rarely. Buckets are numerous, written on every request and disposable.
+
+```yaml title="rules.yaml (stored versioned, pushed to gateways)"
+version: 412
+rules:
+  - name: free-tier
+    match: { plan: free }
+    key: api_key              # one bucket per API key
+    capacity: 100             # largest burst
+    refillPerSecond: 1.667    # about 100 per minute
+  - name: login-by-ip
+    match: { method: POST, path: /v1/login }
+    key: ip                   # IPv6: the /64 prefix, since one customer usually controls a whole /64
+    capacity: 10
+    refillPerSecond: 0.1      # 6 per minute
+    onLimiterDown: closed     # better to refuse logins than allow unlimited guessing
+```
+
+```text title="Redis: one hash per (rule, client)"
+rl:free-tier:k_42      HASH  tokens = 41.37   ts = 1765532467312 (ms, Redis server clock)
+                       PEXPIRE 60000: an idle bucket refills completely in 60 s, then disappears
+rl:login-by-ip:203.0.113.7   HASH  tokens = 9   ts = …
+```
+
+The expiry is the time a bucket needs to refill completely. After that, a missing key and a full bucket mean the same thing, so idle clients cost no memory.
+
+## 5. Architecture
+
+```arch title="Rate limiting inside the gateway, with buckets in Redis Cluster"
+direction down
+client: Clients [browser]
+gw: API gateway × N [gateway] (limiter library, rules in memory)
+redis: Redis Cluster [cache] (buckets, sharded by key)
+cfg: Rules store [db] (versioned)
+api: API servers × N [server]
+client -> gw {main}
+gw -> redis: EVALSHA take {main}
+gw -> api: if allowed
+cfg ~> gw: push rules
+```
+
+Rejected requests stop at the gateway, which is the point: the backend never spends a database connection on traffic that will be refused.
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",70,180,"client"],["gw","API gateway + limiter",280,180,"lb"],["r","Redis cluster",500,70,"cache"],["cfg","Rules config",500,300,"db"],["api","API servers",700,180,"svc"]],"scenarios":[{"name":"Allowed","steps":[["gw","cfg","load rules (cached)","Rules are pulled periodically, not per request.","async"],["c","gw","GET /orders",""],["gw","r","Lua: refill + take token","A Lua script makes read-modify-write atomic, avoiding races between servers."],["r","gw","ok, 42 left","","ok"],["gw","api","forward",""],["api","c","200 + rate headers","","ok"]]},{"name":"Throttled","steps":[["c","gw","GET /orders (burst)",""],["gw","r","take token",""],["r","gw","0 tokens","Bucket empty.","err"],["gw","c","429 Retry-After: 3","Rejected at the edge; backend never sees it.","err"]]},{"name":"Redis down","steps":[["c","gw","request",""],["gw","r","take token",""],["!","r","down","Limiter store unavailable."],["gw","api","forward (fail open)","Allowing traffic beats an outage; a local in-memory limiter can provide a rough cap meanwhile."],["api","c","200","","ok"]]}]}} />
+
+### One check, step by step
+
+```sequence title="Allowed or throttled: one atomic script call decides"
+C: Client [browser]
+G: Gateway [gateway]
+R: Redis [cache]
+A: API [server]
+C -> G: GET /v1/orders/ord_9
+note over G: rule free-tier, key k_42
+G -> R: EVALSHA take (1 key)
+alt tokens left
+R --> G: allowed, 41 left {ok}
+G -> A: forward
+A --> G: 200
+G --> C: 200 + budget headers {ok}
+else bucket empty
+R --> G: denied, retry in 3 s {err}
+G --> C: 429, Retry-After: 3 {err}
+end
+```
+
+## 6. The algorithm
+
+Four algorithms are in common use. They differ in memory, accuracy at window edges, and whether they allow bursts.
+
+| Algorithm | State per client | Bursts | Weakness |
+| --- | --- | --- | --- |
+| Fixed window counter (`INCR` + `EXPIRE`) | 1 integer | Up to 2× the limit across a window boundary | 100 at 0:59 and 100 at 1:00 is 200 in two seconds |
+| Sliding window log | 1 timestamp per request | None | Memory grows with the limit: 10,000 per hour means 10,000 timestamps |
+| Sliding window counter | 2 integers | Approximate | Assumes requests in the previous window were evenly spread |
+| Token bucket | 2 numbers | Up to the bucket size, by design | Two parameters to explain instead of one |
+
+The **sliding window counter** is a good approximation for "N per window": keep this window's count and the previous one's, and weight the previous count by how much of it still overlaps the sliding window. With a limit of 100 per minute, 84 requests last minute and 36 so far, 15 seconds into this minute: `84 × 45/60 + 36 = 99`, so one more request is allowed.
+
+The **token bucket** is the most common choice for APIs because it says what product people usually mean: "on average 100 a minute, and short bursts are fine". The bucket holds up to `capacity` tokens and refills at a steady rate; each request takes one. It needs only the token count and the time of the last update, because the refill can be computed lazily from the elapsed time:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="bucket.js"
+// Token bucket. A rule allows bursts of `capacity` and refills `perSecond` tokens each second.
+// state is { tokens, ts } (ts in ms), or undefined for a client we have not seen.
+export function take(state, now, { capacity, perSecond }, cost = 1) {
+  let { tokens, ts } = state ?? { tokens: capacity, ts: now };
+  tokens = Math.min(capacity, tokens + ((now - ts) / 1000) * perSecond);   // refill for elapsed time
+  const allowed = tokens >= cost;
+  if (allowed) tokens -= cost;
+  return {
+    state: { tokens, ts: now },
+    allowed,
+    remaining: Math.floor(tokens),
+    retryAfterMs: allowed ? 0 : Math.ceil(((cost - tokens) / perSecond) * 1000),
+  };
+}
+
+// capacity 5, 1 token per second, 7 requests at t = 0:
+//   ok, ok, ok, ok, ok, 429 retry 1000 ms, 429 retry 1000 ms
+// one more at t = 2,500 ms: allowed, remaining 1 (1.5 tokens left)
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="bucket.py"
+import math
+from dataclasses import dataclass
+
+@dataclass
+class Rule:
+    capacity: float      # largest burst
+    per_second: float    # refill rate
+
+def take(state, now_ms: float, rule: Rule, cost: float = 1):
+    """state is (tokens, ts_ms) or None for a new client.
+    Returns (new_state, allowed, remaining, retry_after_ms)."""
+    tokens, ts = state if state else (rule.capacity, now_ms)
+    tokens = min(rule.capacity, tokens + (now_ms - ts) / 1000 * rule.per_second)   # refill for elapsed time
+    allowed = tokens >= cost
+    if allowed:
+        tokens -= cost
+    retry = 0 if allowed else math.ceil((cost - tokens) / rule.per_second * 1000)
+    return (tokens, now_ms), allowed, math.floor(tokens), retry
+
+# Rule(capacity=5, per_second=1), 7 calls at t = 0:
+#   ok, ok, ok, ok, ok, 429 retry 1000 ms, 429 retry 1000 ms
+# take(state, 2500, rule) → ((1.5, 2500), True, 1, 0)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="bucket.go"
+package ratelimit
+
+import (
+	"math"
+	"time"
+)
+
+// Rule allows bursts of Capacity and refills PerSecond tokens each second.
+type Rule struct {
+	Capacity  float64
+	PerSecond float64
+}
+
+type State struct {
+	Tokens float64
+	TS     time.Time
+}
+
+type Decision struct {
+	Allowed    bool
+	Remaining  int
+	RetryAfter time.Duration
+}
+
+// Take refills the bucket for the time elapsed, then tries to remove cost tokens.
+// Pass a nil state for a client we have not seen.
+func Take(s *State, now time.Time, r Rule, cost float64) (State, Decision) {
+	st := State{Tokens: r.Capacity, TS: now}
+	if s != nil {
+		st = *s
+	}
+	st.Tokens = math.Min(r.Capacity, st.Tokens+now.Sub(st.TS).Seconds()*r.PerSecond)
+	st.TS = now
+	d := Decision{Allowed: st.Tokens >= cost}
+	if d.Allowed {
+		st.Tokens -= cost
+	} else {
+		ms := math.Ceil((cost - st.Tokens) / r.PerSecond * 1000)
+		d.RetryAfter = time.Duration(ms) * time.Millisecond
+	}
+	d.Remaining = int(math.Floor(st.Tokens))
+	return st, d
+}
+```
+
+</Tab>
+</Tabs>
+
+### Making it atomic across the fleet
+
+The in-memory version is correct for one process. Across 200 gateways, the obvious port is broken: read the bucket from Redis, compute in the gateway, write it back. Two gateways can read the same 1 token at the same moment, both allow, and both write 0. Under load this race lets bursts far past the limit.
+
+The fix is to run the read-modify-write **inside Redis**, which executes a Lua script without interleaving other commands. The script is the same algorithm:
+
+```lua title="take.lua (EVALSHA with 1 key: the bucket)"
+-- ARGV: capacity, refill per second, cost
+local capacity = tonumber(ARGV[1])
+local rate     = tonumber(ARGV[2])
+local cost     = tonumber(ARGV[3])
+local t        = redis.call('TIME')                              -- Redis clock: no skew between gateways
+local now      = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local b        = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens   = tonumber(b[1]) or capacity                      -- missing bucket = full bucket
+local ts       = tonumber(b[2]) or now
+tokens = math.min(capacity, tokens + (now - ts) / 1000 * rate)
+local allowed, retry = 0, 0
+if tokens >= cost then
+  tokens = tokens - cost
+  allowed = 1
+else
+  retry = math.ceil((cost - tokens) / rate * 1000)
+end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('PEXPIRE', KEYS[1], math.ceil(capacity / rate * 1000)) -- gone once it would be full again
+return {allowed, math.floor(tokens), retry}
+```
+
+The gateway loads the script once with `SCRIPT LOAD` and then calls it by hash with `EVALSHA`, so each check is one small round trip. Reading the clock inside the script with `TIME` relies on Redis replicating a script's effects rather than re-running it, which has been the default since Redis 5. For a fixed window, `INCR` followed by `EXPIRE` on the first increment is enough, since `INCR` is itself atomic.
+
+## 7. Deep dives
+
+### Fail open or fail closed?
+
+If Redis is unreachable, the gateway must still decide. Neither answer is right for every rule, which is why it is a per-rule setting:
+
+<Compare left="Fail open (allow)" right="Fail closed (reject)">
+<div>
+
+- The API stays up when the limiter does not.
+- Right for general API quotas: a few minutes of unlimited traffic is better than an outage you caused yourself.
+- Pair it with a crude local limit in each gateway (an in-memory bucket at, say, the rule's limit divided by the number of gateways) so a flood still meets some resistance.
+
+</div>
+<div>
+
+- Protects something that must never be unlimited.
+- Right for login, password reset and SMS sending, where unlimited attempts mean account takeover or a large bill.
+- Costs availability of exactly those endpoints while the limiter is down.
+
+</div>
+</Compare>
+
+Either way, the gateway calls Redis with a tight timeout (a few milliseconds) and a circuit breaker, so a slow limiter does not become a slow API.
+
+### Hot keys
+
+One very large customer can send 50,000 requests a second with a single API key. All of them hit one bucket, on one Redis shard, which then runs hot while the others idle. Two fixes:
+
+- **Local pre-aggregation**: each gateway takes tokens from Redis in batches (say 100 at a time) and spends them locally. Redis sees 1% of the calls, and accuracy drops by at most one batch per gateway.
+- **Split the bucket**: give the customer N sub-buckets with `capacity / N` each, keyed `k_42#0` … `k_42#N-1`, and pick one at random per request. They land on different shards.
+
+### Multiple regions
+
+A single global Redis would put a cross-ocean round trip in every request. Common approaches, in order of complexity:
+
+1. **Per-region limits**: each region enforces `limit / regions`. Simple, but a client that only uses one region gets a fraction of its limit.
+2. **Local enforcement, asynchronous sync**: each region enforces the full limit locally and periodically shares its counts with the others. A client can exceed the limit briefly, by up to one sync interval of traffic per region. For quotas this is usually acceptable; for login protection, prefer the first option.
+
+### What to key on
+
+API key or user ID when the request is authenticated. IP address only when it is not, and with care: many users can share one address behind a corporate NAT or a mobile carrier, while one attacker can rotate through many. For IPv6, key on the /64 prefix rather than the full address. And apply **several rules** to sensitive endpoints: per account (stops guessing one password) and per IP (stops trying one password on many accounts).
+
+### Good clients
+
+A `429` is only useful if clients react to it. Send `Retry-After`, document the headers, and make your own SDKs back off with jitter instead of retrying immediately; otherwise a throttled client turns into a retry storm that keeps it throttled.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Redis shard down | Checks for its keys fail | Replica failover; per-rule fail open or closed; local fallback bucket |
+| Redis slow | Every request slows down | Timeout of a few ms plus a circuit breaker, then the rule's fallback |
+| Read-then-write race | Bursts far above the limit | One atomic Lua script per check |
+| Gateway clocks disagree | Buckets refill too fast or too slow | Use the Redis server clock (`TIME`) inside the script |
+| One huge customer | One shard runs hot | Local token batches, or sub-buckets spread across shards |
+| Shared IP (NAT, carrier) | Innocent users throttled together | Key on API key or user where possible; generous IP limits |
+| Bad rule pushed | Everyone throttled, or nobody | Versioned rules, validation, staged rollout, instant rollback to the previous version |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Pick an algorithm and say why: "token bucket, because the product wants an average with bursts, and it needs two numbers per client." Then go straight to the distributed problem: shared state in Redis, one key per client per rule, and the read-modify-write done atomically in a Lua script, with the Redis clock to avoid skew. Strong candidates raise failure on their own: fail open for quotas, fail closed for login, a millisecond timeout either way, and how to handle a hot key.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Two gateways run GET bucket, compute, SET bucket against Redis for the same client at the same moment, and the bucket holds 1 token. What can happen?" options={["Redis rejects the second SET", "Both requests are allowed and the bucket ends at 0: the limit is exceeded", "Both requests are rejected", "The second gateway waits for a lock automatically"]} answer={1}>
+
+Both reads return 1 token, both gateways decide to allow, and both write 0. Nothing in plain GET and SET prevents it. Running the whole read-compute-write as one Lua script (or using an atomic command such as `INCR` for fixed windows) closes the race.
+
+</MCQ>
+
+<MCQ q="Which rule should fail closed when the limiter's store is unreachable?" options={["100 requests per minute for free-tier API keys", "10 login attempts per minute per IP and per account", "1,000 search queries per hour per user", "None: rate limiters should always fail open"]} answer={1}>
+
+For ordinary quotas, letting traffic through briefly is better than an outage. For login, unlimited attempts enable credential stuffing and password guessing, so refusing logins for a few minutes is the safer failure.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Size the Redis cluster for 1 million checks per second and 10 million active clients.">
+
+Memory: 10 M buckets × about 100 bytes ≈ 1 GB, trivial. Throughput: assuming about 100,000 script calls per second per primary, 1 M checks need 10 primaries, 20 with headroom, plus replicas. Each check touches one key, so Redis Cluster spreads them with no cross-shard work.
+
+</Question>
+
+<Question q="Why can a fixed window counter allow twice the limit?">
+
+Windows reset on the clock boundary. A client can send the full limit in the last second of one window and the full limit again in the first second of the next, so 200 requests pass in two seconds under a 100-per-minute rule.
+
+</Question>
+
+<Question q="A bucket holds 0 tokens and refills 1 per second. What Retry-After do you send?">
+
+One second: the time until one token is available, `(cost − tokens) / rate`. Sending the time until the bucket is full would make clients wait longer than necessary.
+
+</Question>
+
+<Question q="Why set the bucket's TTL to capacity / rate?">
+
+That is how long an untouched bucket takes to refill completely. After that, a missing key and a full bucket behave the same way, so deleting it loses nothing and keeps memory proportional to active clients.
+
+</Question>
+
+<Question q="One customer sends 50,000 requests per second with one API key. What goes wrong and how do you fix it?">
+
+Every check hits the same Redis key on one shard, which saturates while others idle. Let gateways take tokens in batches and spend them locally, or split the customer's bucket into sub-buckets on different shards and pick one per request.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Token bucket for "average with bursts"; sliding window counter for "N per window"; avoid fixed windows where boundary bursts matter.
+- Shared state, one key per client per rule, updated by one atomic script; use the Redis clock.
+- Rules live in memory in every gateway; buckets live in a sharded Redis with TTLs.
+- Return `429` with `Retry-After` and budget headers, and make clients back off with jitter.
+- Fail open for quotas, fail closed for login, with a millisecond timeout either way.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Stripe: Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters): request limiters, concurrency limiters and load shedding, with a token bucket in Redis.
+- [Cloudflare: Counting things, a lot of different things](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/): the sliding window counter approximation at large scale.
+- [Redis: scripting with Lua](https://redis.io/docs/latest/develop/programmability/eval-intro/): atomic execution, `EVALSHA` and script replication.
+- [RFC 6585, section 4: 429 Too Many Requests](https://www.rfc-editor.org/rfc/rfc6585#section-4) and [RFC 9110: Retry-After](https://www.rfc-editor.org/rfc/rfc9110#field.retry-after).
+- [GitHub REST API: rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api): a real API's rate-limit headers and how clients should react.
+
+</Reading>

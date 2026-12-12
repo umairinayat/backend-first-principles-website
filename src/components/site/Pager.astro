@@ -1,0 +1,28 @@
+---
+import { lessonUrl, nameOf, type Lesson } from '../../lib/courses';
+interface Props { prev?: Lesson; next?: Lesson; lessonId?: string; markable?: boolean }
+const { prev, next, lessonId, markable = true } = Astro.props;
+---
+<section class="chapter-end">
+  {
+    markable && lessonId && (
+      <button class="mark-done big" data-lesson={lessonId} type="button">
+        Mark as complete
+      </button>
+    )
+  }
+  <div class="pager">
+    {prev ? (
+      <a class="pager-card prev" href={lessonUrl(prev)}>
+        <small>← Previous</small>
+        <strong>{prev.data.kind === 'module' ? `Module: ${nameOf(prev)}` : nameOf(prev)}</strong>
+      </a>
+    ) : <span />}
+    {next ? (
+      <a class="pager-card next" href={lessonUrl(next)}>
+        <small>Next →</small>
+        <strong>{next.data.kind === 'module' ? `Module: ${nameOf(next)}` : nameOf(next)}</strong>
+      </a>
+    ) : <span />}
+  </div>
+</section>

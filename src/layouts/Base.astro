@@ -1,0 +1,94 @@
+---
+import '../styles/base.css';
+import '../styles/components.css';
+import '../styles/diagrams.css';
+import Topbar from '../components/site/Topbar.astro';
+import SearchDialog from '../components/site/SearchDialog.astro';
+import { SITE } from '../site.config';
+import { getCourses, getTrees, withBase } from '../lib/courses';
+
+interface Props {
+  title: string;
+  description?: string;
+  bodyClass?: string;
+  courseId?: string;
+  image?: string;
+  /** Load the system-design animation engine on this page. */
+  viz?: boolean;
+}
+const { title, description = SITE.description, bodyClass = '', courseId, image = '/img/cover.png', viz = false } = Astro.props;
+const fullTitle = title === SITE.name ? `${SITE.name} | ${SITE.tagline}` : `${title} | ${SITE.name}`;
+const courses = await getCourses();
+const trees = await getTrees();
+// Old site stored finished chapters as numbers; give the client a map to carry them over.
+const legacy: Record<string, string> = {};
+for (const c of courses) {
+  if (!c.data.legacyProgress) continue;
+  for (const l of trees.get(c.id)!.lessons) if (l.data.legacyId) legacy[l.data.legacyId] = l.id;
+}
+const canonical = new URL(Astro.url.pathname, Astro.site);
+const base = import.meta.env.BASE_URL;
+---
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{fullTitle}</title>
+    <meta name="description" content={description} />
+    <meta name="author" content={SITE.author} />
+    <link rel="canonical" href={canonical} />
+    <meta property="og:type" content="article" />
+    <meta property="og:title" content={fullTitle} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={new URL(withBase(image), Astro.site)} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href={withBase('/favicon.svg')} type="image/svg+xml" />
+    <link rel="sitemap" type="application/xml" href={withBase('/sitemap.xml')} />
+    <meta name="theme-color" content="#F6F0E6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#100D0B" media="(prefers-color-scheme: dark)" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <script is:inline>
+      try {
+        var t = localStorage.getItem('bfp-theme');
+        if (!t && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) t = 'dark';
+        if (t) document.documentElement.dataset.theme = t;
+      } catch (e) {}
+    </script>
+  </head>
+  <body class={bodyClass} data-base={base} data-course={courseId} data-legacy={JSON.stringify(legacy)}>
+    <a class="skip" href="#content">Skip to content</a>
+    <div class="progress-bar" id="readProgress"></div>
+    <Topbar courses={courses} courseId={courseId} />
+    <slot />
+    <footer class="site-footer">
+      <p>
+        <a href={withBase('/')}>{SITE.name}</a> · courses by <strong>{SITE.author}</strong> · © {SITE.year}
+        · <a href={withBase("/glossary/")}>Glossary</a> · <a href={withBase("/authoring/")}>Author's guide</a> · <a href={SITE.repo} target="_blank" rel="noopener">Source</a>
+      </p>
+    </footer>
+    <div class="scrim" id="scrim"></div>
+    <SearchDialog courses={courses} />
+    <script>
+      import '../scripts/app';
+    </script>
+    {
+      viz && (
+        <Fragment>
+          <script is:inline defer src={withBase('/sd/sd-adv.js')} />
+          <script is:inline defer src={withBase('/sd/sd-adv2.js')} />
+          <script is:inline defer src={withBase('/sd/sd-adv3.js')} />
+          <script is:inline defer src={withBase('/sd/sd-adv4.js')} />
+          <script is:inline defer src={withBase('/sd/sd-adv5.js')} />
+          <script is:inline defer src={withBase('/sd/sd-adv6.js')} />
+          <script is:inline defer src={withBase('/sd/sd.js')} />
+        </Fragment>
+      )
+    }
+  </body>
+</html>

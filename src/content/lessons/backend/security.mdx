@@ -1,0 +1,1085 @@
+---
+title: "Backend Security:"
+subtitle: "The Attacker’s Mindset"
+kind: chapter
+number: 20
+module: security-scale-concurrency
+summary: "In which we learn to think like an attacker: how data turns into code in SQL, NoSQL and command injection, how to store passwords and sessions properly, why authorization must live where data is accessed, how XSS, CSRF and SSRF look on the wire, which misconfigurations bite, and how layers of defence fit together, mapped to the OWASP Top 10:2025 with vulnerable and fixed code in Node.js, Python and Go."
+epigraph:
+  quote: "Where did the developer make an assumption?"
+  cite: "the only question an attacker asks"
+legacyId: 20
+---
+
+<Outcomes>
+
+- Explain every injection attack as data crossing into code, and fix SQL, NoSQL and command injection with parameters and argument arrays.
+- Store passwords with Argon2id or bcrypt, and say exactly what salts and cost factors defend against.
+- Issue a session cookie with the right flags, and know what HttpOnly, Secure and SameSite do and don’t stop.
+- Find and fix broken access control: BOLA and IDOR, BFLA, CSRF and SSRF.
+- Recognise stored XSS, CSRF and SSRF on the wire, and defend with escaping, sanitising, CSP, SameSite and Fetch Metadata.
+- Place all of it in the OWASP Top 10:2025, and build defence in depth.
+
+</Outcomes>
+
+## Paranoia, Not a Checklist
+
+Security is one of the **most important** responsibilities of a backend engineer. Neglect it, and the effects are **destructive**: financially, for your business, for your users. In the end, it all comes down to money and trust.
+
+Security is also a **huge** domain. There is **browser** security (HTML, cookies, localStorage), **network** security (HTTP and HTTPS, encryption), **server** security (the operating system your process runs on), and **backend** security: vulnerabilities created by **your code**. This chapter is about the last one.
+
+My goal isn’t to hand you a list of clever techniques to implement tomorrow. It is to make you **paranoid** about your code: to give you a **mindset** that keeps security permanently in the back of your head. **No application is ever truly secure**; technology keeps evolving and new vulnerabilities keep appearing. But we try our best, and the mindset is what makes the difference.
+
+## Think Like an Attacker
+
+Rather than give you an abstract list of vulnerabilities, I want to show you **how attackers think**. (I say "attacker" rather than "hacker"; the latter word comes with too much baggage.) An attacker doesn’t care about your framework, your library or your language. They ask one question:
+
+<PullQuote cite="the attacker’s question">Where did the developer make an assumption?</PullQuote>
+
+Every vulnerability in this chapter comes down to an assumption: that user input would be **clean**; that users are **who they say they are**; that requests come from **your own frontend**; that nobody would **open the Network tab** and **change the parameters**. Under startup deadlines these assumptions feel reasonable, because we think in **happy paths**: users fill in forms correctly, click the right buttons, navigate as intended. Attackers **poke at every boundary**, **try to break every input**, and **test every assumption**.
+
+So whatever language you use, I want you to keep asking: **"What could go wrong here, security-wise?"**
+
+## The OWASP Top 10
+
+Before we start, a map. **OWASP** (the Open Worldwide Application Security Project) publishes the **OWASP Top 10**, a ranking of the most critical web application risks, built from real vulnerability data and a community survey. Whenever I say "the Top 10" in this chapter I mean the **2025 edition**, which replaced the 2021 list. Here is where each category shows up in this chapter:
+
+| OWASP Top 10:2025 | Where we meet it |
+| --- | --- |
+| A01 Broken Access Control | BOLA and IDOR, BFLA, CSRF and SSRF: all four now live in this category |
+| A02 Security Misconfiguration | Debug mode in production, missing security headers |
+| A03 Software Supply Chain Failures | Dependencies are code too |
+| A04 Cryptographic Failures | Password hashing, TLS |
+| A05 Injection | SQL, NoSQL and command injection, and XSS |
+| A06 Insecure Design | The attacker’s mindset itself; rate limits designed in, not bolted on |
+| A07 Authentication Failures | Sessions, JWTs, brute force and credential stuffing |
+| A08 Software or Data Integrity Failures | Trusting data you didn’t verify, such as an unsigned token |
+| A09 Security Logging and Alerting Failures | Audit logs and alerts |
+| A10 Mishandling of Exceptional Conditions | Errors that fail open: see the [error handling chapter](/backend/error-handling/) |
+
+Compared with 2021, broken access control stays at **number one**, misconfiguration climbs to second, supply-chain failures get their own category, injection drops from third to fifth, and SSRF, which had its own slot in 2021, is folded into A01. For APIs specifically, OWASP also keeps an **API Security Top 10** (2023 edition), where **broken object-level authorization** is API1 and **broken function-level authorization** is API5. We will meet both.
+
+## Injection: When Data Becomes Code
+
+Your backend speaks **many languages**. It talks to the **database** in **SQL**, to **browsers** in **HTML, CSS and JavaScript**, and to the **operating system** in **shell** commands. Each language has its own **grammar**, its own **special characters**, and its own way of separating **commands** from **data**.
+
+Injection vulnerabilities appear when **input from one context crosses into another language’s territory**, and characters that were harmless data become **commands** on the other side. The essence of every injection attack is **confusion between code and data**. You can see that confusion, and its cure, in what the database actually receives:
+
+```sequence title="What Postgres receives: one string to parse, or a query and its values"
+A: API server [server]
+D: Postgres [db]
+alt string concatenation
+A -> D: Query: one SQL string
+    SELECT * FROM users
+    WHERE email = '' OR '1'='1' --'
+note over D: Parses the input as SQL {err}
+D --> A: every row {err}
+else parameterized query
+A -> D: Parse
+    SELECT * FROM users WHERE email = $1
+A -> D: Bind + Execute
+    $1 = ' OR '1'='1' --
+note over D: The SQL was parsed before the value arrived {ok}
+D --> A: 0 rows {ok}
+end
+```
+
+With concatenation, the database receives **one string** and has to parse it; whatever the user typed becomes part of the grammar. With parameters, the driver uses PostgreSQL’s **extended protocol**: the query text is parsed first, and the values arrive afterwards, in a separate message, as values. There is no moment where they could be parsed as SQL.
+
+## SQL Injection, Step by Step
+
+A login page takes an email and a password, and the server looks the user up. The vulnerable code **builds the query by concatenating strings**:
+
+```sql title="The server’s template: user input goes between the quotes"
+SELECT * FROM users WHERE email = '<user input>'
+```
+
+On the happy path, `alice@gmail.com` produces `… WHERE email = 'alice@gmail.com'`, and Alice logs in.
+
+### Attack one: dump every user
+
+Now the attacker types `' OR '1'='1' --` into the email field. To your server, that is an ordinary login request:
+
+```wire http label="POST https://shop.example.com/api/login" dir="attacker → server" title="The attack is just a login request"
+POST /api/login HTTP/1.1
+Host: shop.example.com
+Content-Type: application/json
+Content-Length: 49
+  # An empty line ends the headers
+{"email":"' OR '1'='1' --","password":"anything"}  # The payload rides in a normal JSON field
+```
+
+SQL doesn’t care about line breaks, so here is the query the server builds, one piece per line:
+
+```wire label="The SQL the server sends" title="The injected query, piece by piece"
+SELECT * FROM users  # The server’s template
+WHERE email = ''  # The attacker’s quote closes the string early: email = '' is false
+OR '1'='1'  # "1" equals "1": always true, so every row matches
+--'  # `--` starts a comment, swallowing the server’s closing quote
+```
+
+In my demo, against a `users` table holding Alice and Bob, the normal query returns Alice, and this one returns **both rows**. False OR true is true, so the condition matches every row: effectively `SELECT * FROM users`. None of those characters is malicious on its own; combined with your template, they are. And a real `users` table holds password hashes, addresses and phone numbers. If the login code simply takes the first row, the attacker is now logged in as whoever that is, often the very first account created: the admin.
+
+### Attack two: destroy data
+
+`'; DROP TABLE users; --` turns one statement into two: a harmless SELECT, then **DROP TABLE users**. Two extra defences help here. The database user your app connects as should have **DML** permissions only (SELECT, INSERT, UPDATE, DELETE), **not DDL** (CREATE, ALTER, DROP). And some drivers refuse to run several statements in one call: MySQL drivers do by default, and PostgreSQL rejects multiple statements whenever the driver uses the extended protocol. In my demo, only the first statement ran and the table survived. Don’t rely on it: a driver that sends plain text queries runs every statement it is given. Skilled attackers go further still: **UNION** queries to read other tables, database functions to read files on the server, and in some configurations, operating-system commands.
+
+### The fix: parameterized queries
+
+You send the database **two things**: the **query**, with no user data in it, and the **values** for its **slots**. The database places each value into its slot **purely as data**, so the attack string becomes just a strange email address that matches nobody. Your validation layer should already have rejected it, but if validation is weak, the driver still protects you. **Every modern driver supports this, and every ORM uses it by default.** You are only vulnerable if you deliberately build raw query strings yourself, including through an ORM’s "raw SQL" escape hatch.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/login.js (Express 5 + pg)" del={5} ins={6}
+app.post('/api/login', async (req, res) => {
+  const { email, password } = req.body;
+
+  const { rows } = await pool.query(
+    `SELECT id, password_hash FROM users WHERE email = '${email}'`);         // input becomes SQL
+    'SELECT id, password_hash FROM users WHERE email = $1', [email]);        // input stays a value
+
+  // ...verify the password against rows[0]?.password_hash
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/login.py (FastAPI + psycopg 3)" del={5} ins={6}
+@app.post("/api/login")
+async def login(body: LoginIn):
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            f"SELECT id, password_hash FROM users WHERE email = '{body.email}'")  # input becomes SQL
+            "SELECT id, password_hash FROM users WHERE email = %s", (body.email,))  # input stays a value
+        user = await cur.fetchone()
+    # ...verify the password against the stored hash
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="login.go (net/http + database/sql)" del={5} ins={6}
+mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
+	// ...decode email and password from the JSON body
+	var id int64
+	var hash string
+	q, args := "SELECT id, password_hash FROM users WHERE email = '"+email+"'", []any{} // input becomes SQL
+	q, args := "SELECT id, password_hash FROM users WHERE email = $1", []any{email}    // input stays a value
+	err := db.QueryRowContext(r.Context(), q, args...).Scan(&id, &hash)
+	// ...
+})
+```
+
+</Tab>
+</Tabs>
+
+The red line and the green line differ by a few characters. That is why SQL injection survives: the vulnerable version **works perfectly** on every happy path, and passes every test that doesn’t try to break it.
+
+<Callout kind="warning" title="Things that are not parameters">
+
+- **Escaping by hand** (doubling quotes, stripping characters): you will miss an edge case that the database’s parser doesn’t.
+- **Table and column names** can’t be parameters, only values can. If a user picks the sort column, map their choice through an **allow-list** (`{ "newest": "created_at" }`) and never interpolate their string.
+- **Template literals in ORMs**: some query builders accept tagged templates that *do* parameterize; a plain template string passed to a "raw" method does not. Read your ORM’s docs for the exact function.
+
+</Callout>
+
+## NoSQL and Command Injection
+
+### NoSQL injection
+
+MongoDB doesn’t make you immune. Its queries are **JSON-like objects** that can contain **operators** with `$` keys: `$ne` (not equal), `$gt`, `$exists`. A normal query is `{ email: "value" }`. If your app drops **user-controlled JSON** straight into a query, the attacker controls the **structure**, not just the value:
+
+```wire http label="POST /api/login" dir="attacker → server" title="Operators instead of strings"
+POST /api/login HTTP/1.1
+Host: shop.example.com
+Content-Type: application/json
+Content-Length: 46
+  # An empty line ends the headers
+{"email":{"$ne":null},"password":{"$ne":null}}  # "email is not null": matches every user
+```
+
+The code did `users.findOne({ email: req.body.email, password: req.body.password })`, assuming both fields were strings. The fix is to check that assumption: **validate types** before the query (a schema that says "email is a string" rejects this body outright), or wrap values in `$eq`. Mongoose has a `sanitizeFilter` option that does the wrapping for you. (And, of course, never compare plain-text passwords in a query; we fix that next.)
+
+### Command injection
+
+The same idea, aimed at the **operating system**. Say users upload images to resize, and your handler runs a command-line tool like **FFmpeg** with a width, a height, and an **output file name taken from the user**. If the whole command is one string handed to a **shell**, a file name like `out.jpg; rm -rf ./uploads` becomes **two commands**, and the second deletes your uploads. Attackers also use **pipes** (`|`) to redirect output, `&` to run things in the background, and `$(…)` to run a command inside another. Every shell has its own special characters.
+
+The fix: **separate the command from its arguments**. Use your language’s functions that take the program and an **array of arguments** and pass them **directly to the process**, without going through a **shell**, so each argument is one plain string no matter what it contains. Better still, don’t let users name server-side files at all: generate the name yourself.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="resize.js" del={6} ins={7-8}
+import { exec, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const w = Number.parseInt(req.body.width, 10), h = Number.parseInt(req.body.height, 10);  // validated numbers
+const out = `${crypto.randomUUID()}.jpg`;                                                   // our name, not theirs
+exec(`ffmpeg -i ${src} -vf scale=${w}:${h} ${req.body.name}`);    // a shell parses the whole string
+await promisify(execFile)('ffmpeg',                                // no shell: each array item is one argument
+  ['-i', src, '-vf', `scale=${w}:${h}`, out]);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="resize.py" del={5} ins={6-9}
+import subprocess, uuid
+
+w, h = int(body.width), int(body.height)        # validated numbers
+out = f"{uuid.uuid4()}.jpg"                     # our name, not theirs
+subprocess.run(f"ffmpeg -i {src} -vf scale={w}:{h} {body.name}", shell=True)  # a shell parses it all
+subprocess.run(                                  # no shell: each list item is one argument
+    ["ffmpeg", "-i", src, "-vf", f"scale={w}:{h}", out],
+    check=True, timeout=60,
+)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="resize.go" del={3} ins={4-5}
+out := uuid.NewString() + ".jpg" // our name, not theirs (github.com/google/uuid)
+// w and h were parsed with strconv.Atoi and range-checked
+cmd := exec.CommandContext(ctx, "sh", "-c", fmt.Sprintf("ffmpeg -i %s -vf scale=%d:%d %s", src, w, h, name)) // a shell parses it all
+cmd := exec.CommandContext(ctx, "ffmpeg", // no shell: each argument stays one argument
+	"-i", src, "-vf", fmt.Sprintf("scale=%d:%d", w, h), out)
+err := cmd.Run()
+```
+
+</Tab>
+</Tabs>
+
+One subtlety survives even argument arrays: **argument injection**. If a user-supplied value starts with `-`, the program may read it as an **option** rather than a file name. Many tools accept `--` to mean "no more options after this"; the safest fix is still not to pass user-chosen names at all.
+
+<Callout kind="note" title="The paranoia trigger">
+
+Whenever user input flows into another system (SQL, NoSQL, a shell, HTML, LDAP, XML), make sure it is treated **purely as data**. Use APIs that separate **structure** from **data**: parameterized queries, argument arrays. Never build such strings with concatenation or template strings. If you catch yourself thinking "I’m building a string that another system will interpret, and it contains user input," **stop**, and find the parameterized alternative. It almost always exists.
+
+</Callout>
+
+<Ornament />
+
+## Authentication: Use a Provider
+
+Authentication verifies identity: which row in the `users` table is making this request. Get it wrong, and attackers **impersonate users**, read their private data, act on their behalf, and **steal money**. **Account takeovers** happen every day.
+
+My first advice: if you can avoid building the **whole authentication flow** yourself in production (budget and approval permitting), **avoid it**. A basic flow (sign a JWT, put it in a cookie, verify it) is easy; an AI assistant can write it. **Production authentication is far more complex**:
+
+- **Stateful sessions**: tracking every device a user is logged into, and letting them, or you, **revoke all sessions instantly**, which involves databases, **Redis**, permissions, timeouts…
+- **Social login**: "Sign in with Google, GitHub, X," with OAuth flows on both backend and frontend and smooth redirects.
+- **Account linking**: someone who signed up with email and password later clicks "Sign in with Google" with the same email, and must be treated as the **same user**.
+- **Multi-factor authentication**, passkeys, password resets, email verification, and many more details that take **weeks**; cutting corners costs either **security** or **user experience**.
+
+Providers such as **Clerk** also give you **RBAC** and advanced protections. They are **security companies**, with teams working around the clock on edge cases you won’t think of and on new attacks as they appear. A few buttons and an API key buy you world-class security and UX. The honest cost: these services charge per active user, so the bill grows with your success and eventually becomes a real line item. By then you will have revenue and engineers, and you can **migrate** to your own system. **When you are starting out, use a provider.** But even then, you must **understand how authentication works**, to configure it and integrate it securely. The [authentication chapter](/backend/authentication-and-authorization/) covers the mechanics; here we focus on what attackers do to them.
+
+## Storing Passwords
+
+```stack title="From plain text to slow, salted hashes"
+1 | Plain text | one leak exposes every password {err}
+2 | Fast hash (SHA-256) | same password, same hash: rainbow tables {err}
+3 | Salted fast hash | unique per user, still billions of GPU guesses a second {warn}
+4 | Argon2id or bcrypt | salted, deliberately slow, tunable cost {ok}
+```
+
+### Plain text: never
+
+Storing `12345` in a TEXT column and comparing it at login is simple, and terrible. **Databases are breached every day**, at companies of every size: a vengeful insider, a compromised third-party service, a hundred other reasons. Resetting everyone’s password afterwards isn’t enough, because **most people reuse** the same email and password on other sites; attackers try the leaked pairs on banks, shops and social networks (**credential stuffing**). And even without a breach, every developer, DBA or contractor with database access could read every password.
+
+### Hashing
+
+A **hash function** accepts input of **any length**, returns output of **fixed length**, always gives the **same output for the same input**, and is **one-way**: you can’t feasibly work backwards. Store `hash(password)`; at login, hash what was typed and compare. A breach now exposes hashes, not passwords. Or so it seems.
+
+### Rainbow tables and salts
+
+Because hashing became standard, attackers built **rainbow tables**: huge precomputed maps from common passwords to their hashes. After a breach, they simply **look up** your hashes, and every user with `password`, `12345` or `password@123` is exposed, because the same input gives the same hash.
+
+The defence is a **salt**: a random value generated per user with a **cryptographically secure random generator**, stored alongside the hash, and hashed **together with** the password. Two users with the password `12345` now get completely different hashes, and precomputed tables are useless: the attacker would need a separate table for every salt.
+
+### Slow hashes
+
+There is one more problem. Modern **GPUs**, which anyone can rent in the cloud, compute **billions of SHA-256 hashes per second**. Salts don’t slow that down; they only force the attacker to attack each user separately. For any one user, combining their salt with every common password, and with every short password, still takes hours or days, not years.
+
+So **never use general-purpose hashes like MD5 or SHA-256 for passwords**; they are built to be fast, for things like file-integrity checks. Use **slow hashes designed for passwords**: **Argon2id** (today’s first choice), **scrypt**, or **bcrypt**. They have a **cost factor** you tune so that one hash takes a noticeable amount of time on your servers: a few hundred milliseconds is common. A real user barely notices that at login. An attacker pays the same cost for **every single guess**, and Argon2id and scrypt also demand a chunk of **memory** per guess, which stops GPUs from running thousands of guesses side by side cheaply. Billions of guesses per second collapse to a tiny fraction of that, and days become **decades**.
+
+OWASP’s current minimum for Argon2id is **19 MiB of memory, 2 iterations, parallelism 1**. bcrypt is still fine for existing systems, with a **work factor of 10 or more**; remember that it can only use the first **72 bytes** of a password (some libraries silently truncate the rest, others reject longer input). Modern libraries store everything needed to verify the password in one self-describing string:
+
+```wire label="users.password_hash" title="An Argon2id hash, as stored in the database"
+$argon2id  # The algorithm
+$v=19  # Version 0x13 of Argon2
+$m=19456,t=2,p=1  # Cost: 19 MiB of memory, 2 passes, 1 lane
+$c2FsdHNhbHRzYWx0c2FsdA  # The salt, generated for you, base64
+$Qm9vdHN0cmFwcGVkSGFzaE91dHB1dEJ5dGVzMzI  # The hash itself
+```
+
+(It is one line in the database; I split it at each `$` to annotate it.) Because the parameters travel with the hash, you can **raise the cost later**: when a user logs in successfully, check whether their hash uses old parameters and, if so, rehash the password they just typed.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="passwords.js (npm install argon2)"
+import argon2 from 'argon2';
+
+// Sign-up: argon2id is the default type; the salt is generated for you.
+const hash = await argon2.hash(password, { memoryCost: 19456, timeCost: 2, parallelism: 1 });
+
+// Login: returns true or false. The work runs on libuv's thread pool, not the event loop.
+const ok = await argon2.verify(user.passwordHash, password);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="passwords.py (pip install argon2-cffi)"
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+
+ph = PasswordHasher(memory_cost=19456, time_cost=2, parallelism=1)
+
+hash_ = ph.hash(password)                     # sign-up: salt generated for you
+
+def check(stored: str, password: str) -> bool:  # login
+    try:
+        ph.verify(stored, password)           # raises on a wrong password
+    except VerifyMismatchError:
+        return False
+    if ph.check_needs_rehash(stored):         # parameters changed since this hash was made?
+        ...                                   # store ph.hash(password) for this user
+    return True
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="passwords.go (golang.org/x/crypto/bcrypt)"
+// Sign-up. bcrypt embeds its own salt and cost; inputs longer than 72 bytes are rejected.
+hash, err := bcrypt.GenerateFromPassword([]byte(password), 12)
+
+// Login: nil means the password matches.
+err = bcrypt.CompareHashAndPassword(storedHash, []byte(password))
+ok := err == nil
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="Password hashing is CPU-bound work">
+
+A deliberately slow hash is **heavy CPU work** by design, so where it runs matters. The Node.js `argon2` and `bcrypt` packages run it on libuv’s thread pool. In FastAPI, call it from a plain `def` endpoint (which FastAPI runs in a thread pool) or wrap it in `await asyncio.to_thread(...)`; calling it directly inside an `async def` freezes every other request for the duration. The [concurrency chapter](/backend/concurrency/) explains why. And when the email doesn’t exist, still run a hash before answering "invalid email or password": otherwise the faster reply tells an attacker which emails have accounts.
+
+</Callout>
+
+For an excellent guide to doing all of this properly, read **Lucia**, formerly an auth library and now a free guide to implementing authentication yourself, and the **OWASP Password Storage Cheat Sheet**.
+
+## Sessions and Cookie Flags
+
+Users shouldn’t have to type their password on every request, so after a successful login, we create a **session**:
+
+1. **Generate a random session ID**: long (**128–256 bits**) and from a **cryptographically secure** generator. If IDs are guessable, attackers can **hijack sessions**. 128 bits gives about 3.4 × 10³⁸ possible IDs; even with millions of live sessions, guessing a valid one is hopeless.
+2. **Store it**, in **Redis** for speed or in Postgres, with metadata: the **user**, when it was **created**, when it **expires** (say, seven days), the **IP address** (to show "signed in from…"), and the **user agent**, the header revealing the browser and device. Issue a **new ID at login** (and on privilege changes), so an ID planted before login is worthless.
+3. **Send it to the browser in a cookie.** Every later request carries it, and the server looks the session up.
+
+Here is that cookie on the wire:
+
+```wire http label="Response to a successful login" dir="server → client" title="A session cookie with every flag that matters"
+HTTP/1.1 204 No Content
+Set-Cookie: __Host-sid=Kx9vQ2pLr7TzW4mNcB8yHf; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax  # One header, many decisions
+Cache-Control: no-store  # Never cache a response that sets a session
+```
+
+| Attribute | What it does | Why |
+| --- | --- | --- |
+| HttpOnly | JavaScript **cannot read** the cookie | If your site ever has an **XSS** hole, injected scripts can’t **steal** the session. (They can still **use** it, as we will see.) Also why tokens in **localStorage** are discouraged |
+| Secure | Sent **only over HTTPS** | Plain HTTP can be read on **public Wi-Fi**, by malicious ISPs, compromised routers, or with **Wireshark** |
+| SameSite | Controls sending on **cross-site** requests | Defends against **CSRF**. **Strict**: never on cross-site requests. **Lax**: only on top-level GET navigations from other sites, not on cross-site POSTs, images, iframes or `fetch`. **None**: always (requires Secure) |
+| `__Host-` prefix | The browser rejects the cookie unless it is Secure, has `Path=/` and no `Domain` | A sibling subdomain can’t overwrite or plant your session cookie |
+| Max-Age | Lifetime in seconds (604,800 is seven days) | Without it, the cookie dies with the browser session |
+
+For session cookies, **Lax** is the sensible default. **Strict** is stronger, but a user who follows a link to your site from an email or a search result arrives looking logged out on that first page. Use **None** only when another site genuinely must send the cookie, and then add CSRF protection, because SameSite no longer gives you any.
+
+<MCQ q="Your frontend runs at `https://app.example.com` and calls `https://api.example.com` with `fetch(url, { credentials: 'include' })`. The session cookie has `SameSite=Lax`. Is it sent?" options={["No: different subdomains are cross-site", "Yes: both are the same site, example.com, so SameSite doesn’t apply", "Only on GET requests", "Only if the cookie is not HttpOnly"]} answer={1}>
+
+SameSite is about **sites**, not origins. A site is the scheme plus the registrable domain (`example.com`), so the two subdomains are **cross-origin** (CORS applies) but **same-site** (SameSite doesn’t block the cookie). If the API lived on `api.example.net`, a Lax cookie would not be sent.
+
+</MCQ>
+
+## JWTs and Their Pitfalls
+
+With sessions, the server stores the session data and the client holds only an **ID**. With **JWTs** (Chapter 8), the **session data itself** goes to the client, which presents it on each request. Can’t the client just claim to be someone else? No: the **signature**, made with a secret only the server holds, fails the moment anything is changed. The server verifies the token with its library’s `verify` and the secret, and trusts the claims inside. The advantage is that **nothing is stored on the server**, so scaling is easier.
+
+But JWTs have real problems:
+
+- **Revocation is hard.** With sessions, you delete a row and the user is logged out on their next request. A JWT can’t be deleted from the client. If a user reports a compromised account and asks you to log out every device, a purely stateless system **can’t help**. The workarounds: a **blacklist** of tokens in Redis or the database, or **short-lived access tokens** (5–10 minutes) with **refresh tokens** (a day or a week). When the access token expires, the server returns 401, the client presents its refresh token, and receives a fresh pair. A stolen access token is useful for minutes; a stolen refresh token, for a day. Not perfect, but the accepted mitigation.
+- **The payload is only Base64url-encoded.** Anyone can **decode** it and read the ID, name, admin flag and so on. Editing it and re-encoding breaks the signature, so the server rejects it, but because it is readable, **never put sensitive information in a JWT**.
+- **The token names its own algorithm.** A JWT’s header says how it was signed (`"alg": "HS256"`), and some libraries used to believe it, accepting `"alg": "none"` or confusing a public key for an HMAC secret. Always tell the library which algorithm you expect: `jwt.verify(token, secret, { algorithms: ['HS256'] })` in Node’s `jsonwebtoken`, `jwt.decode(token, key, algorithms=["HS256"])` in PyJWT.
+- **Where to keep it?** localStorage is the most common choice, and **any JavaScript can read it** if your site has an XSS hole. HttpOnly cookies stop that, but then you are essentially back to cookie-based sessions.
+
+My verdict: unless you have specific scaling needs (many servers authenticating requests independently), **prefer stateful, session-based authentication**, and if you need to scale, keep sessions in a distributed store like **Redis**. Sessions are **simpler**, revocation is **straightforward**, and they fit most SaaS products. If you do use JWTs: **short expiry** (minutes to hours, not days), **refresh tokens stored server-side**, and **HttpOnly cookies**. Even then, the workarounds feel like hacks next to sessions.
+
+## Rate Limiting Logins
+
+Without limits, attackers can try **thousands or billions** of username–password combinations. Either they find a match, or the sheer volume **crashes your server**. Rate limiting is **mandatory** for authentication, and stricter there than elsewhere. Use **layers**:
+
+1. **Per IP**: for example **10 login attempts per minute**. This stops simple automation. But offices and **universities** share one outgoing IP, and attackers rotate through **botnets, proxies and VPNs**.
+2. **Per account**: for example, after **5 failures in 15 minutes**, slow that account down or require a CAPTCHA or a second factor. This stops IP rotation against one account. Be careful with hard **lockouts** (say, 24 hours): an attacker can lock real users out on purpose, just by failing on their behalf. Its other weakness is **password spraying**: one common password tried once against many accounts.
+3. **Global**: cap failed logins across the whole system, say **100 per minute**. When exceeded, **raise an alert**, block offending IPs, and show **CAPTCHAs** to separate humans from bots.
+
+Answer limited requests with **429 Too Many Requests** and a `Retry-After` header. Together, the layers prevent both brute-force **account takeover** and **server crashes**. And the strongest defence against credential stuffing isn’t a limit at all: **multi-factor authentication** makes a correct password insufficient on its own.
+
+<Ornament />
+
+## Authorization: The False Sense of Security
+
+Authentication tells you **which user** this is. **Authorization** decides **what they are allowed to do**. The dangerous mistakes aren’t in the definitions; they are in the **implementation**. This is why broken access control is **number one** in the OWASP Top 10.
+
+Recall our layers: routing → handler → service → repository. An authentication middleware runs at the **routing layer** for private routes and checks the session or JWT: missing or invalid, and it returns **401**. Coarse checks may happen there too: the **role** (member, admin) or **permissions** such as `read:books`, returning **403** when they fail. And here is the trap: once a request passes those checks, developers assume it may access **anything** further down.
+
+### The book filter
+
+A user’s library page has a filter where you can pass **book IDs**: `GET /books?id=5`. Routing passes: the user is logged in and has `read:books`. The repository runs `SELECT * FROM books WHERE id = 5` and returns the book. But **book 5 isn’t theirs**. Having `read:books` doesn’t mean you may read *every* book. The fix is `AND user_id = <the user ID from the request context>`, and the habit of asking, for **every query**, which rows this user may touch.
+
+## BOLA, BFLA and IDOR
+
+### BOLA: broken object-level authorization
+
+That is BOLA: authorization checked at the routing layer, **not at the data**. With books it sounds harmless. With **invoices**, an attacker scripts through every ID, downloads every invoice, harvests financial data, and perhaps tampers with account numbers. The fix is to carry authorization to the **point of access**: don’t fetch "invoice 5"; fetch "invoice 5 **that belongs to this user**."
+
+And mind the status code. A common "friendly" pattern fetches the invoice, then returns **403 Forbidden** if it belongs to someone else. Correct, but the 403 **confirms that the invoice exists**. Attackers can enumerate IDs and map your data for further attacks, such as **social engineering**. Better: one query, `WHERE id = 9182 AND user_id = <current user>`. No row? **404 Not Found**. The attacker can’t tell "doesn’t exist" from "not yours." Here are the three versions side by side, answering the same request:
+
+```sequence title="One request, three implementations"
+A: Attacker [attacker] (user 42)
+S: API [server]
+D: Postgres [db]
+A -> S: GET /invoices/9182
+    Cookie: __Host-sid=… (user 42)
+alt no ownership check
+S -> D: WHERE id = 9182
+D --> S: user 77's invoice
+S --> A: 200 OK: someone else's data {err}
+else ownership checked after the fetch
+S -> D: WHERE id = 9182
+D --> S: user 77's invoice
+S --> A: 403: so invoice 9182 exists {warn}
+else ownership inside the query
+S -> D: WHERE id = 9182 AND user_id = 42
+D --> S: 0 rows
+S --> A: 404 Not Found {ok}
+end
+```
+
+Apply this to every SELECT, **UPDATE, DELETE and INSERT**: an `UPDATE … WHERE id = $1` without the owner is the same bug, with worse consequences.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/invoices.js (Express 5 + pg)" del={3} ins={4-5}
+app.get('/invoices/:id', requireAuth, async (req, res) => {   // requireAuth sets req.user
+  const { rows } = await pool.query(
+    'SELECT * FROM invoices WHERE id = $1', [req.params.id]);
+    'SELECT * FROM invoices WHERE id = $1 AND user_id = $2',
+    [req.params.id, req.user.id]);
+  if (rows.length === 0) return res.sendStatus(404);          // missing or not yours: same answer
+  res.json(rows[0]);
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/invoices.py (FastAPI + psycopg 3)" del={5} ins={6-7}
+@app.get("/invoices/{invoice_id}")
+async def get_invoice(invoice_id: UUID, user: User = Depends(current_user)):
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM invoices WHERE id = %s", (invoice_id,))
+            "SELECT * FROM invoices WHERE id = %s AND user_id = %s",
+            (invoice_id, user.id))
+        invoice = await cur.fetchone()
+    if invoice is None:
+        raise HTTPException(status_code=404)               # missing or not yours: same answer
+    return invoice
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="invoices.go (net/http, Go 1.22+)" del={4,6} ins={5,7}
+mux.HandleFunc("GET /invoices/{id}", func(w http.ResponseWriter, r *http.Request) {
+	user := userFrom(r.Context()) // set by the auth middleware
+	var inv Invoice
+	const q = `SELECT id, user_id, total FROM invoices WHERE id = $1`
+	const q = `SELECT id, user_id, total FROM invoices WHERE id = $1 AND user_id = $2`
+	err := db.QueryRowContext(r.Context(), q, r.PathValue("id")).Scan(&inv.ID, &inv.UserID, &inv.Total)
+	err := db.QueryRowContext(r.Context(), q, r.PathValue("id"), user.ID).Scan(&inv.ID, &inv.UserID, &inv.Total)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r) // missing or not yours: same answer
+		return
+	}
+	// ...handle other errors, then write inv as JSON
+})
+```
+
+</Tab>
+</Tabs>
+
+<MCQ q="User 42 sends `GET /invoices/9182`, an invoice that belongs to user 77. Which response gives an attacker the least information?" options={["200 OK with the invoice", "401 Unauthorized", "403 Forbidden", "404 Not Found"]} answer={3}>
+
+A 404 is exactly what a non-existent ID returns, so the attacker learns nothing. A 403 confirms that invoice 9182 exists, and a 401 is simply wrong: the user *is* authenticated.
+
+</MCQ>
+
+### BFLA: broken function-level authorization
+
+This is about access to **functions**, especially **admin** functions. `GET /admin/invoices` lists **every** invoice, for admins. Its "protection" was that the admin panel’s URL was never shared, and members and admins use the same login. Any logged-in user who discovers the URL, by watching network traffic or reading your frontend’s JavaScript bundle, can call it. That is **security through obscurity**: hiding something and hoping nobody finds it. It still happens in **legacy systems**. The fix: check the **role**, not just the permission (both members and admins may have `read:invoices`), with a **role middleware** that requires admin, on the server, for every admin route.
+
+### IDOR and sequential IDs
+
+**IDOR** (insecure direct object reference) is the older name for the same family of bugs: the client sends an object’s ID, and the server uses it without checking. **Sequential IDs** in URLs (`/invoices/101`, `/102`, `/103`) make it trivial, because attackers can **guess** other records. **UUIDs** as public identifiers make guessing impractical. They have some performance trade-offs worth reading about: random UUIDs (version 4) scatter inserts across a B-tree index, which is why time-ordered **UUIDv7** is increasingly preferred (PostgreSQL 18 can generate them with `uuidv7()`).
+
+But be clear about what a UUID buys you: it **hides** IDs, it doesn’t **protect** them. IDs leak through shared links, logs, emails and browser history. The ownership check in the query is the fix; UUIDs are a second layer.
+
+| Kind | Meaning | Examples |
+| --- | --- | --- |
+| Horizontal | User A reaches **user B’s** resources | BOLA, IDOR |
+| Vertical | A user reaches **higher-privilege functions** | BFLA |
+
+## An Authorization Framework
+
+1. **Centralise authorization logic** in one clear layer every request passes through, rather than scattering checks where they will be inconsistent or forgotten.
+2. **Default deny**: anything not **explicitly allowed** is refused, so new endpoints are protected even if you forget to configure them. The same goes for errors: if the permission check itself **throws**, the answer is no. Failing **open** is exactly what OWASP’s new A10 category is about.
+3. **Test authorization automatically**, not just happy paths: user A **can’t** read user B’s data; a member **can’t** call admin functions; an anonymous user **can’t** reach protected resources. Run these in **CI** on every change; manual testing eventually misses something.
+4. **Audit logs**: record every access to sensitive resources (who, when), and log every **failed authorization** as its own event, so you know when someone is probing.
+
+## Cross-Site Scripting (XSS)
+
+**XSS** means an attacker gets **their JavaScript to run in a genuine user’s browser**, in the **context of your site**. From there, it can read everything on the page, make **API requests as the user**, read non-HttpOnly cookies and localStorage, **redirect** to phishing pages, or **alter the page** to trick them.
+
+### Stored XSS: the comment box
+
+A blogging platform has a discussion board that supports **Markdown**. The Markdown is converted to **HTML** (in React, with tools like remark and rehype) and **injected into the page**. In a home-grown setup, that HTML is sent to the server, **stored**, and later injected into every reader’s page. If an attacker sneaks a script into it, that script runs for **every user who views the comment**: acting with their session, redirecting them, rewriting the page. React deliberately names its HTML-injection prop **`dangerouslySetInnerHTML`** to warn you that XSS is now your problem.
+
+```sequence title="Stored XSS: written once, runs for every reader"
+A: Attacker [attacker]
+S: Blog API [server]
+V: Reader [browser]
+A -> S: POST /posts/7/comments
+    body: <img src=x onerror=alert(1)>
+note over S: Stored in Postgres as-is {warn}
+... later, a real user opens the post ...
+V -> S: GET /posts/7
+S --> V: 200 OK, text/html
+    <img src=x onerror=alert(1)>
+note over S,V: Runs as your own page's code {err}
+```
+
+Notice the payload: no `<script>` tag at all. An image that fails to load runs its `onerror` attribute, and there are dozens of such tricks: event handlers, `javascript:` links, SVG. That is why "strip `<script>` tags" is **not** a defence.
+
+The real defences, in order:
+
+1. **Escape by default.** When you put text into HTML, encode `<`, `>`, `&` and quotes so the browser shows them instead of parsing them. React, Go’s `html/template`, Jinja2 and every modern template engine do this automatically; XSS appears where you bypass them.
+2. **Sanitise when you must allow HTML.** Injecting HTML is sometimes **necessary**, as with rendered Markdown. Then run it through a well-maintained sanitiser with an **allow-list** of tags and attributes (DOMPurify in JavaScript, nh3 in Python, bluemonday in Go), never your own regular expressions.
+3. **Content Security Policy** as the safety net, below.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/comments.js (Express 5)" del={10} ins={11-12}
+import createDOMPurify from 'dompurify';
+import { JSDOM } from 'jsdom';
+import { marked } from 'marked';
+
+const DOMPurify = createDOMPurify(new JSDOM('').window);
+
+app.get('/posts/:id', async (req, res) => {
+  const comments = await db.comments.forPost(req.params.id);
+  const html = comments
+    .map((c) => `<li>${marked.parse(c.body)}</li>`)                     // attacker HTML goes straight in
+    .map((c) => `<li>${DOMPurify.sanitize(marked.parse(c.body))}</li>`) // only allow-listed tags survive
+    .join('');
+  res.type('html').send(renderPage({ commentsHtml: html }));
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/comments.py (FastAPI)" del={8} ins={9}
+import markdown   # pip install markdown nh3
+import nh3
+from fastapi.responses import HTMLResponse
+
+@app.get("/posts/{post_id}", response_class=HTMLResponse)
+async def show_post(post_id: int):
+    comments = await db.comments_for_post(post_id)
+    items = "".join(f"<li>{markdown.markdown(c.body)}</li>" for c in comments)            # attacker HTML goes in
+    items = "".join(f"<li>{nh3.clean(markdown.markdown(c.body))}</li>" for c in comments)  # allow-listed tags only
+    return render_page(comments_html=items)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="comments.go" del={1} ins={2}
+import "text/template" // no escaping: <img onerror=…> is written into the page as-is
+import "html/template" // contextual escaping: the same comment is shown as harmless text
+
+var page = template.Must(template.New("post").Parse(`<ul>{{range .}}<li>{{.Body}}</li>{{end}}</ul>`))
+
+// For rendered Markdown you do want HTML: sanitise it with bluemonday.UGCPolicy().Sanitize(html)
+// and only then convert it to template.HTML. Never convert unsanitised user input.
+```
+
+</Tab>
+</Tabs>
+
+There are also **reflected XSS** (the script comes from the URL and is echoed straight back in the response) and **DOM-based XSS** (unsafe `innerHTML` on the client). The root cause is always the same as SQL injection: **user content treated as code**, this time in the browser.
+
+<MCQ q="Your session cookie is HttpOnly, and an attacker finds a stored XSS hole on your site. What can their script still do?" options={["Nothing: HttpOnly blocks XSS", "Read the cookie with `document.cookie`", "Call your API as the user: the browser attaches the cookie to the page’s own requests", "Change the cookie to SameSite=None"]} answer={2}>
+
+HttpOnly stops the script from **reading** the cookie, so it can’t be stolen and replayed elsewhere. But the script runs **inside your page**, so every `fetch` it makes to your API carries the cookie automatically. HttpOnly limits the damage; only preventing the XSS removes it.
+
+</MCQ>
+
+### Content Security Policy
+
+**CSP** is a header telling the browser what it may run and load: scripts only from **specific sources**, **no inline scripts** or inline event handlers (which would have stopped both payloads above), images only from certain places. The most robust form today is a **nonce-based** policy:
+
+```wire http label="Response" dir="server → client" title="A strict, nonce-based Content Security Policy"
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Content-Security-Policy: script-src 'nonce-r4nd0mPerResp0nse' 'strict-dynamic'; object-src 'none'; base-uri 'none'  # Only scripts carrying this response's nonce may run
+```
+
+The server generates a fresh random **nonce** for every response and puts it on its own `<script nonce="…">` tags. An injected script doesn’t know the nonce, so the browser refuses it, and inline `onerror` handlers are blocked outright. Roll a policy out with `Content-Security-Policy-Report-Only` first, so you see what it would break before it breaks it. But CSP is **not the fix**; escaping and sanitising are. CSP is the **last line of defence** for whatever slips through.
+
+## Cross-Site Request Forgery (CSRF)
+
+Browsers store cookies per site and **attach them automatically** to requests to that site, **even when the request starts on another site**. You are logged into **bank.example**. You visit **evil.example**, which **auto-submits a hidden form** that sends a request to bank.example. Your browser attaches your bank cookie, and the bank sees a "genuine" request.
+
+```sequence title="CSRF: whether it works depends on the cookie, not the attacker"
+B: Browser [browser] (the victim's)
+E: evil.example [attacker]
+K: bank.example [server]
+B -> E: GET /cute-cats
+E --> B: page with a hidden form {warn}
+    <form method="POST"
+      action="https://bank.example/transfer">
+alt session cookie is SameSite=Lax or Strict
+B -> K: POST /transfer
+    Origin: https://evil.example
+    Sec-Fetch-Site: cross-site
+    (no Cookie: the browser withholds it)
+K --> B: 401 Unauthorized {ok}
+else SameSite=None, or unset where Lax isn't the default
+B -> K: POST /transfer
+    Origin: https://evil.example
+    Sec-Fetch-Site: cross-site
+    Cookie: __Host-sid=Kx9vQ2…
+K --> B: 200 OK: money moved {err}
+end
+```
+
+For modern apps, I don’t consider CSRF a major threat, as long as you **set SameSite yourself** (legacy systems may still be exposed). Two corrections to common folklore, though:
+
+- **Not every browser defaults to Lax.** Chrome and Edge treat a cookie without a SameSite attribute as Lax; other browsers don’t. Set it explicitly, every time.
+- **SameSite is about sites, not origins.** `app.example.com` and `api.example.com` are the same site, so Lax cookies flow between them and SameSite protects you. If your frontend and API are on **different sites** (`myapp.vercel.app` calling `api.myapp.com`), a Lax cookie won’t be sent at all; you will need `SameSite=None; Secure`, and with it, a real CSRF defence.
+
+And one thing that is **not** a CSRF defence: **CORS**. As we saw in the [HTTP chapter](/backend/http/), a cross-site form POST is a *simple request*: the browser sends it, your server runs it, and CORS only hides the response from the attacker’s page. The money has already moved.
+
+The real second layer is to **check where the request came from**. Browsers attach `Origin` to every cross-origin POST, and every current major browser sends **Fetch Metadata** headers such as `Sec-Fetch-Site` (`same-origin`, `same-site`, `cross-site` or `none` for a typed URL). JavaScript can’t forge either. So: let safe methods through, and refuse state-changing requests that a browser says came from somewhere you don’t trust.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="middleware/cross-origin.js (Express 5)"
+const SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);
+const TRUSTED = new Set(['https://app.example.com']);
+
+export function crossOriginProtection(req, res, next) {
+  if (SAFE.has(req.method)) return next();
+  const site = req.get('Sec-Fetch-Site');
+  const origin = req.get('Origin');
+  if (site === 'same-origin' || site === 'none') return next(); // our own pages, or a typed URL
+  if (origin && TRUSTED.has(origin)) return next();             // our frontend on another origin
+  if (!site && !origin) return next();                          // not a browser: no cookies to abuse
+  res.status(403).json({ error: 'cross-origin request blocked' });
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="middleware.py (FastAPI)"
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+SAFE = {"GET", "HEAD", "OPTIONS"}
+TRUSTED = {"https://app.example.com"}
+
+@app.middleware("http")
+async def cross_origin_protection(request: Request, call_next):
+    if request.method not in SAFE:
+        site = request.headers.get("sec-fetch-site")
+        origin = request.headers.get("origin")
+        allowed = (
+            site in ("same-origin", "none")      # our own pages, or a typed URL
+            or origin in TRUSTED                 # our frontend on another origin
+            or (site is None and origin is None) # not a browser: no cookies to abuse
+        )
+        if not allowed:
+            return JSONResponse({"error": "cross-origin request blocked"}, status_code=403)
+    return await call_next(request)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="crossorigin.go (net/http)"
+var trusted = map[string]bool{"https://app.example.com": true}
+
+func crossOriginProtection(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			next.ServeHTTP(w, r)
+			return
+		}
+		site, origin := r.Header.Get("Sec-Fetch-Site"), r.Header.Get("Origin")
+		if site == "same-origin" || site == "none" || trusted[origin] || (site == "" && origin == "") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "cross-origin request blocked", http.StatusForbidden)
+	})
+}
+```
+
+Go 1.25 added the same idea to the standard library as `http.CrossOriginProtection`.
+
+</Tab>
+</Tabs>
+
+This only works if your **GET handlers never change anything**, which the HTTP chapter’s rule about safe methods already demands. Server-rendered apps with classic HTML forms often add a third layer, the **synchronizer token**: a random value embedded in every form and checked on submit, which a page on another site can’t read.
+
+## Server-Side Request Forgery (SSRF)
+
+**SSRF** is the attack you invite whenever your backend **fetches a URL the user supplies**: a webhook target, a "preview this link" feature, an image importer, a PDF renderer. The attacker supplies an **internal** address: `http://localhost:6379`, a private admin service, or the cloud **metadata endpoint** at `169.254.169.254`, which hands out information about the machine and, on older configurations, temporary credentials. Your server makes the request from **inside** your network, where firewalls trust it.
+
+```sequence title="SSRF: your server fetches whatever it is pointed at"
+A: Attacker [attacker]
+S: API server [server] (inside your VPC)
+M: Metadata [cloud] (169.254.169.254)
+A -> S: POST /link-previews
+    url: http://169.254.169.254/latest/meta-data/
+S -> M: GET /latest/meta-data/
+note over S,M: IMDSv1 answers any plain GET {warn}
+M --> S: 200 OK: instance details {err}
+S --> A: 200 OK: a "preview" of it {err}
+```
+
+Defences:
+
+- **Check the address you actually connect to**, not the hostname you were given. `internal.example.com` can resolve to `10.0.0.5`, and a hostname can resolve to a public IP when you check and a private one when you connect (**DNS rebinding**). Reject loopback, private, link-local and unspecified addresses at connect time.
+- **Re-check after every redirect**, or don’t follow redirects at all: a public URL can answer `302 Location: http://127.0.0.1/`.
+- **Allow only the schemes and ports you need**: `https` on 443, usually. No `file://`, no `gopher://`.
+- **Harden the target**: on AWS, require **IMDSv2**, which only answers requests that first obtain a session token with a PUT, something a simple SSRF can’t do.
+- **Isolate the fetcher**: route these requests through an egress proxy, or run them in a service that has nothing worth stealing.
+
+In Go, the dialer’s `Control` hook runs after DNS resolution, for every connection, including those made after a redirect, which makes it the right place for the check:
+
+```go title="safefetch.go" del={1} ins={2-23}
+resp, err := http.Get(userURL) // fetches anything, including 169.254.169.254
+dialer := &net.Dialer{
+	Timeout: 5 * time.Second,
+	Control: func(network, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address) // the resolved IP, not the name
+		if err != nil {
+			return err
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil {
+			return err
+		}
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("blocked address %s", ip)
+		}
+		return nil
+	},
+}
+client := &http.Client{
+	Timeout:   10 * time.Second,
+	Transport: &http.Transport{DialContext: dialer.DialContext}, // no proxy: we dial directly
+}
+```
+
+Validate the scheme and port of `userURL` before calling `client.Get`, and treat the response as untrusted data too. We will meet SSRF again in the [webhooks chapter](/backend/webhooks/), where users hand you URLs by design.
+
+## Dangerous Misconfigurations
+
+### Secrets in source code
+
+API keys, database passwords, encryption keys and JWT secrets must **never be committed** to Git; anyone with repository access would gain access to your database, services and users. Keep them in **environment variables** or a **secrets manager**. And **deleting a committed secret isn’t enough**: it lives on in the **commit history**. **Rotate** it immediately. Secret scanners (GitHub’s push protection, gitleaks) catch most of these before they land.
+
+### Debug mode in production
+
+Locally, the log level is **debug**: detailed errors with **stack traces** (function names, file names, code structure), **raw SQL**, pool settings, even user data. In production it must be **info** or higher. Otherwise, a breach of your logs reveals your code, your data and your database. The same goes for responses: Express’s default error handler, for example, includes the stack trace in the response unless `NODE_ENV` is `production`. Errors shown to users should say what went wrong in general terms, never how your code is built.
+
+### Security headers
+
+**CSP** we have met. **HSTS** (`Strict-Transport-Security`) tells browsers to use HTTPS only. `X-Frame-Options`, or CSP’s `frame-ancestors`, stops other sites from embedding yours in an **iframe**, which protects users from **clickjacking**. Most frameworks offer **security middleware** that sets all the standard headers, often in **one line**: Helmet for Express, `SecurityMiddleware` in Django, the `Secure` middleware in Echo and the `secure` add-on for Gin. Turn it on, and check what it sends:
+
+```text frame="terminal" title="curl -sI http://localhost:3000/   (Express 5 with app.use(helmet()), trimmed)"
+HTTP/1.1 200 OK
+Content-Security-Policy: default-src 'self';base-uri 'self';font-src 'self' https: data:;…
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Resource-Policy: same-origin
+Referrer-Policy: no-referrer
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+X-Content-Type-Options: nosniff
+X-Frame-Options: SAMEORIGIN
+X-XSS-Protection: 0
+Content-Type: application/json; charset=utf-8
+```
+
+Notice what is missing: Express’s default `X-Powered-By: Express`, which Helmet removes, so you don’t advertise your stack. And notice `X-XSS-Protection: 0`: the old browser "XSS filter" caused more problems than it solved, so the modern advice is to switch it off and rely on CSP.
+
+## Going deeper: Dependencies Are Code Too
+
+Most of the code running in your service was written by someone else: every npm, Go, Python or Rust package, and their dependencies. That is why **Software Supply Chain Failures** has its own category in the 2025 Top 10. Pin versions with **lock files**, enable automated **vulnerability scanning** (GitHub’s Dependabot, `npm audit`, `pip-audit`, `govulncheck`), update regularly rather than in one terrifying jump a year, and be suspicious of new, little-used packages with names very similar to popular ones (**typosquatting**). The [DevOps chapter](/backend/devops/) returns to this as **supply-chain security**.
+
+## Boundaries and Defence in Depth
+
+Step back and you will see that **every vulnerability involves data crossing a boundary**: between systems, privilege levels, languages and **trust zones**. SQL injection is untrusted input crossing into the query language. XSS is user Markdown crossing into HTML. SSRF is a user’s URL crossing into your private network. Broken authorization is a request crossing the line between what different users may access. Ask three questions, every time you write code:
+
+1. **Where is data crossing a boundary?**
+2. **What am I assuming about this data?**
+3. **What if those assumptions are wrong?**
+
+Ask them often enough and you will avoid the **vast majority** of the vulnerabilities modern backends suffer from. Then build **layers**, so that an attacker has to beat **all of them at once**:
+
+```stack title="Defence in depth: each layer catches what the one before missed"
+1 | Input validation | exactly the expected shape, at the edge
+2 | Parameterized operations | data never becomes code
+3 | Authorization at access | ownership checked in every query
+4 | Least privilege | the app’s DB user can’t DROP; no unused secrets
+5 | Headers and policies | CSP, HSTS, cookie flags, CORS
+6 | Monitoring and alerts | notice what got through {accent}
+```
+
+1. **Input validation**: the first line, right after routing. Data leaving it should have **exactly** the expected shape (the [validation chapter](/backend/validation-and-transformation/)).
+2. **Parameterized operations** for databases and operating-system calls, never string concatenation.
+3. **Authorization at the point of access**, where the data is read or written.
+4. **Least privilege**: the database user can’t drop tables, the service can’t read secrets it doesn’t need, so a successful attack reaches less.
+5. **Security headers and policies**: CORS, CSP, cookie flags, the rest, to limit the damage if something slips through.
+6. **Monitoring and logging** of suspicious activity, with alerts.
+
+Security isn’t a feature you learn and implement once. It is **paranoia**, and the mindset you bring to every line of code: **always think about boundaries and assumptions**.
+
+## Looking Back
+
+| Threat | Root cause | Main defence |
+| --- | --- | --- |
+| SQL / NoSQL / command injection | Data treated as code | Parameterized queries, argument arrays, type validation |
+| Weak password storage | Plain text, fast hashes | Salted **Argon2id** or bcrypt with a tuned cost |
+| Session hijacking | Guessable IDs, readable cookies | Long secure random IDs; HttpOnly, Secure, SameSite, `__Host-` |
+| JWT pitfalls | Hard revocation, readable payload, trusted `alg` | Prefer sessions; short tokens plus refresh; pin the algorithm |
+| Brute force, credential stuffing | No limits, reused passwords | Layered rate limits; MFA |
+| BOLA / IDOR | Authorization only at routing | Ownership in the query; 404, not 403 |
+| BFLA | Security through obscurity | Role middleware; default deny |
+| XSS | User content as code | Escape by default; sanitise allowed HTML; CSP as the last line |
+| CSRF | Cookies on cross-site requests | SameSite set explicitly; Origin and Fetch Metadata checks |
+| SSRF | Fetching user-supplied URLs from inside | Check the resolved IP at connect time; IMDSv2; isolation |
+| Misconfiguration | Secrets in Git, debug output, no headers | Secrets managers and rotation; info logs; security middleware |
+
+<KeyPoints title="Remember">
+
+- Every vulnerability is an **assumption** about data crossing a **boundary**. Find yours before attackers do.
+- **Injection** is data becoming code. Parameters and argument arrays keep it data; escaping by hand does not.
+- Hash passwords with **Argon2id** (or bcrypt): salted, slow, tunable. Never MD5 or SHA-256.
+- Session cookies: long random IDs, **HttpOnly**, **Secure**, **SameSite=Lax**, ideally a `__Host-` name.
+- **Broken access control** is OWASP’s number one: check ownership **in the query**, answer **404**, default deny.
+- **XSS**: escape by default, sanitise any HTML you allow, and keep a nonce-based **CSP** behind it.
+- **CSRF**: set SameSite explicitly, and check `Origin` and `Sec-Fetch-Site` on writes. CORS is not a CSRF defence.
+- **SSRF**: validate the **resolved IP** at connect time, not the hostname, and harden what sits inside your network.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| OWASP Top 10 | OWASP’s ranking of the most critical web application risks; current edition 2025. |
+| Injection | Input interpreted as code by another system. |
+| Parameterized query | A query with separate value slots; values are sent apart from the SQL and never parsed as SQL. |
+| Argument injection | A value passed to a program being read as an option, for example because it starts with `-`. |
+| Salt | Random per-user data hashed with the password. |
+| Rainbow table | Precomputed hashes of common passwords. |
+| Argon2id / bcrypt | Slow, tunable password-hashing algorithms; Argon2id is also memory-hard. |
+| Credential stuffing | Trying leaked email–password pairs on other sites. |
+| Password spraying | Trying one common password across many accounts. |
+| Same site | Two URLs with the same scheme and registrable domain, such as `app.example.com` and `api.example.com`. |
+| BOLA / IDOR | Accessing another user’s objects by changing an ID. |
+| BFLA | Calling functions above your privilege level. |
+| XSS | Running attacker JavaScript in a victim’s browser on your site. |
+| CSP | A header restricting what a page may load and run. |
+| CSRF | Tricking a browser into sending authenticated requests. |
+| Fetch Metadata | Browser-set `Sec-Fetch-*` request headers saying where a request came from. |
+| SSRF | Making a server send requests to destinations the attacker chooses, often internal ones. |
+| Defence in depth | Several independent layers of protection. |
+
+## Check Your Understanding
+
+<MCQ q="Why is SHA-256 with a unique salt per user still a poor way to store passwords?" options={["Salts must be kept secret, and they rarely are", "SHA-256 is fast, so a GPU can still try billions of guesses per second against each user", "SHA-256 has known collisions for short inputs", "Salted hashes can’t be verified at login"]} answer={1}>
+
+Salts defeat precomputed rainbow tables and force the attacker to work on each user separately, but they don’t make each guess any slower. Password hashes such as Argon2id and bcrypt are slow (and, for Argon2id, memory-hungry) by design.
+
+</MCQ>
+
+<MCQ q="A link-preview endpoint checks that the URL’s hostname isn’t `localhost` and isn’t an IP address in a private range, then fetches it. Why is that not enough to stop SSRF?" options={["Attackers can use HTTPS to hide the hostname", "A public hostname can resolve, or redirect, to a private address after the check", "SSRF only works over UDP", "Private ranges can’t be detected in IPv6"]} answer={1}>
+
+The check looks at the name; the connection goes to whatever that name resolves to at connect time, and to wherever a redirect points. Validate the actual IP in the dialer, for every connection.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What single question does an attacker ask?">
+
+"Where did the developer make an assumption?"
+
+</Question>
+
+<Question q="Explain why `' OR '1'='1' --` returns every user.">
+
+The quote closes the string (email = '', false); OR '1'='1' is always true; -- comments out the trailing quote. False OR true matches every row.
+
+</Question>
+
+<Question q="How do parameterized queries prevent injection?">
+
+The query and the values are sent separately: the database parses the SQL first, then receives the values as values, so they are never parsed as SQL.
+
+</Question>
+
+<Question q="Why can’t a table or column name be a parameter, and what do you do instead?">
+
+Parameters can only stand for values. Map the user’s choice through an allow-list of known column names, and never interpolate their string.
+
+</Question>
+
+<Question q="How do you prevent command injection, and what is argument injection?">
+
+Pass the program and an argument array directly to the process, without a shell. Argument injection is a value that starts with `-` being read as an option; avoid it by generating file names yourself and validating inputs.
+
+</Question>
+
+<Question q="Why are salts needed, and why are slow hashes needed even with salts?">
+
+Salts defeat rainbow tables by making identical passwords hash differently. Slow (and memory-hard) hashes defeat GPU brute force by making every guess expensive.
+
+</Question>
+
+<Question q="What do HttpOnly, Secure and SameSite each protect against?">
+
+HttpOnly: theft of the cookie by XSS (not its use). Secure: interception over plain HTTP. SameSite: CSRF.
+
+</Question>
+
+<Question q="Name three problems with JWTs and the usual mitigations.">
+
+Hard revocation (blacklists, or short access tokens with refresh tokens); a readable payload (never put secrets in it); a self-declared algorithm (always pin the expected algorithm when verifying).
+
+</Question>
+
+<Question q="Describe the three layers of login rate limiting, and the risk of hard lockouts.">
+
+Per IP (e.g. 10/min), per account (slow down or challenge after e.g. 5 failures in 15 minutes), and global (e.g. 100 failed logins/min, then alert, block and CAPTCHA). Hard lockouts let attackers lock real users out on purpose.
+
+</Question>
+
+<Question q="What is BOLA, and why return 404 instead of 403?">
+
+Authorization checked at routing but not at the data, letting users access others’ objects. 403 confirms the object exists; 404 reveals nothing.
+
+</Question>
+
+<Question q="Why are UUIDs not a fix for IDOR?">
+
+They make IDs hard to guess, but IDs still leak through links, logs and emails. Only the ownership check stops someone using an ID that isn’t theirs.
+
+</Question>
+
+<Question q="What is BFLA, and why is obscurity not protection?">
+
+Unprotected higher-privilege functions. A hidden URL can be discovered, for example by watching traffic or reading the frontend’s JavaScript.
+
+</Question>
+
+<Question q="Why is stripping script tags not enough to stop XSS?">
+
+Script can run without a script tag: event handlers such as onerror, javascript: URLs, SVG. Escape by default, and sanitise allowed HTML with an allow-list library.
+
+</Question>
+
+<Question q="Why is CORS not a CSRF defence, and what is?">
+
+A cross-site form POST is a simple request: it is sent and executed, and CORS only hides the response. Defences: SameSite cookies set explicitly, plus checking Origin and Sec-Fetch-Site on state-changing requests (or synchronizer tokens).
+
+</Question>
+
+<Question q="Which category tops the OWASP Top 10:2025, and which attacks from this chapter does it include?">
+
+A01 Broken Access Control. It covers BOLA and IDOR, BFLA, CSRF and SSRF.
+
+</Question>
+
+<Question q="What is the root cause shared by SQL injection and XSS?">
+
+User-supplied data being treated as code.
+
+</Question>
+
+<Question q="What three questions should you ask about every piece of code?">
+
+Where is data crossing a boundary? What am I assuming about it? What if I am wrong?
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [PortSwigger Web Security Academy](https://portswigger.net/web-security), from the makers of **Burp Suite**: a comprehensive and **completely free** catalogue of vulnerabilities with theory and **hands-on labs**, covering SQL injection, XSS, CSRF, clickjacking, SSRF, OS command injection, authentication and OAuth flaws, JWT attacks and more. I learned a great deal from it.
+- [OWASP Top 10:2025](https://top10.owasp.org/2025/): the ranking this chapter follows, with a page per category.
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/): best and bad practices for each area. I have read them several times. Start with these:
+  - [Password Storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+  - [SQL Injection Prevention](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html)
+  - [Cross Site Scripting Prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html)
+  - [Cross-Site Request Forgery Prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+  - [Server-Side Request Forgery Prevention](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+  - [Session Management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+- [MDN: Set-Cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie): every cookie attribute, including SameSite and the `__Host-` prefix.
+- [MDN: Content Security Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP): directives, nonces and reporting.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Mindset | Paranoia; find your own assumptions before attackers do. |
+| OWASP | The 2025 Top 10: access control first, then misconfiguration and supply chain. |
+| Injection | Keep data as data: parameters, argument arrays, type validation. |
+| Passwords | Argon2id or bcrypt, salted and slow; run it off the event loop. |
+| Sessions | Random IDs; HttpOnly, Secure, SameSite=Lax; rotate at login. |
+| Authentication | Use a provider; careful with JWTs; layered rate limits; MFA. |
+| Authorization | Check at the point of access; 404 not 403; roles; default deny; tests; audit logs. |
+| Browser attacks | Escape and sanitise against XSS, CSP as backup; SameSite and Fetch Metadata against CSRF. |
+| SSRF | Validate the resolved IP at connect time; IMDSv2; isolate the fetcher. |
+| Configuration | No secrets in Git; no debug in production; security headers. |
+| Strategy | Boundaries and assumptions; defence in depth. |

@@ -1,0 +1,589 @@
+---
+title: "TikTok (Short-Video Feed)"
+kind: case
+number: 47
+level: hard
+module: cases-hard
+summary: "An endless, personalised feed of short videos that starts playing instantly: candidate generation from several sources, multi-objective ranking and diversity re-ranking, a real-time loop from watch events back into features and models, cold start in waves, and prefetching so every swipe feels instant."
+---
+
+A short-video feed has no "following" page to fall back on. You open the app and a video is already playing; you swipe and the next one is there. Behind each swipe the system must pick, from hundreds of millions of videos, the handful this person is most likely to watch to the end, and it must learn from what they did ten seconds ago. That splits the design into two halves that meet at the feed service: a **recommendation pipeline** that narrows millions to eight in tens of milliseconds, and a **delivery path** that has the next videos' first seconds on the phone before the user asks for them.
+
+<Outcomes>
+
+- Size the serving load in feed requests and model scores per second, and the egress in terabits.
+- Explain the funnel: candidate generation, ranking, re-ranking, and why each stage exists.
+- Write a feed builder that merges candidate sources, scores by weighted objectives and diversifies.
+- Close the loop from watch events to real-time features and continuously trained models.
+- Handle cold start for new videos and new users, and make swiping feel instant with prefetching.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- A personalised, endless **For You** feed of short videos.
+- Upload videos; like, share, comment, follow.
+- Recommendations react **within the session** to what the user watches and skips.
+- New videos get a fair chance to be seen.
+
+</div>
+<div>
+
+#### Non-functional
+
+- The next video starts with **no visible wait**.
+- Feed requests answered in **under 100 ms** at p99.
+- Very high read volume and egress, worldwide.
+- The feed degrades gracefully: never empty, even if the ranker is down.
+
+</div>
+</Columns>
+
+Out of scope: transcoding and adaptive streaming (see the [video streaming](/system-design/cases/video-streaming/) case), comments, live streams and ads.
+
+## 2. Estimates
+
+Assume **1 billion daily active users** watching **100 videos each per day**, feeds fetched in **batches of 8**, about **500 candidates** scored per batch, and about **5 MB** downloaded per view (roughly 30 seconds at 1.3 Mbps).
+
+```text title="Back of the envelope"
+Views        1 B × 100 = 100 B/day ÷ 86,400 s          ≈ 1.16 M views/s
+Feed calls   1.16 M ÷ 8 per batch                       ≈ 145,000 requests/s, peaks ≈ 290,000/s
+Scoring      145,000 × 500 candidates                   ≈ 72 M model scores/s
+Events       ~5 per view (start, progress, end, like…)  ≈ 5.8 M events/s ≈ 100 TB/day at 200 B
+Egress       100 B views × 5 MB                         = 500 PB/day ≈ 46 Tbps on average
+Uploads      30 M/day                                   ≈ 350/s, each transcoded into several renditions
+```
+
+The conclusions:
+
+1. **Scoring is the expensive part of serving.** Seventy million model evaluations a second cannot afford to look at every video, which is why a cheap retrieval stage cuts millions down to hundreds first, and why ranking runs batched on accelerators.
+2. **Egress dwarfs everything else.** At tens of terabits per second, video bytes come from CDN caches near the user, never from the origin. The feed service only returns IDs and URLs.
+3. **Events are a firehose.** Five million a second is a streaming problem: they go through a log, are aggregated into features in seconds, and train models continuously.
+
+## 3. API
+
+```wire http label="GET https://api.short.example/v1/feed?count=2" dir="server → client" title="200 OK: a batch of videos (2 here; the app asks for 8)"
+HTTP/1.1 200 OK  # Batch for GET /v1/feed?count=2&cursor=s_81f2
+Content-Type: application/json  # How to read the body
+Cache-Control: no-store  # Personal and one-time: never cached
+Content-Length: 202  # ^
+  # Empty line: headers end
+{"items":[{"id":"v_9k2","creator":"@chef_ali","hls":"https://v.cdn.example/v_9k2/master.m3u8"},{"id":"v_4hd","creator":"@lhr_cricket","hls":"https://v.cdn.example/v_4hd/master.m3u8"}],"cursor":"s_81f3"}  # Exactly 202 bytes
+```
+
+The feed returns **IDs and playback URLs**, not video. The app starts fetching the first segments of every item in the batch at once.
+
+```wire http label="POST https://api.short.example/v1/events" dir="client → server" title="Watch events, batched every few seconds"
+POST /v1/events HTTP/1.1  # Fire and forget
+Host: api.short.example  # Same API, different path
+Content-Type: application/json  # How to read the body
+Content-Length: 137  # ^
+  # Empty line: headers end
+{"session":"s_81f2","events":[{"v":"v_9k2","t":"watch","ms":14200,"loops":2},{"v":"v_9k2","t":"like"},{"v":"v_4hd","t":"skip","ms":900}]}  # Exactly 137 bytes
+```
+
+The server answers `202 Accepted` as soon as the batch is on the event stream. Watching for 14.2 seconds and looping twice is a far stronger signal than a like; skipping after 0.9 seconds is a strong negative one.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `GET /v1/feed?count=&cursor=` | Next batch of the For You feed | `200` | `401`, `429` |
+| `POST /v1/events` | Batched watch, skip, like, share events | `202` | `400` malformed, `413` batch too large |
+| `POST /v1/videos` | Start an upload (returns a resumable upload URL) | `201` | `400`, `413` |
+| `POST /v1/videos/{id}/likes` | Like | `204` (idempotent) | `404` |
+| `PUT /v1/follows/{creatorId}` | Follow | `204` (idempotent) | `404` |
+
+## 4. Data model
+
+Four stores, each matching how it is read:
+
+```sql title="videos.sql: video metadata (sharded by video_id)"
+CREATE TABLE videos (
+  video_id     bigint PRIMARY KEY,      -- time-ordered ID
+  creator_id   bigint NOT NULL,
+  duration_ms  int    NOT NULL,
+  topics       text[] NOT NULL,         -- from classifiers, used for diversity and filters
+  region       text   NOT NULL,
+  status       text   NOT NULL,         -- uploaded, checked, live, removed
+  created_at   timestamptz NOT NULL
+);
+```
+
+```text title="Feature store (key-value, in memory)"
+user:{id}:recent      last 200 watched video IDs with watch fraction    updated within seconds
+user:{id}:topics      decayed interest per topic                         updated within seconds
+video:{id}:stats      views, completion rate, likes per view (1 h, 24 h) updated within a minute
+user:{id}:seen        Bloom filter of videos already shown               checked on every request
+```
+
+**Embeddings** (one vector per user and per video, produced by the models) live in a [vector index](/system-design/cases/vector-database/) for nearest-neighbour retrieval. **Events** live in an append-only log partitioned by user ID, so one user's events stay in order for session features, and they are kept in cheap storage for training.
+
+The seen-set is a Bloom filter rather than a list because it is checked hundreds of times per request and must stay small. A false positive only hides one video the user had not actually seen, which is harmless; a false negative is impossible, so the feed never repeats.
+
+## 5. Architecture
+
+```arch title="For You feed: retrieve, rank, serve; every view feeds back in"
+direction down
+app: App [mobile]
+cdn: Video CDN [cdn] (first seconds prefetched)
+feed: Feed service [service] (stateless)
+cand: Candidate sources [search] (ANN, follows, trending, fresh)
+rank: Ranker [cpu] (multi-task model)
+fs: Feature store [cache] (user and video features)
+ev: Event stream [stream] (views, skips, likes)
+train: Online training [worker] (updates models)
+app -> feed: next batch {main}
+feed -> cand: retrieve {main}
+feed -> rank: score {main}
+rank -> fs
+app -> cdn: prefetch
+app ~> ev: events
+ev ~> fs: real-time features
+ev ~> train
+train ~> rank: new weights
+```
+
+The **feed service** orchestrates one request: ask the **candidate sources** in parallel, merge, send the survivors to the **ranker**, re-rank and return. The ranker reads user and video features from the **feature store**. The app reports what happened through the **event stream**, which updates features within seconds and feeds **online training**, so models are refreshed continuously instead of once a night. ByteDance described this kind of real-time training loop in its 2022 paper on Monolith, its recommendation training system. Video bytes never touch these services: the app fetches them from the **CDN**.
+
+Press Play to follow a batch being served and a view being learned from:
+
+<Viz kind="flow" spec={{"nodes":[["u","App",70,190,"client"],["fyp","Feed service",270,190,"svc"],["cg","Candidate generation (ANN)",480,60,"svc"],["rk","Ranking model",480,190,"svc"],["fs","Feature store",700,120,"cache"],["ev","Event stream",480,330,"queue"],["cdn","Video CDN",270,40,"cdn"]],"scenarios":[{"name":"Serve the feed","steps":[["u","fyp","next batch","Requested before the current batch runs out."],["fyp","cg","candidates","Thousands of candidates from several sources: similar embeddings, followed creators, trending, fresh uploads."],["fyp","rk","score candidates","Predict watch time, like and share probability."],["rk","fs","user + video features","Including what you skipped 30 seconds ago."],["fyp","u","8 videos","Diversified so the feed doesn’t repeat one topic.","ok"],["u","cdn","prefetch first seconds of next videos","This is why swiping feels instant.","ok"]]},{"name":"Learn from you","steps":[["u","ev","watched 100%, rewatched","Watch time is the strongest signal.","async"],["ev","fs","update real-time features","The next batch already reflects it.","async"],["ev","rk","online training","Models update continuously, not only nightly.","async"]]}]}} />
+
+### Serving one batch
+
+```sequence title="Serving one batch"
+A: App [mobile]
+F: Feed service [service]
+C: Candidate sources [search]
+R: Ranker [cpu]
+A -> F: next 8 (cursor)
+par each source
+F -> C: up to 200 each
+C --> F: IDs
+end
+note over F: Merge, dedupe, drop seen
+F -> R: ~500 candidates
+R --> F: predicted watch, like, share
+note over F: Weight, diversify, add 1 fresh
+F --> A: 8 videos {ok}
+```
+
+The app asks for the next batch while two or three videos of the current one are still unwatched, so the request's latency is hidden behind viewing time. Each source has a deadline; a source that is late is simply left out of this batch.
+
+## 6. The funnel: retrieve, rank, re-rank
+
+Scoring every video for every request is impossible, so the work is a funnel with a cheaper, wider stage in front of each expensive, narrow one:
+
+- **Candidate generation** asks several sources for a few hundred IDs each: the nearest videos to the user's embedding (an ANN lookup), new posts from followed creators, what is trending in the user's region and language, and fresh uploads that need an audience. Each source is cheap and recall-oriented: its job is to not miss good videos.
+- **Ranking** runs one large model over the ~500 survivors. It is trained on many objectives at once and predicts, for this user and this video, how long they will watch, and the chance they like, share, comment or follow. Those predictions are combined with **weights** that encode what the product values.
+- **Re-ranking** fixes what a per-item score cannot see: eight cooking videos in a row, or three from the same creator. It also enforces policy (no removed or region-blocked videos) and reserves a slot for **exploration**.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="feed.js"
+// Stage 1: candidate generation. Each source returns video IDs in its own order of preference.
+export function gatherCandidates(sources, seen, quota) {
+  const found = new Map();                         // video ID -> the sources that proposed it
+  for (const { name, ids } of sources) {
+    let taken = 0;
+    for (const id of ids) {
+      if (taken === quota) break;                  // no single source may flood the pool
+      if (seen.has(id)) continue;                  // never show a video twice
+      if (!found.has(id)) { found.set(id, []); taken++; }
+      found.get(id).push(name);
+    }
+  }
+  return found;
+}
+
+// Stage 2: ranking. The model predicts several outcomes; the weights are a product decision.
+const WEIGHTS = { watch: 1, like: 2, share: 4 };
+const value = (p) => WEIGHTS.watch * p.watch + WEIGHTS.like * p.like + WEIGHTS.share * p.share;
+
+// Stage 3: re-ranking. Greedily pick the best, discounting repeats of a creator or a topic.
+export function diversify(scored, k) {
+  const picked = [], left = [...scored];
+  while (picked.length < k && left.length) {
+    let best = 0, bestScore = -Infinity;
+    left.forEach((v, i) => {
+      let s = v.score;
+      if (picked.some((p) => p.creator === v.creator)) s *= 0.5;        // creator already in this batch
+      if (picked.slice(-2).some((p) => p.topic === v.topic)) s *= 0.8;  // same topic just before
+      if (s > bestScore) { best = i; bestScore = s; }
+    });
+    picked.push(left.splice(best, 1)[0]);
+  }
+  return picked;
+}
+
+export function buildFeed({ sources, fresh, seen, catalog, predict, k = 8, explore = 1 }) {
+  const candidates = gatherCandidates(sources, seen, 200);
+  const scored = [...candidates.keys()].map((id) => ({ id, ...catalog[id], score: value(predict(id)) }));
+  const feed = diversify(scored, k - explore).map((v) => v.id);
+  for (const id of fresh) {                        // exploration: new videos get a small audience
+    if (feed.length === k) break;
+    if (!seen.has(id) && !feed.includes(id)) feed.push(id);
+  }
+  return feed;
+}
+
+const catalog = {
+  v1: { creator: 'c1', topic: 'cricket' }, v2: { creator: 'c1', topic: 'cricket' },
+  v3: { creator: 'c2', topic: 'cooking' }, v4: { creator: 'c3', topic: 'cricket' },
+  v5: { creator: 'c4', topic: 'comedy' },  v6: { creator: 'c5', topic: 'cooking' },
+  v7: { creator: 'c6', topic: 'travel' },
+};
+const predictions = {                              // from the ranking model, per user and video
+  v1: { watch: 0.62, like: 0.10, share: 0.02 }, v2: { watch: 0.60, like: 0.09, share: 0.02 },
+  v3: { watch: 0.45, like: 0.05, share: 0.01 }, v4: { watch: 0.55, like: 0.08, share: 0.03 },
+  v5: { watch: 0.50, like: 0.04, share: 0.05 },
+};
+const feed = buildFeed({
+  sources: [
+    { name: 'similar', ids: ['v1', 'v2', 'v4', 'v6'] },   // nearest videos to the user's embedding
+    { name: 'following', ids: ['v2', 'v3'] },             // new posts from followed creators
+    { name: 'trending', ids: ['v5', 'v1'] },              // popular in the user's region
+  ],
+  fresh: ['v7'], seen: new Set(['v6']), catalog, predict: (id) => predictions[id], k: 5,
+});
+console.log(feed);   // [ 'v1', 'v5', 'v4', 'v3', 'v7' ]: v2 lost to its creator's v1; v6 already seen
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="feed.py"
+# Stage 1: candidate generation. Each source returns video IDs in its own order of preference.
+def gather_candidates(sources, seen, quota):
+    found = {}                                     # video ID -> the sources that proposed it
+    for name, ids in sources:
+        taken = 0
+        for vid in ids:
+            if taken == quota:
+                break                              # no single source may flood the pool
+            if vid in seen:
+                continue                           # never show a video twice
+            if vid not in found:
+                found[vid] = []
+                taken += 1
+            found[vid].append(name)
+    return found
+
+# Stage 2: ranking. The model predicts several outcomes; the weights are a product decision.
+WEIGHTS = {"watch": 1, "like": 2, "share": 4}
+
+def value(p):
+    return sum(WEIGHTS[k] * p[k] for k in WEIGHTS)
+
+# Stage 3: re-ranking. Greedily pick the best, discounting repeats of a creator or a topic.
+def diversify(scored, k):
+    picked, left = [], list(scored)
+    while len(picked) < k and left:
+        def adjusted(v):
+            s = v["score"]
+            if any(p["creator"] == v["creator"] for p in picked):
+                s *= 0.5                           # creator already in this batch
+            if any(p["topic"] == v["topic"] for p in picked[-2:]):
+                s *= 0.8                           # same topic just before
+            return s
+        best = max(left, key=adjusted)             # first of equals wins, as in the other versions
+        left.remove(best)
+        picked.append(best)
+    return picked
+
+def build_feed(sources, fresh, seen, catalog, predict, k=8, explore=1):
+    candidates = gather_candidates(sources, seen, 200)
+    scored = [{"id": vid, **catalog[vid], "score": value(predict(vid))} for vid in candidates]
+    feed = [v["id"] for v in diversify(scored, k - explore)]
+    for vid in fresh:                              # exploration: new videos get a small audience
+        if len(feed) == k:
+            break
+        if vid not in seen and vid not in feed:
+            feed.append(vid)
+    return feed
+
+
+catalog = {
+    "v1": {"creator": "c1", "topic": "cricket"}, "v2": {"creator": "c1", "topic": "cricket"},
+    "v3": {"creator": "c2", "topic": "cooking"}, "v4": {"creator": "c3", "topic": "cricket"},
+    "v5": {"creator": "c4", "topic": "comedy"},  "v6": {"creator": "c5", "topic": "cooking"},
+    "v7": {"creator": "c6", "topic": "travel"},
+}
+predictions = {                                    # from the ranking model, per user and video
+    "v1": {"watch": 0.62, "like": 0.10, "share": 0.02}, "v2": {"watch": 0.60, "like": 0.09, "share": 0.02},
+    "v3": {"watch": 0.45, "like": 0.05, "share": 0.01}, "v4": {"watch": 0.55, "like": 0.08, "share": 0.03},
+    "v5": {"watch": 0.50, "like": 0.04, "share": 0.05},
+}
+feed = build_feed(
+    sources=[
+        ("similar", ["v1", "v2", "v4", "v6"]),     # nearest videos to the user's embedding
+        ("following", ["v2", "v3"]),               # new posts from followed creators
+        ("trending", ["v5", "v1"]),                # popular in the user's region
+    ],
+    fresh=["v7"], seen={"v6"}, catalog=catalog, predict=predictions.get, k=5,
+)
+print(feed)  # ['v1', 'v5', 'v4', 'v3', 'v7']: v2 lost to its creator's v1; v6 already seen
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="feed.go"
+package feed
+
+import (
+	"math"
+	"slices"
+)
+
+type Source struct {
+	Name string
+	IDs  []string // in the source's own order of preference
+}
+
+type Video struct{ Creator, Topic string }
+
+type Prediction struct{ Watch, Like, Share float64 }
+
+// Stage 1: candidate generation. Sources are a slice, not a map, so the order is deterministic.
+func GatherCandidates(sources []Source, seen map[string]bool, quota int) []string {
+	found := map[string]bool{}
+	var order []string
+	for _, src := range sources {
+		taken := 0
+		for _, id := range src.IDs {
+			if taken == quota {
+				break // no single source may flood the pool
+			}
+			if seen[id] || found[id] {
+				continue // never show a video twice; dedupe across sources
+			}
+			found[id] = true
+			order = append(order, id)
+			taken++
+		}
+	}
+	return order
+}
+
+// Stage 2: ranking. The model predicts several outcomes; the weights are a product decision.
+func value(p Prediction) float64 { return 1*p.Watch + 2*p.Like + 4*p.Share }
+
+type scored struct {
+	id    string
+	video Video
+	score float64
+}
+
+// Stage 3: re-ranking. Greedily pick the best, discounting repeats of a creator or a topic.
+func diversify(cands []scored, k int) []scored {
+	var picked []scored
+	left := slices.Clone(cands)
+	for len(picked) < k && len(left) > 0 {
+		best, bestScore := 0, math.Inf(-1)
+		for i, v := range left {
+			s := v.score
+			for _, p := range picked {
+				if p.video.Creator == v.video.Creator {
+					s *= 0.5 // creator already in this batch
+					break
+				}
+			}
+			for _, p := range picked[max(0, len(picked)-2):] {
+				if p.video.Topic == v.video.Topic {
+					s *= 0.8 // same topic just before
+					break
+				}
+			}
+			if s > bestScore {
+				best, bestScore = i, s
+			}
+		}
+		picked = append(picked, left[best])
+		left = slices.Delete(left, best, best+1)
+	}
+	return picked
+}
+
+func BuildFeed(sources []Source, fresh []string, seen map[string]bool, catalog map[string]Video,
+	predict func(id string) Prediction, k, explore int) []string {
+	var cands []scored
+	for _, id := range GatherCandidates(sources, seen, 200) {
+		cands = append(cands, scored{id, catalog[id], value(predict(id))})
+	}
+	var feed []string
+	for _, v := range diversify(cands, k-explore) {
+		feed = append(feed, v.id)
+	}
+	for _, id := range fresh { // exploration: new videos get a small audience
+		if len(feed) == k {
+			break
+		}
+		if !seen[id] && !slices.Contains(feed, id) {
+			feed = append(feed, id)
+		}
+	}
+	return feed // with the same data as the other tabs: [v1 v5 v4 v3 v7]
+}
+```
+
+</Tab>
+</Tabs>
+
+In the example, `v2` scores second-highest on its own (0.86), but it is by the same creator as `v1` and on the same topic, so after the discounts it drops below `v5`, `v4` and `v3`. `v6` never reaches ranking because the user has seen it, and the last slot goes to the fresh upload `v7`. The weights and discounts are illustrative; in production they are tuned by A/B tests against long-term metrics such as daily return rate, not just the next swipe.
+
+## 7. Deep dives
+
+### Why several candidate sources?
+
+<Compare left="One source: embedding similarity" right="Several sources, merged with quotas">
+<div>
+
+Find the nearest videos to the user's embedding and rank them.
+
+- Simple, and often very relevant.
+- Narrows over time into a filter bubble: the user only ever sees what resembles what they already watched.
+- New videos have no engagement-trained embedding yet and are rarely retrieved.
+
+</div>
+<div>
+
+Similar videos, followed creators, regional trends, fresh uploads, each with a quota.
+
+- Each source covers a blind spot of the others; a source can fail without emptying the feed.
+- Quotas stop any one source from dominating.
+- The ranker sees a varied pool and learns from a wider range of outcomes.
+
+</div>
+</Compare>
+
+### Closing the loop in seconds
+
+A skip is the most useful thing a user tells you, and it is worthless if the next batch ignores it. Events flow from the app to the stream, and a stream processor updates the user's short-term features (recent topics, recent skips, session length) within seconds. Because the next batch is requested while the user is still watching, it already reflects the last few swipes. Models are trained continuously on the same stream, and new weights are pushed to the rankers every few minutes to hours, depending on the model. Keep the training data honest: log the features **as they were at serving time**, with the prediction, so that training does not see information from the future.
+
+### Cold start
+
+A **new video** has no engagement data, so the system cannot know if it is good. A common answer, and the one this design uses, is distribution **in waves**:
+
+```state title="A new video's distribution, in waves"
+up: Uploaded
+chk: Checked {accent}
+test: Small test audience
+wide: Wider audiences {ok}
+cap: Stays small
+up -> chk: transcoded, reviewed
+chk -> test
+test -> wide: strong engagement
+test -> cap: weak engagement
+wide -> wide: next wave
+```
+
+Show it to a small audience chosen by its content (topic classifiers, audio, the creator's past audience) through the fresh source's exploration slot; if completion and share rates beat similar videos, widen the audience, and repeat. This is a bandit: spend a little attention exploring so that good new videos can be found. A **new user** is the mirror image: start with regionally popular and diverse videos, learn quickly from the first dozen swipes, and lean on short-term session features until long-term ones exist.
+
+### Making the swipe instant
+
+The feed is returned before it is needed, and the app immediately downloads the **first second or two** of each video in the batch at a modest quality. When the user swipes, the decoder already has data:
+
+```timeline title="From swipe to first frame (illustrative)" unit="ms"
+Prefetched | 0-16 cpu "decode", 16-33 ok "first frame"
+Not prefetched | 0-60 dns "DNS + TLS", 60-180 wait "first segment", 180-300 recv "download", 300-333 ok "first frame"
+mark 100 "feels instant" {ok}
+```
+
+The trade-off is bandwidth: prefetching the start of videos the user skips wastes bytes. Prefetch only the first segment, only for the next few items, and less on metered or slow connections. Then let adaptive bitrate take over once the video plays.
+
+### When things fail
+
+The feed must never be empty. If the ranker times out, serve the candidates in a cheap fallback order (trending in region, then by source); if candidate generation fails, serve a cached, precomputed batch per region and language. The user sees a slightly worse feed, not an error.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Ranker overloaded or down | Feed latency or errors | Deadline, then fallback ordering of candidates; shed load to a lighter model |
+| One candidate source is slow | The batch waits | Per-source deadline; merge what arrived |
+| Event pipeline lag | Feed ignores recent swipes | Alert on lag; the session still uses client-side signals (skip streaks) |
+| Feedback loop narrows the feed | Filter bubble, lower long-term retention | Diversity re-ranking, exploration slots, long-term metrics in experiments |
+| A viral video overwhelms one CDN edge | Slow starts | It is the most cached object there is; pre-position popular videos; tiered caching |
+| Bad model push | Feed quality drops | Canary new models on a slice of traffic; automatic rollback on engagement metrics |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the funnel and the numbers that force it: "145,000 feed requests a second, 500 candidates each, is 72 million scores a second, so I need cheap retrieval in front of an expensive ranker." Name several candidate sources with quotas, a multi-task ranker combined with explicit weights, and a re-ranker for diversity and exploration. Then close the loop: events to stream, features updated in seconds, models trained continuously. Finish with delivery: batches fetched ahead and first seconds prefetched from the CDN. Interviewers listen for cold start, filter bubbles and a fallback when the ranker fails.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Why is the feed built in stages (candidate generation, then ranking) instead of running the ranking model over every video?" options={["Ranking models cannot handle new videos", "Scoring hundreds of millions of videos per request is far too expensive; cheap retrieval narrows the pool to hundreds first", "Candidate generation is more accurate than ranking", "To make the feed less personalised"]} answer={1}>
+
+The ranker is the most accurate and most expensive stage. Running it on every video for 145,000 requests a second is impossible. Retrieval stages are cheap and recall-oriented, so the ranker only sees a few hundred plausible candidates.
+
+</MCQ>
+
+<MCQ q="The app reports that a user skipped three cooking videos in a row. What should make the next batch reflect it?" options={["The nightly model retraining", "Real-time user features updated from the event stream within seconds, read by the ranker", "A manual block list", "The CDN cache"]} answer={1}>
+
+Short-term features (recent topics, recent skips) are updated by a stream processor within seconds and read on every ranking request. Because the next batch is requested before the current one runs out, it already includes the skips. Continuous training updates the model itself more slowly.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the number of model scores per second.">
+
+1 billion users × 100 views is 100 billion views a day, about 1.16 million a second. In batches of 8 that is about 145,000 feed requests a second, and at about 500 candidates each, about 72 million model scores a second.
+
+</Question>
+
+<Question q="Why is the seen-set a Bloom filter?">
+
+It is checked for hundreds of candidates on every request, so it must be small and fast. A Bloom filter never gives a false negative, so a watched video is never shown again. Its false positives only hide a few unseen videos, which costs nothing noticeable.
+
+</Question>
+
+<Question q="How does a brand-new video get its first viewers?">
+
+Through an exploration slot fed by a fresh-uploads source: it is shown to a small audience chosen by content signals. If its completion and share rates are strong, it is shown to progressively larger audiences in waves; if not, distribution stays small.
+
+</Question>
+
+<Question q="Why does the feed return URLs and not video data?">
+
+Egress is tens of terabits per second, which only CDN caches near users can serve. The feed service stays small and fast by returning IDs and playlist URLs; the app fetches segments from the nearest edge and prefetches the first seconds of upcoming videos.
+
+</Question>
+
+<Question q="Why log features at serving time instead of recomputing them for training?">
+
+Recomputed features can include information that did not exist when the prediction was made, such as later likes, which leaks the future into training. Logging the exact features the model saw keeps training and serving consistent.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- A funnel: several cheap candidate sources, one expensive multi-task ranker, a re-ranker for diversity, policy and exploration.
+- The weights that combine predicted outcomes are a product decision, tuned by experiments on long-term metrics.
+- Close the loop in seconds: events, stream, real-time features; train models continuously.
+- New videos are distributed in waves; new users start broad and learn fast.
+- Fetch the next batch early and prefetch first seconds from the CDN so swipes feel instant.
+- Always have a fallback feed when ranking or retrieval fails.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Monolith: Real Time Recommendation System With Collisionless Embedding Table](https://arxiv.org/abs/2209.07663): ByteDance's paper on real-time training for recommendations.
+- [Deep Neural Networks for YouTube Recommendations](https://research.google/pubs/deep-neural-networks-for-youtube-recommendations/): the classic two-stage design, candidate generation then ranking.
+- [Wide & Deep Learning for Recommender Systems](https://arxiv.org/abs/1606.07792): combining memorisation and generalisation in a ranking model.
+- [Google's recommendation systems course](https://developers.google.com/machine-learning/recommendation): candidate generation, scoring and re-ranking explained step by step.
+
+</Reading>

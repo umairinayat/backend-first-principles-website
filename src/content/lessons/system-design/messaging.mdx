@@ -1,0 +1,652 @@
+---
+title: "Async and Messaging"
+kind: concepts
+number: 4
+module: building-blocks
+summary: "Moving work out of the request path and connecting services through events: queues, pub/sub, Kafka logs, idempotency, the outbox and event sourcing."
+concepts:
+  - { id: "queues", title: "Message Queues", type: flow }
+  - { id: "pubsub", title: "Publish / Subscribe", type: flow }
+  - { id: "kafka", title: "Logs, Partitions and Consumer Groups", type: interactive }
+  - { id: "idempotency", title: "Delivery Semantics and Idempotency", type: flow }
+  - { id: "outbox", title: "Transactional Outbox and CDC", type: flow }
+  - { id: "cqrs", title: "Event Sourcing and CQRS", type: flow }
+---
+
+<Outcomes>
+
+- Explain how a visibility timeout or an ack turns a queue into at-least-once delivery, and where duplicates come from.
+- Size a worker pool and estimate a backlog with Little's law.
+- Pick between a work queue, durable pub/sub and a Kafka log for a given job.
+- Read consumer-group lag, and explain what changing the partition count does to key ordering.
+- Build an idempotent consumer and an idempotent API with a unique key in the same transaction as the work.
+- Publish events reliably with a transactional outbox, and know what event sourcing adds on top.
+
+</Outcomes>
+
+## Message Queues
+
+<Lead>A queue lets a producer hand off work and move on. Workers process jobs at their own pace, retry failures, and park poison messages in a dead-letter queue.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["api","API (producer)",110,190,"svc"],["q","Queue",360,190,"queue"],["w1","Worker 1",620,80,"svc"],["w2","Worker 2",620,300,"svc"],["dlq","Dead-letter queue",360,330,"queue"],["mail","Email provider",620,190,"ext"]],"scenarios":[{"name":"Process and retry","steps":[["api","q","enqueue sendEmail","Respond to the user immediately; the slow work is queued."],["q","w1","deliver job","A worker pulls the job."],["w1","mail","send",""],["mail","w1","503","The provider fails.","err"],["w1","q","nack → retry later","Retry with exponential backoff.","async"],["q","w2","deliver again","Another worker picks it up later."],["w2","mail","send",""],["mail","w2","200","","ok"],["w2","q","ack","Acknowledged: removed from the queue.","ok"],["q","dlq","after N failures","Jobs that keep failing go to the DLQ for inspection.","err"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Point-to-point: each message is processed by one consumer.
+- Visibility timeouts or acks decide when a job is "done".
+- At-least-once delivery means handlers must be idempotent.
+- Queue depth is a key autoscaling and alerting signal.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Absorbs spikes, decouples services, enables retries.</Pro>
+  <Con>Eventual completion, duplicates, ordering issues, harder debugging.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Amazon SQS shows the mechanics most clearly. A worker calls `ReceiveMessage`. The message is not removed; it becomes **invisible** for the visibility timeout (30 seconds by default, up to 12 hours). If the worker finishes, it calls `DeleteMessage`. If it crashes, or simply takes too long, the timeout runs out and the message becomes visible to the next worker. Long jobs extend their lease with `ChangeMessageVisibility`.
+
+RabbitMQ and most job libraries do the same thing with acknowledgements: an unacked message goes back to the queue when the consumer's connection closes. In both designs, the broker cannot tell "crashed before the work" from "crashed after the work, before the ack". That is why delivery is **at-least-once**, and why SQS standard queues say outright that a message can arrive more than once.
+
+Each failed attempt raises the message's receive count. A **redrive policy** moves it to a dead-letter queue after a set number of receives (`maxReceiveCount`), so one poison message cannot block a worker forever.
+
+```timeline title="A 30-second visibility timeout brings back a crashed worker's message" unit="s"
+Worker 1 | 0-12 cpu "processing", 12-13 err "crash"
+Message | 0-30 lock "invisible", 30-41 lock "invisible again"
+Worker 2 | 30-40 cpu "processing", 40-41 ok
+mark 30 "visible again" {warn}
+mark 41 "DeleteMessage" {ok}
+```
+
+### Worked example: how many workers?
+
+Jobs arrive at 200 per second and each takes 300 ms. By Little's law, the average number in progress is 200 × 0.3 = 60, so you need at least 60 concurrent workers, plus headroom for bursts.
+
+Now a sale pushes arrivals to 250 per second for an hour, and capacity stays at 200. The backlog grows by 50 per second, reaching 180,000 messages. If you then scale to 300 per second while arrivals fall back to 250, it drains at 50 per second: another hour. Alert on the **age of the oldest message** (`ApproximateAgeOfOldestMessage` in SQS), not just depth, because age is what users feel.
+
+### What goes wrong
+
+- **A timeout shorter than the job.** A 50-second job on a 30-second timeout is processed twice, every time. Set the timeout above the worst case, or extend it while working.
+- **Acking before the work.** It looks safe and silently loses jobs when a worker dies mid-task.
+- **A dead-letter queue nobody watches.** Alert when its depth is above zero, and keep a tool to replay messages once the bug is fixed.
+
+<UseWhen>Emails, image/video processing, exports, webhooks, anything slow or flaky.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Say "idempotent consumer" and "dead-letter queue" whenever you introduce a queue.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Publish / Subscribe
+
+<Lead>In pub/sub, a publisher emits an event to a topic and every subscriber gets its own copy. The publisher does not know who listens, so new features can subscribe without changing it.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["ord","Order service",110,190,"svc"],["t","Topic: order.placed",360,190,"queue"],["inv","Inventory",640,60,"svc"],["mail","Email",640,160,"svc"],["ana","Analytics",640,260,"svc"],["new","Fraud (new)",640,350,"svc"]],"scenarios":[{"name":"Fan-out","steps":[["ord","t","order.placed","One event published."],["t","inv","copy","Each subscriber gets its own copy.","async"],["t","mail","copy","","async"],["t","ana","copy","","async"],["!","new","ok","A new fraud service subscribes; the order service is unchanged."],["ord","t","order.placed","Next event…"],["t","new","copy","…now also reaches fraud detection.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Topics with fan-out: SNS, Google Pub/Sub, Redis Pub/Sub, NATS, Kafka topics with consumer groups.
+- Durable subscriptions keep messages for offline subscribers; Redis Pub/Sub does not.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Loose coupling; easy to add consumers.</Pro>
+  <Con>Harder to trace flows; schema changes affect many consumers.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A topic does not hold work; **subscriptions** do. Each subscription is its own queue with its own backlog and acks. SNS fans out into SQS queues, Google Pub/Sub keeps a backlog per subscription, and Kafka gives each consumer group its own offsets. A slow or crashed subscriber delays only itself.
+
+Not every pub/sub keeps messages. Redis Pub/Sub has at-most-once delivery by its own documentation: a subscriber that is disconnected when a message is published never gets it. Redis Streams, Kafka and the cloud services keep messages until each subscription has consumed them or a retention limit is reached.
+
+```arch title="One topic, three subscriptions, three independent backlogs"
+ord: Order service [service]
+t: order.placed [stream] (topic)
+group subs "Subscriptions" {
+  q1: inventory [queue] (backlog 0)
+  q2: email [queue] (backlog 0)
+  q3: analytics [queue] (backlog 54,000) {warn}
+}
+inv: Inventory [service]
+mail: Email [service]
+ana: Analytics [service] (down 1 h) {err}
+ord -> t
+t -> q1, q2, q3: a copy each
+q1 -> inv
+q2 -> mail
+q3 -> ana
+```
+
+### Worked example: an outage and a schema
+
+Orders arrive at 15 per second, and the analytics consumer is down for an hour. Its subscription now holds 15 × 3,600 = 54,000 events. Inventory and email never notice. When analytics returns, it works through the backlog. On Redis Pub/Sub, those 54,000 events would simply be gone.
+
+Because many teams consume an event, treat its shape as a public API. A common envelope is CloudEvents, whose spec requires four attributes:
+
+```wire title="An event in CloudEvents 1.0 JSON format"
+{
+  "specversion": "1.0",  # Required: specversion, id, source, type
+  "id": "b5f2c7e0-3a1d-4f8e-9c6b-2d4e8a1f0c37",  # ^
+  "source": "/orders",  # ^
+  "type": "com.shop.order.placed.v2",  # ^
+  "time": "2026-12-12T09:41:07Z",  # Optional attributes
+  "datacontenttype": "application/json",  # ^
+  "data": {"orderId": 981, "totalCents": 4999}  # Add fields freely; never rename or repurpose one
+}
+```
+
+### What goes wrong
+
+- **Breaking changes.** Renaming `totalCents` breaks every consumer you don't know about. Add fields, and publish a new event type for incompatible changes.
+- **Events too thin to use.** An event with only an ID makes every subscriber call back to the publisher, which recreates the coupling pub/sub was meant to remove.
+- **Assuming order across topics.** `order.placed` and `payment.captured` travel separately and can arrive in either order.
+
+<UseWhen>Domain events consumed by several independent services.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Version event schemas and treat them as public contracts.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/) · [Ch. 29: Webhooks](/backend/webhooks/)</Related>
+
+## Logs, Partitions and Consumer Groups
+
+<Lead>Kafka-style logs store events in ordered, append-only partitions. Consumers track their own offsets; consumers in a group split the partitions between them. Send messages and change the number of consumers.</Lead>
+
+<Viz kind="kafka" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Messages with the same key go to the same partition, preserving their order.
+- In a consumer group, parallelism is capped by the number of partitions; extra consumers sit idle. (Kafka 4.2's share groups lift this cap, but give up per-partition ordering.)
+- Each consumer group sees every message, and inside a group each partition is read by exactly one consumer. Delivery is at-least-once by default, so a crash can replay messages. Different groups read independently.
+- Retention keeps messages for days, so consumers can replay history.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Very high throughput, replay, ordering per key, many independent readers.</Pro>
+  <Con>Operational weight; ordering only within a partition; rebalancing pauses.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A partition is an append-only file of records, each with an increasing **offset**. A producer chooses the partition from the record's key: by default a hash of the key modulo the partition count, so one key always lands in one partition and stays in order. Records are kept for a time or size limit (`log.retention.hours` defaults to 168, one week), whether or not anyone has read them.
+
+A consumer group has a coordinator broker that assigns each partition to one member. Members commit the offset they have processed; on restart, or when a partition moves to another member, reading resumes from the last committed offset. Anything processed but not yet committed is processed again. **Lag** is the log-end offset minus the committed offset.
+
+Membership changes trigger a **rebalance**. In the classic protocol, consumers heartbeat in the background (every 3 s by default) and are removed after `session.timeout.ms` (45 s). A consumer that does not call `poll()` within `max.poll.interval.ms` (5 minutes) also leaves the group. Kafka 4.0 made the new consumer rebalance protocol (KIP-848) generally available: you opt in with `group.protocol=consumer`, the broker computes assignments, and members no longer stop together while partitions move.
+
+```wire title="kafka-consumer-groups.sh --describe: rows from the Kafka docs' example (HOST and CLIENT-ID columns omitted)"
+$ bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+    --describe --group my-group
+TOPIC   PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG     CONSUMER-ID
+topic3  0          241019          395308          154289  consumer2-e76ea8c3…
+topic3  1          241018          398817          157799  consumer2-e76ea8c3…
+topic3  2          243655          398812          155157  consumer4-117fe4d3…
+topic1  0          854144          855809          1665    consumer1-3fc8d6f1…
+```
+
+### Worked example: lag and repartitioning
+
+Partition 0 of topic3 is 154,289 records behind. If its consumer handles 2,000 records per second while producers add 1,500 per second, the lag shrinks by 500 per second and clears in about 309 seconds, just over 5 minutes. If the consumer is slower than the producers, lag grows without limit, and adding consumers helps only while there are idle partitions to give them.
+
+Adding partitions later has a cost. With `hash(key) mod 6`, a key keeps its partition after a change to `mod 8` only when both give the same answer, which is true for 6 of every 24 hash values. So about 75% of keys move, and for a while a key's new records can be read before its older records in the old partition.
+
+### What goes wrong
+
+- **A hot key.** One celebrity's events all hash to one partition, and one consumer carries them. Add a suffix to spread a hot key, and accept that its order is then per suffix.
+- **Slow processing in the poll loop.** A batch that takes longer than `max.poll.interval.ms` gets the consumer kicked out, its partitions move, and the batch is processed again elsewhere: a rebalance storm.
+- **Auto-commit with asynchronous work.** Offsets are committed on a timer (every 5 s by default). If records are handed to other threads, a crash can commit offsets for records that were never processed.
+
+<UseWhen>Event streaming, CDC pipelines, activity tracking, log aggregation.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Choose the partition key from the entity whose events must stay ordered (e.g. order_id).
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Delivery Semantics and Idempotency
+
+<Lead>Networks lose acknowledgements, so messages and requests get retried. Systems are realistically at-least-once; idempotent handlers make duplicates harmless.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",110,190,"client"],["api","Payments API",400,190,"svc"],["db","DB: idempotency keys",660,190,"db"]],"scenarios":[{"name":"Lost response","steps":[["c","api","POST /charge (key=abc)","The client sends an idempotency key with the request."],["api","db","insert key + charge","Store the key and do the work in one transaction."],["api","c","201 (lost!)","The response is lost on the way back.","err"],["c","api","retry (key=abc)","The client times out and retries with the same key."],["api","db","key exists?",""],["db","api","yes: stored result","Found: do not charge again.","ok"],["api","c","201 (same result)","The customer is charged exactly once.","ok"]]}]}} />
+
+| Semantics | Meaning | Cost |
+| --- | --- | --- |
+| At-most-once | Never duplicated, may be lost | Cheap; fine for metrics |
+| At-least-once | Never lost, may be duplicated | Standard; needs idempotency |
+| Effectively-once | Duplicates have no extra effect | At-least-once + idempotent handlers or transactions |
+
+<Columns>
+<div>
+
+#### How it works
+
+- Natural idempotency: SET status = shipped is safe to repeat; balance = balance - 10 is not.
+- Store processed message or request IDs with a unique constraint, in the same transaction as the work.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Safe retries everywhere.</Pro>
+  <Con>Extra storage and a lookup per operation.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Duplicates come from three places: a producer retries after a lost ack, a consumer crashes after doing the work but before acking, or a lease times out while the work is still running. No broker setting removes all three, so the receiver has to make a repeat harmless.
+
+There are two tools:
+
+- **Natural idempotency.** Write the operation so that repeating it changes nothing: `SET status = 'shipped'` rather than `balance = balance - 10`, or an upsert keyed by a business ID.
+- **A dedupe key.** Record the message or request ID under a unique constraint, **in the same transaction as the work**. If the insert conflicts, the work is already done. If the transaction rolls back, the key rolls back with it, and the retry can try again.
+
+Payment APIs apply the second tool to HTTP. Stripe saves the status code and body of the first request with a given `Idempotency-Key`, including 500 errors, and returns the same result for repeats. It removes keys after at least 24 hours, and rejects a reused key whose parameters differ.
+
+```sequence title="A crash after the work, before the ack: the unique key absorbs the retry"
+Q: Queue [queue]
+W: Worker [worker]
+D: Database [db]
+Q -> W: msg 7f3a: charge order 981
+W -> D: insert 7f3a + charge, one tx
+D --> W: committed {ok}
+note over W: crashes before the ack {err}
+... visibility timeout ...
+Q -> W: msg 7f3a again
+W -> D: insert 7f3a
+D --> W: conflict: already done {warn}
+W -> Q: ack {ok}
+```
+
+### Worked example: an idempotent consumer
+
+The table is one column: `CREATE TABLE processed_messages (id text PRIMARY KEY)`. The handler inserts the ID first and does the work only if the insert added a row:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="consumer.js (pg)"
+export async function handle(pool, msg) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rowCount } = await client.query(
+      'INSERT INTO processed_messages (id) VALUES ($1) ON CONFLICT DO NOTHING', [msg.id]);
+    if (rowCount === 1) await applyCharge(client, msg.body); // first delivery: do the work
+    await client.query('COMMIT');                            // key and work commit together
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;                                               // no ack: the message comes back
+  } finally {
+    client.release();
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="consumer.py (psycopg 3)"
+def handle(conn, msg) -> None:
+    with conn.transaction():  # key and work commit together, or neither does
+        cur = conn.execute(
+            "INSERT INTO processed_messages (id) VALUES (%s) ON CONFLICT DO NOTHING",
+            (msg.id,),
+        )
+        if cur.rowcount == 1:  # first delivery: do the work
+            apply_charge(conn, msg.body)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="consumer.go (database/sql)"
+func Handle(ctx context.Context, db *sql.DB, msg Message) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // does nothing after Commit
+
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO processed_messages (id) VALUES ($1) ON CONFLICT DO NOTHING`, msg.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 1 { // first delivery: do the work
+		if err := applyCharge(ctx, tx, msg.Body); err != nil {
+			return err
+		}
+	}
+	return tx.Commit() // key and work commit together
+}
+```
+
+</Tab>
+</Tabs>
+
+### What goes wrong
+
+- **Check, then insert.** "SELECT the key; if absent, do the work; INSERT the key" lets two concurrent deliveries both pass the check. Let the unique constraint decide.
+- **Side effects outside the transaction.** An email sent inside the handler is not rolled back with it. Send it from an outbox, or keyed by the message ID at the provider.
+- **Keys that expire too soon.** If dedupe records live for 1 hour but a message can be redelivered after 2, duplicates slip through. Keep keys longer than the longest redelivery window.
+
+<UseWhen>Payments, orders, webhooks, queue consumers.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Exactly-once delivery across a network is impossible in general; say "effectively once".
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/) · [Ch. 29: Webhooks](/backend/webhooks/)</Related>
+
+## Transactional Outbox and CDC
+
+<Lead>Writing to a database and publishing an event are two systems that cannot share a transaction. The outbox pattern writes the event to a table in the same transaction; a relay publishes it afterwards.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["svc","Order service",110,190,"svc"],["db","DB: orders + outbox",380,190,"db"],["relay","Relay / CDC",380,330,"svc"],["bus","Message broker",650,330,"queue"],["cons","Consumers",650,150,"svc"]],"scenarios":[{"name":"Outbox","steps":[["svc","db","BEGIN; insert order; insert outbox; COMMIT","Both rows commit together or not at all."],["relay","db","poll / read WAL","A relay polls the outbox or reads the database log (Debezium)."],["db","relay","new events",""],["relay","bus","publish","Publish to the broker.","async"],["bus","cons","deliver","Consumers react. Duplicates are possible, so they stay idempotent.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Avoids the dual-write problem (event sent but DB rolled back, or the reverse).
+- Change data capture streams every committed change from the write-ahead log.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>No lost or phantom events.</Pro>
+  <Con>Extra table and relay process; at-least-once delivery.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+The dual-write problem has two halves. Publish first, and a rollback leaves an event for an order that never existed. Commit first, and a crash before publishing leaves an order nobody hears about:
+
+```sequence title="The dual write: the order commits, the event never leaves"
+S: Order service [service]
+D: Database [db]
+K: Broker [queue]
+S -> D: COMMIT order 981
+D --> S: ok {ok}
+note over S: killed by a deploy {err}
+S -x K: publish OrderPlaced
+note over D,K: order exists; no one hears of it
+```
+
+The outbox moves the event into the database transaction. A separate relay then copies outbox rows to the broker. There are two kinds of relay:
+
+- **Polling.** Read unpublished rows in order, publish them, wait for the broker's ack, then mark them sent. `SELECT … FOR UPDATE SKIP LOCKED` lets several relays share the work without blocking each other.
+- **Log-based CDC.** A tool such as Debezium reads the database's write-ahead log through a replication slot and publishes each committed outbox insert. Debezium's outbox event router expects columns `id`, `aggregatetype`, `aggregateid`, `type` and `payload`. By default it routes each row to a topic named after its aggregate type, uses the aggregate ID as the message key, and puts the event ID in a header.
+
+Either way, the relay can publish and then crash before recording that it did, so delivery is at-least-once. Consumers deduplicate by the event ID.
+
+### Worked example: one transaction, two rows
+
+```sql title="The order and its event commit together or not at all"
+BEGIN;
+INSERT INTO orders (id, customer_id, total_cents, status)
+VALUES (981, 123, 4999, 'PLACED');
+
+INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload)
+VALUES (gen_random_uuid(), 'Order', '981', 'OrderPlaced',
+        '{"orderId": 981, "totalCents": 4999}');
+COMMIT;
+```
+
+Using the aggregate ID as the message key keeps all events for order 981 in one partition, in commit order.
+
+### What goes wrong
+
+- **Parallel relays reordering events.** Several pollers with `SKIP LOCKED` can publish one order's events out of order. Partition the relay work by aggregate, or use log-based CDC.
+- **An outbox that only grows.** Delete or archive published rows on a schedule.
+- **Publishing in the request "just to be fast".** Then you are back to the dual write. Let the relay do it.
+
+<Callout kind="production" title="An abandoned replication slot can fill the disk">
+
+A logical replication slot keeps every WAL segment its consumer has not confirmed, whether or not the consumer is connected. The PostgreSQL docs warn that this consumes storage and, in extreme cases, can force a shutdown to prevent transaction ID wraparound. If a CDC connector is stopped for days, the database's disk fills. Monitor slot lag, and drop slots you no longer use.
+
+</Callout>
+
+<UseWhen>Whenever a state change must reliably produce an event or webhook.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Pair it with idempotent consumers and you have a robust event-driven backbone.
+
+</Callout>
+
+<Related>[Ch. 29: Webhooks](/backend/webhooks/)</Related>
+
+## Event Sourcing and CQRS
+
+<Lead>Event sourcing stores every change as an immutable event and derives state from them. CQRS separates the write model from read models optimised for queries.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["cmd","Command API",110,110,"svc"],["es","Event store",380,110,"db"],["proj","Projector",380,300,"svc"],["rm","Read model (search, views)",650,300,"db"],["q","Query API",650,110,"svc"]],"scenarios":[{"name":"Write and project","steps":[["cmd","es","append MoneyDeposited","Commands are validated and stored as events; nothing is overwritten."],["es","proj","event stream","Projectors consume events…","async"],["proj","rm","update view","…and build denormalised read models."],["q","rm","query","Queries hit the read model, fast and shaped for the UI."],["rm","q","result","Read models are eventually consistent with the event store.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Current state = fold over events; snapshots speed up rebuilding.
+- New read models can be built by replaying history.
+- Audit trail and time travel come for free.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Full history, flexible read models, natural fit for event-driven systems.</Pro>
+  <Con>Complexity, schema evolution of events, eventual consistency.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+In event sourcing, each entity (an **aggregate**, such as account-42) is a stream of events numbered 1, 2, 3 and so on. To handle a command, the service loads the stream, folds the events into the current state, checks business rules against it, and appends new events. It appends **with an expected version**: "append as version 5, if the stream is still at version 4". A unique constraint on (stream, version) turns a concurrent write into a conflict instead of a lost update.
+
+Long streams are slow to fold, so services save a **snapshot** every N events and fold only the events after it. Read models are built by **projectors** that consume the events and write views tuned for queries, such as a search index or a denormalised table. Each projector stores the position it has reached, so it can stop, restart, or rebuild from event 1.
+
+```sequence title="Two withdrawals of 80 race on a balance of 120"
+A: Withdraw A [service]
+B: Withdraw B [service]
+E: Event store [db]
+A -> E: load account-42
+E --> A: version 4, balance 120
+B -> E: load account-42
+E --> B: version 4, balance 120
+A -> E: append v5: Withdrew 80
+E --> A: ok {ok}
+B -> E: append v5: Withdrew 80
+E --> B: conflict: v5 exists {err}
+note over B: reload: balance 40, reject
+```
+
+### Worked example: folding account-42
+
+| Version | Event | Balance after |
+| --- | --- | --- |
+| 1 | AccountOpened | 0 |
+| 2 | Deposited 100 | 100 |
+| 3 | Withdrew 30 | 70 |
+| 4 | Deposited 50 | 120 |
+| 5 | Withdrew 80 (command A) | 40 |
+
+The store needs nothing more than one table:
+
+```sql title="An append-only event table with optimistic concurrency"
+CREATE TABLE events (
+  stream_id text  NOT NULL,
+  version   int   NOT NULL,
+  type      text  NOT NULL,
+  data      jsonb NOT NULL,
+  PRIMARY KEY (stream_id, version)  -- only one writer can append version 5
+);
+INSERT INTO events VALUES ('account-42', 5, 'Withdrew', '{"amount": 80}');
+```
+
+### What goes wrong
+
+- **CRUD events.** `AccountUpdated` with a whole new row tells you nothing about intent. Name events after what happened in the business: `Deposited`, `AddressChanged`.
+- **Editing old events.** Stored events are immutable. Handle schema changes by versioning event types and converting old versions when you read them ("upcasting").
+- **Read-your-own-writes.** A user saves, the page reloads from a projection that is 300 ms behind, and the change seems lost. Return the new state from the command, or wait for the projection to reach the new version.
+- **Deleting personal data.** Immutable logs and erasure requests collide. Keep personal data outside the events, or encrypt it per user and delete the key.
+
+<UseWhen>Ledgers, audit-heavy domains, collaborative systems; not for simple CRUD.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention that CQRS can be used without event sourcing (e.g. Postgres writes + Elasticsearch reads).
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A Kafka topic has 6 partitions, and a consumer group has 8 members in the classic protocol. How many members receive records?" options={["8", "6", "1", "It depends on the number of producers"]} answer={1}>
+
+Each partition goes to exactly one member of the group, so 6 members get one partition each and 2 sit idle as standbys. To use more consumers, add partitions (and accept the key remapping), or use a share group.
+
+</MCQ>
+
+<MCQ q="An SQS worker needs up to 50 seconds per message, and the queue keeps the default 30-second visibility timeout. What happens?" options={["SQS waits for the worker to finish", "The message becomes visible after 30 seconds and a second worker processes it too", "The message goes straight to the dead-letter queue", "The worker's DeleteMessage call fails and the message is lost"]} answer={1}>
+
+The visibility timeout is a lease, not a lock. When it expires, the message is handed out again while the first worker is still busy. Raise the timeout or extend it with ChangeMessageVisibility, and keep the handler idempotent anyway.
+
+</MCQ>
+
+<MCQ q="Which design makes sure an order row and its OrderPlaced event are either both recorded or both absent?" options={["Publish to the broker, then commit the database transaction", "Commit the database transaction, then publish with retries", "Insert the event into an outbox table in the same transaction, and relay it afterwards", "Wrap the publish in a Kafka producer transaction"]} answer={2}>
+
+Only the database transaction can make the two writes atomic, so both rows must live in the database. Kafka transactions cover Kafka writes and consumer offsets, not your database. The relay then delivers at least once.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why must a queue consumer be idempotent even when the broker guarantees delivery?">
+
+The guarantee is at-least-once. The broker cannot tell whether a consumer that died before acking did the work, so it delivers again. The consumer has to make that repeat harmless.
+
+</Question>
+
+<Question q="Why does Redis Pub/Sub lose messages for a subscriber that restarts, and what can you use instead?">
+
+Redis Pub/Sub only pushes messages to clients connected at that moment, which is at-most-once delivery. Redis Streams, Kafka or a cloud pub/sub keep messages per consumer group or subscription until they are consumed.
+
+</Question>
+
+<Question q="What happens to per-key ordering when you grow a topic from 6 to 8 partitions?">
+
+Most keys, about 75% with modulo hashing, map to a different partition. New records for a key land in the new partition and can be read before older records still waiting in the old one.
+
+</Question>
+
+<Question q="Why store the processed-message ID in the same transaction as the work?">
+
+So the two succeed or fail together. If the key were stored separately, a crash between the two writes would either lose the work (key saved, work rolled back) or allow a duplicate (work saved, key missing).
+
+</Question>
+
+<Question q="Why does an outbox relay deliver at least once rather than exactly once?">
+
+It must publish, wait for the broker's ack, and then record that the row was sent. A crash between the ack and that record makes it publish the row again after a restart.
+
+</Question>
+
+<Question q="How does an event store stop two concurrent commands from both appending version 5?">
+
+Each append states the version it expects. A unique constraint on (stream, version) accepts the first insert of version 5 and rejects the second, which then reloads the stream and re-checks its rules.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Visibility timeouts and acks make queues at-least-once; every consumer must be idempotent, and every queue needs a watched dead-letter queue.
+- Size workers with Little's law (arrival rate × processing time), and alert on the age of the oldest message.
+- In pub/sub, each subscription is its own backlog; Redis Pub/Sub is at-most-once and keeps nothing.
+- Kafka orders records per partition; a group can use at most one consumer per partition, and adding partitions moves keys.
+- Make retries harmless with a unique key written in the same transaction as the work.
+- Never dual-write: put the event in an outbox in the same transaction, and dedupe downstream by event ID.
+- Event sourcing appends with an expected version; CQRS read models lag behind the writes.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [Amazon SQS visibility timeout](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html): leases, in-flight limits and extending a timeout.
+- [Redis Pub/Sub](https://redis.io/docs/latest/develop/pubsub/): its at-most-once delivery, and when to use Streams instead.
+- [Kafka: basic operations](https://kafka.apache.org/44/operations/basic-kafka-operations/): consumer groups, lag and the describe tool.
+- [KIP-848: The Next Generation of the Consumer Rebalance Protocol](https://cwiki.apache.org/confluence/display/KAFKA/KIP-848%3A+The+Next+Generation+of+the+Consumer+Rebalance+Protocol).
+- [Confluent: message delivery guarantees](https://docs.confluent.io/kafka/design/delivery-semantics.html): at-most-once, at-least-once and exactly-once in Kafka.
+- [Stripe: idempotent requests](https://docs.stripe.com/api/idempotent_requests): a production idempotency-key design.
+- [Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html) by Chris Richardson.
+- [Debezium outbox event router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html): log-based outbox relaying.
+- [CloudEvents specification](https://github.com/cloudevents/spec/blob/main/cloudevents/spec.md): a common event envelope.
+- [Event Sourcing](https://martinfowler.com/eaaDev/EventSourcing.html) and [CQRS](https://martinfowler.com/bliki/CQRS.html) by Martin Fowler.
+
+</Reading>

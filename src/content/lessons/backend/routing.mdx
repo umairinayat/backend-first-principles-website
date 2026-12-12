@@ -1,0 +1,674 @@
+---
+title: "Routing:"
+subtitle: "The Where of a Request"
+kind: chapter
+number: 6
+module: request-lifecycle
+summary: "In which we see how a server takes the method and the path of a request and maps them to the right piece of logic, meet every kind of route you will find in a real backend, and write them in Express, FastAPI and Go, with versioning, deprecation headers, catch-alls and route groups."
+epigraph:
+  quote: "The method is the what. The route is the where."
+  cite: "from this chapter"
+legacyId: 6
+---
+
+<Outcomes>
+
+- Explain routing as a lookup from **method + path** to exactly one handler.
+- Tell static, dynamic and nested routes apart, and choose between a path parameter and a query parameter.
+- Take any URL apart and say which piece the router matches, which the handler parses, and which never reaches the server.
+- Version an API and deprecate the old version with the `Deprecation` and `Sunset` headers.
+- Predict which handler wins in an in-order router (Express, FastAPI) and in a most-specific router (Go 1.22+).
+- Write the same routes, a catch-all and route groups in Node.js, Python and Go.
+
+</Outcomes>
+
+## The What and the Where
+
+In the previous chapter we talked about **HTTP methods** and why they matter to HTTP’s semantics. Methods describe your **intent**. You could say they express the **what** of a request: your action, what you want to do to a resource, whether that is **fetching**, **adding**, **updating** or **deleting** data.
+
+**Routing** expresses the **where**. *Where* do you want to send your intent? *Which* resource do you want to act on? You have to tell the server where you want to go.
+
+For example, your request’s method is **GET** (your intention is to fetch some data) and its path is **/users**. The server sends you back an array of users. You said what you want to do (fetch) and where (the users resource). The server takes the **combination** of the two, your action and your route, and **maps** it to a particular **handler**: a set of instructions that performs the business logic, the database operations, whatever is needed, and returns your data.
+
+To summarise: **routing is mapping URL paths, together with methods, to server-side logic.** That is all there is to it.
+
+```arch title="The router turns method + path into exactly one handler"
+c: Client [browser]
+r: Router [gateway] (route table)
+h1: listBooks [function] {ok}
+h2: createBook [function]
+h3: getUser [function]
+c -> r: GET /api/books
+r -> h1: GET /api/books {ok}
+r -> h2: POST /api/books
+r -> h3: GET /api/users/:id
+```
+
+## Watching Routes in Action
+
+Here is our familiar **Burp Suite** interface, and a **React** app I will use to demonstrate routing. I fire some requests, then we analyse them.
+
+The first is a **GET** request. We already know the first part: the HTTP method, our intent, which is fetching. The next part, **/api/books**, is the **route**: the address of our request, where we want to go on the server. **Books** is what we call a **resource**; we will learn more about resources when we study REST. For now, just think of it as a route. The request goes through, the server may perform authentication if there is any, and it sends back data. In this demo it is just filler data, but that is the typical pattern.
+
+The next request is a **POST**. The route is the **same**, `/api/books`. The request goes through, creates another book, and returns the resources again.
+
+## Method Plus Path: A Unique Key
+
+Notice something: in both requests the route was identical. The first was **GET /api/books**, the second **POST /api/books**. So what happens on the server? The **method and the route together form a key** that maps to a particular handler. The server checks the method, then the route, and **combines** them into a unique routing rule. GET /api/books is one unique path; POST /api/books is another. **They will never clash**, because the method tells them apart.
+
+That key also explains two different "not found" answers. If **no route has this path at all**, the right answer is **404 Not Found**. If the path exists but **not with this method** (a `DELETE /api/books` when only GET and POST are registered), the precise answer is **405 Method Not Allowed**, with an `Allow: GET, POST` header listing what does work. Go’s router and FastAPI send that 405 for you; Express answers 404 unless you add it yourself.
+
+## Static Routes
+
+Those first two examples, `/api/books` with GET and with POST, are **static routes**. Why "static"? Because they contain **no variable parts**. The string `/api/books` stays constant; there is no dynamic parameter to think about. We always use exactly this string when we make the request, nothing in it changes, and it always returns the same kind of data. A constant string, a predictable response: a static route.
+
+## Dynamic Routes and Path Parameters
+
+So what is a **dynamic** route? I fire two more requests. The first is **GET /api/users/123**. Here, **123** is meant to be the **ID of a user**. The purpose of this endpoint is to fetch the details of **one particular user**, using the ID inside the route. When the request arrives, the server **extracts that ID from the path** and does whatever it needs, such as fetching the user from the database and returning their details. In the demo, the server simply returns the ID it received, to show it got it from the route.
+
+We will see full servers in a moment, but to give you an idea, here is roughly what the matching looks like on the server:
+
+```js title="A dynamic route with a path parameter (Express)"
+r.get('/api/users/:id', getUser);
+
+// GET /api/users/123  →  getUser runs with req.params.id === "123"
+```
+
+Say the router is called `r`. `r.get` matches the **method**, and the string matches the **route**. The server is saying: any request with method GET, whose path is `/api/users` followed by **any string** in the next segment, goes to this handler. The **colon** marks a **dynamic parameter**.
+
+The exact spelling differs between frameworks, but the idea is identical everywhere. Express, Fastify, Gin and Rails write `:id`. FastAPI, Spring, ASP.NET and Go’s standard library write `{id}`. Flask writes `<id>`. Learn the idea once and you can read any of them.
+
+When our request `/api/users/123` arrives, it matches **GET**, then `/api`, then `/users`, and then the next segment, **123**, is slotted into the dynamic parameter we called **id**. It looks like a number, but in a URL **everything is a string**, whether numbers or special characters. (This is exactly why, in the roadmap, I mentioned transforming path parameters into numbers during validation. Some frameworks, such as FastAPI, do that conversion for you when you declare the parameter’s type.)
+
+Read it aloud and it is perfectly readable: "**Get** me some data, from **/api/users**, belonging to the user with **ID 123**." That is the whole idea behind REST APIs: they provide a **human-readable** structure for routing. This is a **dynamic route**, and the `:id` part is called a **route parameter** or **path parameter**, because it is part of the path, right after a forward slash.
+
+## Query Parameters
+
+There are two kinds of parameters, which is a little confusing at first. The second kind is the **query parameter**. I type something into the search box, say "some value," and hit the API. The request looks like this:
+
+```wire http label="Search" dir="client → server" title="A query parameter rides along in the request target"
+GET /api/search?query=some+value HTTP/1.1  # The path, then `?`, then key=value pairs joined with `&`
+Host: api.example.com
+```
+
+We understand the route part, `/api/search`: the address the server uses, together with the method, to match a handler. The new part is the **question mark followed by a key and a value**: `query=some+value`. That is a **query parameter**. Characters that are not allowed in a URL are **percent-encoded**: a space becomes `%20`, or `+` in a query string, an `&` inside a value becomes `%26`. Your framework decodes them before you see the value.
+
+Why do we need it? In **POST** or **PUT** requests we have a **body**, a container for sending user-defined values to the server. But a **GET request’s body has no defined meaning** in HTTP: the specification says servers may ignore it or even reject the request, and many proxies and client libraries drop it. So how do you send values with a GET?
+
+You might say: put them in path parameters. But path parameters serve a particular purpose: **semantic expression**. `/api/users/123` means "the details of the user whose ID is 123." If we put a search term in the path, `/api/search/some-value`, it is **technically possible**, but it is hard to maintain, and it **defeats the whole purpose** of REST, which is to give endpoints semantic meaning. That is why query parameters exist. They let us send a set of **key–value pairs** with a request, typically a GET, as **metadata** about the request.
+
+### Example: pagination
+
+Take an endpoint that returns a **paginated** list of books. I am sure you have seen this pattern, even if we haven’t covered pagination yet. You call `/api/books`, and the server returns an object with a **data** array of books and some **metadata**: the **total**, the **current page**, the **total pages**, and a **limit**. The details depend on the implementation, but it looks something like this:
+
+```json title="GET /api/books: a paginated response"
+{
+  "data": [{ "id": 1, "title": "…" }, { "id": 2, "title": "…" }],
+  "total": 100,
+  "page": 1,
+  "totalPages": 5,
+  "limit": 20
+}
+```
+
+The server paginates the data and sends one chunk. If the default limit is 20, it sends the first 20 books, tells you there are **100 in total**, that you are on **page 1**, and that there are **5 pages** (100 divided by 20). The client uses that metadata to make its next requests. To get the next page, it calls **/api/books?page=2**. The first time we didn’t need to send `page` or `limit`, because the server defaulted to page 1. To ask for page two, we send that information in a query parameter. (Page numbers are the simplest scheme; the [REST API design](/backend/rest-api-design/) chapter compares them with cursor-based pagination.)
+
+APIs send many kinds of values this way: **filters** on user-defined fields, the **field to sort by**, the **sort order** (ascending or descending). All of them go in the query string as key–value pairs. That is the definition and the use of query parameters.
+
+Here is a complete URL taken apart, so you can see which piece goes where:
+
+```wire label="https://api.example.com/api/v1/users/123/posts/456?sort=desc&page=2#comments" title="Taking a URL apart: only the path is matched against routes"
+https://           # Scheme: HTTP over TLS, port 443 unless another is given
+api.example.com    # Host: found through DNS, sent in the `Host` header
+/api/v1            # Static prefix, including the API version
+/users             # Static segment: the users collection
+/123               # Path parameter: which user
+/posts             # Static segment: that user’s posts
+/456               # Path parameter: which post
+?sort=desc&page=2  # Query string: how you want the results; parsed, not routed
+#comments          # Fragment: stays in the browser, never sent to the server
+```
+
+The router matches only the **path**. The query string is handed to your handler already split into keys and values, and the **fragment** never leaves the browser at all: if you ever wonder why `#section-2` doesn’t show up in your server logs, that is why.
+
+## Going deeper: Path or Query?
+
+A simple test decides which kind of parameter to use:
+
+| Ask yourself | Use | Example |
+| --- | --- | --- |
+| Does it **identify** which resource I mean? | Path parameter | /api/users/**123** |
+| Does it describe **how** I want the results: filtered, sorted, paged, searched? | Query parameter | /api/books?**sort=title&page=2** |
+| Is it optional, with a sensible default? | Query parameter | ?limit=20 (defaults if absent) |
+| Is it sensitive, such as a password or token? | Neither: use headers or the body | Authorization: Bearer … |
+
+That last row matters. URLs, including their query strings, end up in **browser history**, **server logs** and **proxy logs**. Never put secrets in them.
+
+One practical limit, too: there is no maximum URL length in the specification, but HTTP only recommends that software support **at least 8,000 bytes**, and some proxies and CDNs stop well before that. If a search form can produce a huge filter, accept it in the body of a `POST /api/books/search` instead.
+
+## Nested Routes
+
+Next, **nested routes**. This is not really a separate *type* of routing. It is a practice you will see everywhere, because in REST we often have to **nest resources** to express meaning, and nested routes are the result.
+
+I hit this endpoint: **GET /api/users/123/posts/456**. It has a static part, `/api/users`; one dynamic path parameter, **123**; another static segment, `/posts`; and a second dynamic parameter, **456**. Why structure it this way? Again, for **semantic meaning**. And notice that we can **stop at different levels**, and each level is its own route with its own handler:
+
+| Route | Meaning |
+| --- | --- |
+| GET /api/users | The list of all users. |
+| GET /api/users/123 | The details of user 123. |
+| GET /api/users/123/posts | All posts belonging to user 123. |
+| GET /api/users/123/posts/456 | One particular post, 456, belonging to user 123. |
+
+Each of these is a unique route. The server sees the method and the full path and matches each to a **different handler**. Read the last one aloud: "Fetch data about user 123; specifically their posts; and not all of them, just post 456." We **nest** information at different levels to express different meanings, and get different responses. It is very convenient, and you will see it in almost any API of even medium complexity. A good rule of thumb is to stop at **two levels**: `/users/123/posts` is clear, but `/users/123/posts/456/comments/9/likes` is a sign that `comments` deserves a top-level route of its own.
+
+<Callout kind="warning" title="A path parameter is user input">
+
+The router hands you `123`; it does **not** check that the caller is allowed to see user 123. If your handler simply loads `posts WHERE id = 456`, any logged-in user can read anyone’s post by changing the number in the URL. This is **broken object level authorization**, and it sits at the top of the OWASP API Security Top 10. Always check ownership, for example by loading `WHERE id = 456 AND user_id = <the caller>`, and answer 404 when it doesn’t match.
+
+</Callout>
+
+## Routing in Code
+
+Here is everything so far in three stacks: a static route with query parameters, `/users/me`, a dynamic route, a nested route, a route group with a version prefix, and a catch-all for everything else.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes.js (Express 5)"
+import express from 'express';
+
+const app = express();
+const v1 = express.Router();                         // a route group: everything under /api/v1
+
+v1.get('/books', (req, res) => {                     // static route
+  const page = Number(req.query.page ?? 1);          // query parameters arrive as strings
+  const limit = Math.min(Number(req.query.limit ?? 20), 100);
+  res.json({ data: [], page, limit });               // (validate them properly in real code)
+});
+
+v1.get('/users/me', (req, res) => {                  // before /users/:id, or "me" becomes an id
+  res.json({ id: 'me' });
+});
+
+v1.get('/users/:id', (req, res) => {                 // dynamic route: :id is a path parameter
+  res.json({ id: req.params.id });                   // "123": always a string
+});
+
+v1.get('/users/:id/posts/:postId', (req, res) => {   // nested route
+  res.json({ userId: req.params.id, postId: req.params.postId });
+});
+
+app.use('/api/v1', v1);
+
+app.use((req, res) => {                              // catch-all: no path, registered last
+  res.status(404).json({ error: `no route for ${req.method} ${req.path}` });
+});
+
+app.listen(3000);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes.py (FastAPI)"
+from typing import Annotated
+
+from fastapi import APIRouter, FastAPI, Query, Request
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+app = FastAPI()
+v1 = APIRouter(prefix="/api/v1")                     # a route group: everything under /api/v1
+
+
+@v1.get("/books")                                    # static route
+async def list_books(
+    page: Annotated[int, Query(ge=1)] = 1,           # query parameters, cast and checked for you
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+):
+    return {"data": [], "page": page, "limit": limit}
+
+
+@v1.get("/users/me")                                 # before /users/{user_id}: order matters here too
+async def me():
+    return {"id": "me"}
+
+
+@v1.get("/users/{user_id}")                          # dynamic route
+async def get_user(user_id: int):                    # "123" becomes 123; "abc" gets a 422
+    return {"id": user_id}
+
+
+@v1.get("/users/{user_id}/posts/{post_id}")          # nested route
+async def get_post(user_id: int, post_id: int):
+    return {"userId": user_id, "postId": post_id}
+
+
+app.include_router(v1)
+
+
+@app.exception_handler(StarletteHTTPException)       # one error shape for 404s and 405s
+async def http_error(request: Request, exc: StarletteHTTPException):
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (net/http, Go 1.22+)"
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+)
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func main() {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api/v1/books", func(w http.ResponseWriter, r *http.Request) { // static route
+		page, err := strconv.Atoi(r.URL.Query().Get("page")) // query parameters arrive as strings
+		if err != nil || page < 1 {
+			page = 1
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": []any{}, "page": page})
+	})
+	mux.HandleFunc("GET /api/v1/users/me", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"id": "me"}) // most specific wins: order is irrelevant
+	})
+	mux.HandleFunc("GET /api/v1/users/{id}", func(w http.ResponseWriter, r *http.Request) { // dynamic route
+		writeJSON(w, http.StatusOK, map[string]string{"id": r.PathValue("id")}) // "123": a string
+	})
+	mux.HandleFunc("GET /api/v1/users/{id}/posts/{postId}", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"userId": r.PathValue("id"), "postId": r.PathValue("postId")})
+	})
+	// Catch-all: "/" matches every path no other pattern took. Note that it also
+	// replaces the automatic 405s, because a "wrong method" request now has a match.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no route for " + r.Method + " " + r.URL.Path})
+	})
+
+	http.ListenAndServe(":3000", mux)
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="try" title="Try it yourself">
+
+Run the Express version and ask it for each kind of route. `-w` prints the status code after the body:
+
+```text frame="terminal" title="curl against the Express version"
+$ curl -s -w '  → %{http_code}\n' localhost:3000/api/v1/users/123
+{"id":"123"}  → 200
+$ curl -s -w '  → %{http_code}\n' 'localhost:3000/api/v1/books?page=2&limit=50'
+{"data":[],"page":2,"limit":50}  → 200
+$ curl -s -w '  → %{http_code}\n' localhost:3000/api/v1/users/123/posts/456
+{"userId":"123","postId":"456"}  → 200
+$ curl -s -w '  → %{http_code}\n' localhost:3000/api/v3/products
+{"error":"no route for GET /api/v3/products"}  → 404
+```
+
+Then try the FastAPI version: `/api/v1/users/123` returns the number `123`, not the string, and `/api/v1/users/abc` returns a 422 before your handler ever runs.
+
+</Callout>
+
+## Route Versioning and Deprecation
+
+Next, an interesting concept: **route versioning** and **deprecation**. I fire two requests. They look like our earlier ones, except for one new segment: **/api/v1/products** and **/api/v2/products**. This is **route versioning**, a very common practice in REST APIs.
+
+Compare the responses. Version 1 returns a `data` array where each object has **id, name, price**. Version 2 returns objects with **id, title, price**. It is a trivial example, but it shows the point.
+
+Here is the usual story. You have an endpoint returning data in a certain format. Then **new requirements** arrive: say you used to serve only a web app, and now you also serve a **React Native**, Android or **Flutter** app, and for that device you need to **change the response shape**. You have two options.
+
+- **Change the whole route**, for example `/api/new-products`. That is messy.
+- **Version it.** "Version 1 of our API served responses in this format. New requirements came in, and version 2 serves them in this format."
+
+Versioning **expresses your intention very clearly**: this is the v1 response, that is the v2 response. You don’t have to invent new route names. And it gives you a clean path to **deprecation**. Once v2 is released, you send a notice to your frontend engineers that **v1 is deprecated**. They now have a **window** in which to migrate their requests to the v2 format. Eventually you **remove v1** entirely, and v2 becomes your stable version.
+
+So you get a **stable, complete workflow** for introducing **breaking changes** to your API, and your engineers, your clients, get a window to migrate to the new structure. That is what route versioning and deprecation are for.
+
+```timeline title="The life of an API version (an example with a 12-month window)" unit="months"
+v1 (/api/v1) | 0-12 ok "live", 12-24 wait "deprecated: clients migrate", 24-30 err "410 Gone"
+v2 (/api/v2) | 12-30 ok "live: the stable version"
+mark 12 "v2 released, v1 deprecated" {warn}
+mark 24 "v1 sunset" {err}
+```
+
+Only **breaking** changes need a new version: removing or renaming a field, changing a type, making an optional field required. **Adding** a new optional field, or a new endpoint, is backwards-compatible, as long as your clients ignore fields they don’t know (tell them to). After the sunset date, answering the old routes with **410 Gone** tells stragglers clearly that the version is not merely missing but deliberately retired.
+
+When you deprecate a version, tell clients in more than one way: announce it, document a removal date, and add two standard response headers so that clients and their monitoring can detect it **programmatically**, on every single response:
+
+```wire http label="GET https://api.example.com/api/v1/products" dir="server → client" title="A deprecated version announces itself in every response"
+HTTP/1.1 200 OK
+Content-Type: application/json
+Deprecation: @1782863999  # Deprecated since 30 June 2026, 23:59:59 UTC, as a Unix time (RFC 9745)
+Sunset: Wed, 30 Jun 2027 23:59:59 GMT  # After this moment it will stop responding (RFC 8594)
+Link: <https://api.example.com/docs/migrate-to-v2>; rel="deprecation"  # Where humans can read the migration guide
+```
+
+## Going deeper: Other Ways to Version
+
+Putting the version in the path, as above, is the most common technique, but not the only one. The roadmap listed four:
+
+| Technique | Looks like | Trade-off |
+| --- | --- | --- |
+| URI (path) versioning | /api/v2/products | Most visible and easiest to test in a browser; the URL changes. |
+| Header versioning | API-Version: 2 | Clean URLs; easy to forget, harder to test by hand. |
+| Query-string versioning | /api/products?version=2 | Simple; mixes versioning with filtering parameters. |
+| Media-type versioning | Accept: application/vnd.myapp.v2+json | Uses content negotiation; the most "pure" REST, and the least obvious. |
+
+Header versioning is more common than it looks. GitHub’s REST API, for example, takes an `X-GitHub-Api-Version` header carrying a date such as `2022-11-28`, and Stripe pins each account to a dated API version that a `Stripe-Version` header can override per request. Dated versions are a nice trick: they tell you not just *that* something changed but *when*.
+
+<Callout kind="interview" title="Interview question">
+
+"How would you introduce a breaking change to a public API?" A strong answer: avoid it if an additive change works; otherwise ship the new shape as a new version alongside the old one, announce the deprecation with a date, send `Deprecation` and `Sunset` headers, watch your logs to see who still calls the old version and contact them, and only then remove it, answering 410 afterwards.
+
+</Callout>
+
+## The Catch-All Route
+
+Last, the **catch-all route**. I send a request to **/api/v3/products**, a route the server **does not serve**. There is no handler for it; nothing caters to requests at that endpoint.
+
+So typically, **after all the other routes** and all their methods, the server registers one final route that matches **any method and any path**. Any request that falls through every earlier match reaches this one, and it is mapped to a handler that sends a **user-friendly message** with a **404** status: "the route you requested does not exist," or "route not found."
+
+Why write one, if frameworks already answer unknown routes? Because their defaults don’t look like your API. Express sends a small HTML page saying `Cannot GET /api/v3/products`; FastAPI sends `{"detail":"Not Found"}`; Go’s router sends the plain text `404 page not found`. A client that parses your JSON errors should get the **same error shape** for a mistyped URL as for everything else. That is all a catch-all route is about.
+
+```wire title="In-order matching: GET /api/v3/products falls through every route"
+GET   /api/books                    # ✗ different path
+POST  /api/books                    # ✗ different method and path
+GET   /api/users/:id                # ✗ `/api/v3/…` is not `/api/users/…`
+GET   /api/users/:id/posts/:postId  # ✗
+GET   /api/v1/products              # ✗ `v1` is not `v3`
+GET   /api/v2/products              # ✗ `v2` is not `v3`
+ANY   (any path)                    # ✓ the catch-all, registered last: a 404 in your API’s error format
+```
+
+<Callout kind="warning" title="Express 5 changed the wildcard">
+
+In Express 4 you could write `app.all('*', …)`. In Express 5 a bare `*` is an error at startup: a wildcard must have a name, as in `/*splat` (which matches everything except the root) or `/{*splat}` (which matches the root too), and regular-expression characters are no longer allowed inside path strings. For a catch-all 404 you need no path at all: `app.use((req, res) => …)`, registered after every route, receives whatever fell through.
+
+</Callout>
+
+## Going deeper: How Routers Match
+
+Different routers match in different ways, and it is worth knowing the two broad approaches:
+
+- **In order.** Some routers check routes **in the order you registered them** and use the first match. Express is the classic example, and FastAPI works the same way. Order matters: put `/users/me` **before** `/users/:id`, or "me" will be captured as an ID. And the catch-all must come **last**, or it will swallow everything.
+- **By specificity.** Others, including Go’s standard library since 1.22, Fastify and many more, build a **tree** (a radix or prefix tree) of path segments and pick the **most specific** match, regardless of registration order: a static segment beats a parameter, which beats a wildcard. Go goes one step further: two patterns that overlap with neither more specific than the other, such as `/users/{id}` and `/{kind}/me`, make it **panic at startup**, so the ambiguity is caught before it reaches production.
+
+```arch title="A router tree: /users/me beats /users/:id whatever the order"
+direction down
+root: /api/v1
+books: books
+users: users
+me: me (static: tried first) {ok}
+id: :id (any one segment)
+posts: posts
+pid: :postId
+root -> books
+root -> users {ok}
+users -> me {ok}
+users -> id
+id -> posts
+posts -> pid
+```
+
+Tree-based matching is also **faster** with many routes: it walks the path segment by segment instead of testing every route one by one, which is part of what "optimising route matching performance" means. Keep it in proportion, though: matching a route takes microseconds, and your database query takes milliseconds, so choose a router for its **semantics** first.
+
+Whichever your framework uses, it is one of the first things to check when you start working in a new codebase.
+
+<MCQ q="An Express app registers `GET /users/:id` first and `GET /users/me` second. A client calls `GET /users/me`. What happens?" options={["The `/users/me` handler runs, because it is more specific", "The `/users/:id` handler runs, with `id` set to “me”", "Express refuses to start, because the two routes conflict", "The client gets a 404"]} answer={1}>
+
+Express matches in registration order and stops at the first match, and `:id` happily matches “me”. Register `/users/me` first. In Go 1.22+ the order would not matter, because the more specific pattern always wins.
+
+</MCQ>
+
+### Constraining a parameter
+
+The roadmap also mentioned **regular-expression routes**: routes that only match when a parameter has a certain shape, such as digits only. Support varies, so check yours. Spring accepts `{id:\d+}` in the pattern. FastAPI constrains by **type**: declare `user_id: int` and a non-numeric value is rejected with 422. Go’s patterns deliberately have no regular expressions (only `{name}`, a trailing `{name...}` for the rest of the path, and `{$}` to anchor the end), and Express 5 removed them from path strings. In those two, check the shape in the handler or in validation middleware. That is no loss: a clear validation error is friendlier than a 404 anyway.
+
+## Going deeper: The Small Things Routers Disagree On
+
+Three details trip people up when they move between frameworks:
+
+| Question | Express 5 | FastAPI | Go 1.22+ ServeMux |
+| --- | --- | --- | --- |
+| Are `/books` and `/books/` the same? | Yes, by default | No; it redirects to the one you registered (307) | No; a pattern ending in `/` matches everything below it |
+| Is the path case-sensitive? | No, by default | Yes | Yes |
+| Right path, wrong method? | 404, unless you add a 405 | 405 with an `Allow` header | 405 with an `Allow` header |
+
+Pick one style for your API (lower-case paths, no trailing slash is the most common) and stick to it in every route and every document.
+
+## Going deeper: Route Groups
+
+As an API grows, routes naturally cluster: everything under `/api/v1`, everything under `/admin`, everything that requires login. Most routers let you define a **group** with a shared prefix and shared middleware:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="Route groups (Express 5)"
+const v1 = express.Router();
+v1.use(authenticate);                               // runs for every route in this group
+v1.get('/products', listProducts);
+v1.get('/products/:id', getProduct);
+
+const admin = express.Router();
+admin.use(requireRole('admin'));                    // plus the authentication inherited from v1
+admin.delete('/products/:id', deleteProduct);
+
+v1.use('/admin', admin);                            // DELETE /api/v1/admin/products/:id
+app.use('/api/v1', v1);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="Route groups (FastAPI)"
+from fastapi import APIRouter, Depends
+
+v1 = APIRouter(prefix="/api/v1", dependencies=[Depends(authenticate)])       # every route in this group
+admin = APIRouter(prefix="/admin", dependencies=[Depends(require_role("admin"))])
+
+
+@v1.get("/products")
+async def list_products(): ...
+
+
+@admin.delete("/products/{product_id}", status_code=204)
+async def delete_product(product_id: int): ...
+
+
+v1.include_router(admin)                            # DELETE /api/v1/admin/products/{product_id}
+app.include_router(v1)                              # include after the routes are declared
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="Route groups (net/http, Go 1.22+)"
+v1 := http.NewServeMux()
+v1.HandleFunc("GET /products", listProducts)
+v1.HandleFunc("GET /products/{id}", getProduct)
+v1.Handle("DELETE /admin/products/{id}", requireRole("admin", http.HandlerFunc(deleteProduct)))
+
+mux := http.NewServeMux()
+// The group: one prefix, one middleware for everything inside it.
+mux.Handle("/api/v1/", http.StripPrefix("/api/v1", authenticate(v1)))
+```
+
+</Tab>
+</Tabs>
+
+In each case `authenticate`, `requireRole` and the handlers are your own functions. Grouping is how **versioning**, **permissions** and **shared middleware** stay tidy, which is why the roadmap called it out. One group per version, one per permission level, and the rules apply consistently to every route inside. It is also the safest way to **secure routes**: a new route added to the admin group is protected the moment it exists, instead of relying on someone remembering to add a check.
+
+<Ornament />
+
+## Looking Back
+
+With that, we have covered the concepts you need before diving deeper into routing: query parameters, path parameters, nested dynamic parameters and more. That is pretty much what you need to walk into a backend codebase, **understand its routing**, **make changes** and **add new routes**.
+
+<KeyPoints title="Remember">
+
+- **Methods are the what; routes are the where.** Routing maps the two together to server-side logic.
+- **Method plus path is a unique key**: GET and POST on the same path never clash. Unknown path: **404**; known path, wrong method: **405** with `Allow`.
+- **Static routes** are constant strings. **Dynamic routes** use **path parameters** (`:id`, `{id}`), which always arrive as **strings**.
+- **Query parameters** carry key–value metadata, such as **pagination**, **filtering** and **sorting**; the router ignores them, and the **fragment** never reaches the server.
+- **Nested routes** express relationships, level by level; a path parameter is still user input, so check **ownership**.
+- **Versioning** (`/v1`, `/v2`) allows breaking changes with a **deprecation window**, announced with `Deprecation` and `Sunset` headers.
+- A **catch-all** at the end returns a 404 in your own error format. In-order routers need it **last**; most-specific routers don’t care about order.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Route | The path part of a request that, with the method, selects a handler. |
+| Handler | The function that runs for a matched route. |
+| Resource | A thing an API exposes, such as books or users. |
+| Static route | A route with no variable parts, e.g. /api/books. |
+| Dynamic route | A route containing parameters, e.g. /api/users/:id. |
+| Path parameter | A variable segment of the path identifying a resource. |
+| Query parameter | A key–value pair after ? in the URL, describing how to return results. |
+| Fragment | The part of a URL after #; used by the browser and never sent to the server. |
+| Pagination | Returning a large list in pages, with metadata to fetch the rest. |
+| Nested route | A route expressing a relationship, e.g. /users/123/posts/456. |
+| Versioning | Running multiple versions of an API side by side, e.g. /v1 and /v2. |
+| Deprecation | Announcing that a version will be removed, and giving clients time to migrate. |
+| Sunset | The date after which a deprecated version stops responding; also the header that announces it. |
+| 405 Method Not Allowed | The answer when the path exists but not with the request’s method. |
+| Catch-all route | A final wildcard route that handles anything unmatched. |
+| Radix tree | A tree of path segments that lets a router find the most specific match quickly. |
+| Route group | Routes sharing a prefix and middleware. |
+
+## Check Your Understanding
+
+<MCQ q="Your API serves only `GET /api/books` and `POST /api/books`. A client sends `DELETE /api/books`. What is the most precise response?" options={["404 Not Found", "405 Method Not Allowed, with Allow: GET, POST", "400 Bad Request", "501 Not Implemented"]} answer={1}>
+
+The path exists; only the method is wrong. 405 says exactly that, and the `Allow` header tells the client what it can do instead. Go 1.22+ and FastAPI send it automatically; Express needs you to add it.
+
+</MCQ>
+
+<MCQ q="Which part of `https://shop.example.com/search?q=lamp#reviews` never reaches the server?" options={["`shop.example.com`", "`/search`", "`?q=lamp`", "`#reviews`"]} answer={3}>
+
+The fragment is handled entirely by the browser, for example to scroll to an element. The host travels in the `Host` header, the path and query in the request line.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What does the method express, and what does the route express?">
+
+The method expresses the what (the intent or action); the route expresses the where (which resource).
+
+</Question>
+
+<Question q="Why don’t GET /api/books and POST /api/books clash?">
+
+Because the server combines method and path into one key, so each pair maps to its own handler.
+
+</Question>
+
+<Question q="When should a router answer 404, and when 405?">
+
+404 when no route has the path at all; 405 when the path exists but not with that method, together with an Allow header listing the methods that do work.
+
+</Question>
+
+<Question q="What makes a route static, and what makes it dynamic?">
+
+Static: a constant string with no variable parts. Dynamic: it contains parameters (such as :id) filled in by each request.
+
+</Question>
+
+<Question q="What type is a path parameter when it arrives, even if it looks like a number?">
+
+A string. Everything in a URL is a string until you (or your framework, as FastAPI does with typed parameters) transform it.
+
+</Question>
+
+<Question q="Why shouldn’t a search term go in a path parameter? And why not in a GET body?">
+
+Path parameters carry semantic meaning (which resource); a search term is metadata about how to search, so putting it in the path is possible but hard to maintain and defeats REST’s purpose. A GET body has no defined meaning in HTTP, and servers, proxies and libraries may ignore or reject it.
+
+</Question>
+
+<Question q="In the pagination example, how many pages were there, and how would you ask for page two?">
+
+Five pages (100 books, 20 per page). Request /api/books?page=2.
+
+</Question>
+
+<Question q="What does /api/users/123/posts mean, compared with /api/users/123/posts/456?">
+
+All posts of user 123, versus the single post 456 of user 123.
+
+</Question>
+
+<Question q="The router extracted user ID 123 from the path. Why must the handler still check authorization?">
+
+Because the path is user input: anyone can change 123 to 124. The handler must check that the caller may access that resource (broken object level authorization is the classic API vulnerability).
+
+</Question>
+
+<Question q="Why version an API instead of creating a new route like /api/new-products?">
+
+It expresses intent clearly, avoids inventing new route names, and gives a stable workflow for breaking changes with a deprecation window for clients to migrate.
+
+</Question>
+
+<Question q="Which two response headers announce a deprecation, and what does each say?">
+
+`Deprecation` says the resource is (or will be) deprecated and since when; `Sunset` gives the date after which it will stop responding. A `Link` header with `rel="deprecation"` can point to the migration guide.
+
+</Question>
+
+<Question q="What does a catch-all route do, and where must it go?">
+
+It catches any request no other route matched and returns a friendly 404 in your API’s error format. In an in-order router it must be registered last.
+
+</Question>
+
+<Question q="Why is the order of /users/me and /users/:id a problem in Express and FastAPI but not in Go 1.22+?">
+
+Express and FastAPI use the first route that matches, in registration order, so a parameter registered first captures "me". Go’s ServeMux always picks the most specific pattern, and a static segment is more specific than a wildcard.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Express: Routing](https://expressjs.com/en/guide/routing.html) and [Migrating to Express 5](https://expressjs.com/en/guide/migrating-5.html): route paths, parameters, routers, and the new wildcard syntax.
+- [FastAPI: Path Parameters](https://fastapi.tiangolo.com/tutorial/path-params/): typed parameters, and why the order of `/users/me` matters.
+- [Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements): methods, wildcards and the most-specific-wins rule, from the Go team.
+- [RFC 3986: URI Generic Syntax](https://www.rfc-editor.org/rfc/rfc3986): the formal anatomy of a URL, including percent-encoding.
+- [RFC 9745: The Deprecation Header](https://www.rfc-editor.org/rfc/rfc9745) and [RFC 8594: The Sunset Header](https://www.rfc-editor.org/rfc/rfc8594): the two standard deprecation signals.
+
+</Reading>
+
+## Chapter Summary
+
+| Concept | In short |
+| --- | --- |
+| Routing | Mapping method + path to server-side logic: the what plus the where. |
+| Unique key | The same path with different methods gives different handlers; wrong method is 405, unknown path 404. |
+| Static route | /api/books: constant, no variables. |
+| Dynamic route | /api/users/:id: path parameters, always strings, human-readable. Check ownership. |
+| Query parameters | ?key=value metadata for GET: pagination, filtering, sorting, search. Not routed. |
+| Nested routes | /users/123/posts/456: each level is its own route and meaning. |
+| Versioning | /api/v1 vs /api/v2: breaking changes with a deprecation window; `Deprecation` and `Sunset` headers. |
+| Catch-all | Registered last: a 404 in your API’s own error format. |
+| Matching | In order (Express, FastAPI) or most specific (Go 1.22+, Fastify). |
+| Route groups | Shared prefix and middleware: versions, permissions, protection by default. |

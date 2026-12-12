@@ -1,0 +1,1320 @@
+---
+title: "Databases"
+subtitle: "with Postgres"
+kind: chapter
+number: 12
+module: apis-and-data
+summary: "In which we learn why databases exist, choose Postgres and its data types with care, version our schema with migrations, design a real project-management schema with every kind of relationship, write the queries our APIs need, read query plans and fix them with B-tree indexes, and keep data correct under load with transactions, isolation levels, row locks and connection pools."
+epigraph:
+  quote: "Databases touch almost every line of a backend. Master them."
+  cite: "from this chapter"
+legacyId: 12
+---
+
+<Outcomes>
+
+- Explain why a backend needs a database, and what a DBMS does that a file can’t.
+- Choose Postgres types on purpose: `TEXT`, `NUMERIC` for money, `TIMESTAMPTZ`, UUID or identity keys, `JSONB`, enums.
+- Version a schema with migrations, and change a live table without locking out your users.
+- Model one-to-one, one-to-many and many-to-many relationships with the right constraints.
+- Write parameterized, paginated queries for an API, and spot an N+1 before production does.
+- Read `EXPLAIN (ANALYZE, BUFFERS)` output, and add the B-tree index that fixes a slow query.
+- Use transactions, isolation levels and row locks correctly, and size a connection pool.
+
+</Outcomes>
+
+## Why Databases Exist
+
+Working with databases is one of the **most important** and **most frequent** things you will do as a backend engineer, so understanding the concepts around them is crucial to being good at your job. Let’s start with the most basic question: **why do we need databases at all?**
+
+The answer is **persistence**: storing data so that it **survives after the program stops**, across sessions, across time, and across physical locations. Think of a **to-do app**. You add tasks and check some off. You close the app, come back the next day, and everything is exactly as you left it. That is persistence: the information is there, in the expected state, even after a considerable amount of time has passed. Without it, you would lose all your progress every time you closed the app.
+
+## What Counts as a Database?
+
+The word "database" is **surprisingly broad**. Any **structured storage** can be called a database: the **contact list** on your phone; a browser’s **localStorage** (open the dev tools on a site like Excalidraw and you will see key–value entries stored there), its **sessionStorage**, and its **cookies**. Even a **plain text file** of notes qualifies.
+
+What they have in common is a **persistent system offering CRUD**: create, read, update, delete. But in a backend context, when we say "database," we mean a **disk-based database**: one that stores data on a hard disk or SSD.
+
+## Disk and RAM
+
+**RAM** (primary, or main, memory) is **very fast**, but it is **costly** and limited; typical machines have 8, 16 or 32 GB, and high-end ones 64 or 128. It is also **volatile**: switch the power off and its contents are gone. **Disk** (secondary storage: HDDs and SSDs) is relatively **slow**, because of how data is stored and fetched, but it is **cheap** and **persistent**, so we get 512 GB, 1 TB, 2 TB and more, and the data survives a reboot. How much slower? Orders of magnitude:
+
+```chart bar unit="ns" scale=log title="How long one read takes, in rough orders of magnitude"
+RAM read: 100 {ok}
+SSD random read: 150000 {warn}
+Hard-disk seek: 10000000 {err}
+```
+
+These are the classic, widely quoted figures for one RAM access, one random 4 KB read from an SSD, and one seek of a spinning disk. Modern NVMe drives beat the SSD number comfortably, but the gaps remain enormous: a thousand times between RAM and SSD, a hundred thousand between RAM and a spinning disk.
+
+So **caches** like Redis use **RAM** for speed, and traditional databases like **Postgres** and **MongoDB** store data on **disk**, because they need space and durability, and can trade some speed for it. At the application level, remember: **caches live in RAM, databases live on disk**.
+
+The line is blurrier inside the software, and it helps to know how. Postgres keeps the pages it uses most in a RAM cache of its own (its **shared buffers**), so a hot query may never touch the disk; you will see exactly that in the query plans later in this chapter. And Redis can write snapshots to disk. The rule tells you where the **source of truth** lives.
+
+## The DBMS
+
+Storing data isn’t enough. You need **efficient** ways to retrieve, change and delete it, across hundreds or thousands of gigabytes. That is the job of a **database management system (DBMS)**. Every query you send passes through four of its jobs:
+
+```stack title="What the DBMS does between your SQL and the disk" flow="Your query|Rows back"
+Security | Users and roles | may you touch this table?
+Access | Parse, plan, execute | SELECT, INSERT, UPDATE…
+Integrity | Types and constraints | NOT NULL, UNIQUE, CHECK, FK
+Organisation | Pages and indexes | buffer cache, WAL, files
+```
+
+1. **Data organisation**: arranging data so that CRUD operations stay efficient.
+2. **Access**: providing those CRUD operations.
+3. **Integrity**: keeping data **accurate, valid and consistent**. In an e-commerce database, a `payment_amount` column must accept only numbers; trying to insert the string "something" must fail.
+4. **Security**: protecting data from unauthorised access, through users and roles.
+
+A DBMS also handles concurrency, crash recovery, replication and much more.
+
+## Why Not Just Use Text Files?
+
+If a text file can be a database, why not store everything in files? Three reasons.
+
+### 1. Parsing
+
+To find one customer, you would write application code to read the file, split it into lines, and compare fields one by one. That is **slow**, because every lookup reads the whole file, whatever language you write it in, and it gets slower with every line you add. It is also **error-prone**: you risk corrupting data or returning the wrong information.
+
+### 2. No structure
+
+A text file can’t enforce formats such as "this field must be a number," so there is no consistency.
+
+### 3. Concurrency
+
+Two people read `amount = 40` at the same moment. One adds 20 and saves 60; the other subtracts 20 and saves 20. Whoever saves **last** wins, and the result is **unpredictable**. A text file has no mechanism for managing concurrent changes.
+
+```sequence title="A lost update: two writers, one plain file"
+A: Person A [user] (adds 20)
+F: amount.txt [file]
+B: Person B [user] (subtracts 20)
+note over F: amount = 40
+A -> F: read
+F --> A: 40
+B -> F: read
+F --> B: 40
+A -> F: write 40 + 20 = 60
+B -> F: write 40 − 20 = 20
+note over A,B: Final value 20: A’s update is lost {err}
+```
+
+The correct answer was 40. We will see how a database prevents this in the section on transactions.
+
+## Relational and Non-Relational
+
+Here is the same pair of users in each kind of database:
+
+<Compare left="Relational (Postgres)" right="Document (MongoDB)">
+<div>
+
+```text title="psql: SELECT * FROM users;" frame="terminal"
+ id |  name  |  email
+----+--------+---------
+  1 | Ayesha | a@x.com
+  2 | Bilal  | b@x.com
+(2 rows)
+```
+
+Fixed columns and types, enforced by the database.
+
+</div>
+<div>
+
+```js title="mongosh: db.users.find()"
+[
+  { _id: 1, name: 'Ayesha', email: 'a@x.com' },
+  { _id: 2, name: 'Bilal',
+    tags: [ 'admin' ], bio: 'Backend dev' }
+]
+```
+
+Each document has its own shape; Bilal has no email at all.
+
+</div>
+</Compare>
+
+### Relational databases
+
+They organise data in **tables**, with **rows and columns**, and express relationships through **foreign keys**. They have a **predefined, strict schema**: you decide the columns and their types up front. The benefit is **data integrity**: you can always rely on the types and the relationships. You query them with **SQL (Structured Query Language)**. Examples: **MySQL**, **Postgres**, **SQL Server**, **SQLite**.
+
+### Non-relational databases (NoSQL)
+
+In **MongoDB**, for example, a table becomes a **collection** and a row becomes a **document**. There is **no enforced schema** by default, so each document can have a different shape. The advantage is **flexibility**, which is great for **prototyping** and moving fast. The disadvantage is weaker **integrity**: the rules have to live in **application code**, which changes often and is error-prone.
+
+### Choosing by use case
+
+- A **CRM** (customer relationship management system) needs accurate, consistent data on customers, contacts and sales opportunities, with complex queries and relationships. That calls for a **relational** database such as Postgres.
+- A **CMS** (content management system, like **Sanity**) stores blog articles full of images, code blocks and YouTube embeds: unstructured content of unknown shape. A **non-relational** database makes sense there.
+
+## Why Postgres?
+
+1. **Open source and free**: companies can host it themselves, or use any cloud’s managed version.
+2. **Close to the SQL standard**: most everyday queries are portable. Every database still has its own dialect (types, functions, upsert syntax), so moving to MySQL is real work, just not a rewrite.
+3. **Extensible**: its documentation is famously thorough, it covers almost every SaaS use case, and it has a strong **extension** system (PostGIS for maps, pgvector for embeddings, and many more).
+4. **Reliable and scalable.**
+5. **Excellent JSON support**: JSON types with indexing and querying, so you don’t need a separate NoSQL database just for dynamic data. The CMS content above could live in a JSON column.
+
+My view: Postgres should be your **first choice** in pretty much every project. You will find articles claiming MySQL is faster for this or that. Unless you are serving **millions of users** and optimising one specific bottleneck, it doesn’t matter.
+
+<Callout kind="note" title="Before you continue">
+
+I am skipping SQL and Postgres basics: CREATE TABLE, SELECT, ORDER BY, GROUP BY and so on. If they are new to you, take any free course (they range from one to twenty hours), then come back. Here we focus on the parts that matter for backend work. In the demos I use **TablePlus**, a modern database GUI I use every day; the terminal outputs come from `psql`, the client that ships with Postgres.
+
+</Callout>
+
+## Postgres Data Types
+
+### Integers, serials and identity columns
+
+- **SERIAL**: an auto-incrementing integer. Leave the ID out when inserting, and it counts up: 1, 2, 3…
+- **BIGSERIAL**: the same, with more capacity.
+- **SMALLINT**, **INTEGER**, **BIGINT**: integers of increasing capacity.
+
+A **primary key** is a unique field that identifies a row. For new tables, prefer the SQL-standard **identity column** over SERIAL: `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY`. It does the same job, but the sequence belongs to the column (permissions and `DROP` just work), and `ALWAYS` rejects accidental hand-written IDs. The Postgres wiki recommends identity columns for everything new since PostgreSQL 10.
+
+### Exact numbers and floating point
+
+**DECIMAL** and **NUMERIC** (Postgres treats them as identical) store exact values. `DECIMAL(10, 2)` holds up to **ten digits in total**, exactly **two of them after the decimal point**, such as `12345678.90`. **REAL**, **DOUBLE PRECISION** and **FLOAT** are binary floating-point types: they store the nearest value the hardware can represent, which is usually not exactly the number you wrote.
+
+```text title="psql: floats are approximate, NUMERIC is exact" frame="terminal"
+app=# SELECT 0.1::float8 + 0.2::float8 AS with_float, 0.1::numeric + 0.2::numeric AS with_numeric;
+     with_float      | with_numeric
+---------------------+--------------
+ 0.30000000000000004 |          0.3
+(1 row)
+```
+
+The rule: use **DECIMAL when accuracy matters**, for example a **price** that feeds into many calculations. Use **floats** when tiny discrepancies don’t matter, such as an area of `567.8987`. Floats are **faster** to store and compute with, which is why scientific computing prefers them. (Avoid Postgres’s `money` type too: it depends on a locale setting and handles fractions of a cent badly. Use `NUMERIC`.)
+
+### Strings
+
+- **CHAR(n)**: fixed length. `CHAR(10)` storing `ab` pads it with eight spaces.
+- **VARCHAR(n)**: variable length up to `n`; it stores the actual length, and exceeding `n` is an error.
+- **TEXT**: variable length with no declared limit (the practical limit is about 1 GB per value).
+
+My guidance: **never use CHAR**. Even when every value has exactly the same length, like two-letter weekday codes (`Mo`, `Tu`), the Postgres wiki recommends `TEXT` with a `CHECK` constraint instead, because `CHAR(2)` silently pads a one-letter value rather than rejecting it. And between VARCHAR and TEXT, **always use TEXT**. That is my opinion, and the **Postgres documentation** backs the important part: there is **no performance difference** among the three types, apart from a few CPU cycles to check a length limit, and `CHAR` is usually the slowest. TEXT can be indexed like anything else. The common misconceptions come from MySQL, SQL Server and SQLite conventions.
+
+`VARCHAR(255)` is a **MySQL** habit. In Postgres the number 255 has **no special meaning**, and it misleads newcomers into thinking it does. And every limit is a migration waiting to happen: raising one is cheap in modern Postgres, lowering one means checking every row, and either way the business will change its mind. Use TEXT, and **enforce lengths in application code**. Backend engineers reach the database through **drivers**, and we have an application layer for validation, unlike data analysts who write SQL directly. When a limit truly belongs in the database, add a `CHECK (char_length(title) <= 200)` that documents why.
+
+### Time
+
+Postgres has `TIMESTAMP` and `TIMESTAMPTZ`, and the names mislead almost everyone. **`TIMESTAMPTZ` does not store a time zone.** It stores an **absolute instant** (internally in UTC), converts any input with an offset to that instant, and displays it in the session’s time zone. Plain **`TIMESTAMP`** stores a wall-clock reading with **no** zone at all, so Postgres can’t tell which moment it was.
+
+```text title="psql: one instant, shown in two session time zones" frame="terminal"
+app=# SET timezone = 'UTC';
+SET
+app=# SELECT '2026-12-12 09:41:07+05'::timestamptz;
+      timestamptz
+------------------------
+ 2026-12-12 04:41:07+00
+(1 row)
+
+app=# SET timezone = 'Asia/Karachi';
+SET
+app=# SELECT '2026-12-12 09:41:07+05'::timestamptz;
+      timestamptz
+------------------------
+ 2026-12-12 09:41:07+05
+(1 row)
+```
+
+Same instant, two renderings. Use `TIMESTAMPTZ` for every real moment: `created_at`, `updated_at`, `paid_at`.
+
+### Other types
+
+| Type | Stores | Notes |
+| --- | --- | --- |
+| BOOLEAN | true / false |   |
+| DATE, TIME | a date; a time of day (hh:mm:ss) | DATE suits birthdays and due dates |
+| TIMESTAMPTZ | an absolute instant | Use this for created_at and updated_at |
+| INTERVAL | a duration: 10 days, 1 week |   |
+| UUID | a universally unique ID | Popular for primary keys: unguessable, generated anywhere; `gen_random_uuid()` is built in since PostgreSQL 13 |
+| JSON / JSONB | JSON documents | JSON stores the text exactly as sent; **JSONB** stores a parsed binary form that is efficient to query and can be indexed (GIN). **Use JSONB.** |
+| Arrays | a list of any type | `TEXT[]`, `INTEGER[]` |
+
+Postgres also has types for network and MAC addresses, geometric points and XML, but you will rarely need them.
+
+<Callout kind="production" title="UUID v4 or v7?">
+
+`gen_random_uuid()` makes random **version 4** UUIDs. On very large, write-heavy tables, random keys land all over the primary-key index, so inserts touch many different pages. **Version 7** UUIDs start with a timestamp, so new keys sit next to each other, like a serial, while staying unguessable enough for URLs. PostgreSQL 18 added `uuidv7()`; on older versions, generate v7 IDs in your application.
+
+</Callout>
+
+## Migrations
+
+In production, you don’t open a GUI and run ad-hoc SQL. If you did, there would be **no record** of what changed, when, or by whom, and no version control of the database’s state.
+
+Instead we use **migrations**: files such as `db/migrations/1.sql`, `2.sql` (or prefixed with timestamps), each containing plain SQL, like `CREATE TABLE`, `CREATE INDEX` or `DROP TABLE`. A **command-line tool** such as **dbmate** or **golang-migrate** runs them **in order** against the configured database.
+
+- **Up migrations** contain the changes: creating tables, enum types, indexes.
+- **Down migrations** **revert** those changes, so you can **roll back** to a previous version if something breaks. (Some teams skip down migrations and always roll forward with a new fix, but you should know both.)
+
+Tools like dbmate split one file into a `-- migrate:up` section and a `-- migrate:down` section:
+
+```sql title="db/migrations/20261201093000_create_users.sql"
+-- migrate:up
+CREATE TABLE users (
+  id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email         TEXT NOT NULL UNIQUE,
+  full_name     TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- migrate:down
+DROP TABLE users;
+```
+
+The tool records which migrations have run in a table, **schema_migrations**, with a single `version` column, so it only runs new ones. (Re-running an old one would fail: "table already exists.") Here is what `dbmate up` does when one migration is pending:
+
+```sequence title="What dbmate up does"
+D: dbmate up [terminal]
+F: db/migrations [file]
+P: Postgres [db]
+D -> F: list the .sql files
+F --> D: 4 files, sorted by version
+D -> P: SELECT version FROM schema_migrations
+P --> D: 3 versions already applied
+note over D: 20261205102233 is pending
+D -> P: BEGIN
+D -> P: run its migrate:up section
+D -> P: INSERT INTO schema_migrations
+    version = '20261205102233'
+D -> P: COMMIT
+P --> D: done {ok}
+```
+
+The migration and its row in `schema_migrations` commit **in the same transaction**. Postgres can roll back DDL such as `CREATE TABLE`, so a migration that fails halfway leaves nothing behind, and it isn’t recorded as applied. In the terminal it looks like this:
+
+```text title="dbmate status, then dbmate up" frame="terminal"
+$ dbmate status
+[X] 20261201093000_create_users.sql
+[X] 20261201093512_create_projects_and_tasks.sql
+[X] 20261203141020_add_indexes.sql
+[ ] 20261205102233_add_updated_at_triggers.sql
+
+Applied: 3
+Pending: 1
+
+$ dbmate up
+Applying: 20261205102233_add_updated_at_triggers.sql
+Applied: 20261205102233_add_updated_at_triggers.sql in 14.218ms
+Writing: ./db/schema.sql
+```
+
+dbmate also writes the resulting schema to `db/schema.sql`, so a code reviewer can see the database’s final shape in the diff.
+
+The two benefits: you **track changes over time**, because migrations live with your code in **Git**; and you can **roll back**. With dbmate, you put a `DATABASE_URL` in your `.env` file; `dbmate new create_users_table` creates a timestamped file in `db/migrations`; and `dbmate up` applies everything pending.
+
+<Callout kind="production" title="Migrations on a live database">
+
+A migration that is instant on your laptop can freeze production, because many schema changes take a lock on the whole table.
+
+- **`CREATE INDEX` blocks writes** to the table until it finishes, which can take minutes on a big table. Use `CREATE INDEX CONCURRENTLY`: slower, but inserts and updates keep flowing. It can’t run inside a transaction, so in dbmate mark that file with `-- migrate:up transaction:false`.
+- **Set a `lock_timeout`** (for example `SET lock_timeout = '5s';` at the top of the migration). An `ALTER TABLE` waiting behind one long-running query makes every other query on that table queue behind it; better to fail fast and retry.
+- **Adding a column with a constant default** is instant since PostgreSQL 11. Adding `NOT NULL` to an existing column, or changing a column’s type, may scan or rewrite the whole table.
+- **Expand, then contract.** To rename a column without downtime: add the new column, write to both, backfill, switch reads, and only drop the old column in a later deploy, once no running code uses it.
+
+</Callout>
+
+<Ornament />
+
+## Designing the Schema
+
+Let’s continue with the **project-management platform** from [the REST chapter](/backend/rest-api-design/) and design its database. Here is where we are heading: five tables, and an arrow from each foreign key to the table it references.
+
+```arch title="The project-management schema"
+direction down
+profiles: user_profiles (user_id: PK and FK)
+tasks: tasks (id, project_id, assigned_to)
+members: project_members (PK: project_id + user_id)
+projects: projects (id, owner_id, status)
+users: users (id, email UNIQUE)
+tasks -> projects: project_id, many to 1
+members -> projects: project_id
+members -> users: user_id
+tasks -> users: assigned_to
+projects -> users: owner_id
+profiles -> users: 1 to 1
+```
+
+### Enums
+
+```sql title="Enum types"
+CREATE TYPE project_status AS ENUM
+  ('active', 'completed', 'archived');
+CREATE TYPE task_status AS ENUM
+  ('pending', 'in_progress', 'completed', 'cancelled');
+CREATE TYPE member_role AS ENUM
+  ('owner', 'admin', 'member');
+```
+
+Why enums instead of plain TEXT? First, **data integrity**: inserting any other value fails **at the database level**, not just in your app. Second, and more important, **documentation**: anyone reading the migrations, whether debugging or onboarding, sees the allowed values at a glance instead of hunting through application code.
+
+One trade-off to know: adding a value later is easy (`ALTER TYPE task_status ADD VALUE 'blocked';`), and so is renaming one, but Postgres can’t **remove** a value from an enum. If your list of values changes often, a small lookup table or a `TEXT` column with a `CHECK` constraint is easier to evolve.
+
+### The users table
+
+The `users` table is the one from the migration above:
+
+- Every table gets three common fields: **id**, **created_at** and **updated_at**.
+- `gen_random_uuid()` lets Postgres generate the ID when we don’t provide one.
+- **PRIMARY KEY** implicitly means **NOT NULL** and **UNIQUE**, and it identifies the row.
+- `email ... UNIQUE`: no two users with the same email. Postgres creates an index to enforce it.
+- `password_hash`: we never store plain passwords.
+- `created_at` and `updated_at` are **NOT NULL** with a default: every row has them, always. `updated_at` is useful, for example, to sort by most recently changed.
+
+A guideline on **NOT NULL**: Postgres columns are nullable by default. **More than about 70% of your columns should be NOT NULL** unless you have a reason. Otherwise a buggy script can quietly fill your tables with nulls.
+
+<Callout kind="warning" title="Alice@x.com and alice@x.com">
+
+`UNIQUE` compares exactly, so it happily stores both `Alice@x.com` and `alice@x.com`, and now one person has two accounts. Either lowercase emails in the application before every insert and lookup, or make the database enforce it with a unique index on the lowercased value: `CREATE UNIQUE INDEX users_email_lower_idx ON users (lower(email));`
+
+</Callout>
+
+### Naming conventions
+
+Use **plural** table names (`users`, `user_profiles`, `projects`); that is the industry standard, though some teams prefer singular, so follow your team. Use **lowercase snake_case** for tables and columns. Postgres folds unquoted identifiers to lowercase, so `fullName` silently becomes `fullname` unless you wrap it in double quotes, and quoting everything in application code is ugly. Stick with snake_case.
+
+## Relationships
+
+### One-to-one: user_profiles
+
+Why a separate table for profiles? Because profiles **grow** over time: avatar, bio, phone, social links, websites, projects. Keeping them separate avoids constant migrations and changes to the core `users` table. The same pattern works for **preferences** and **metadata**.
+
+```sql title="A one-to-one table"
+CREATE TABLE user_profiles (
+  user_id    UUID PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+  avatar_url TEXT,
+  bio        TEXT,
+  phone      TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+There is no separate `id`: **user_id is both the primary key and the foreign key**. Being the primary key makes it unique, which is what limits each user to one profile. Avatar, bio and phone are nullable, because they are optional. `ON DELETE CASCADE` removes the profile with its user; a profile has no meaning on its own.
+
+### Projects and referential integrity
+
+```sql title="The projects table"
+CREATE TABLE projects (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name        TEXT NOT NULL,
+  description TEXT,
+  status      project_status NOT NULL DEFAULT 'active',
+  owner_id    UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+`projects` has an `id`, a `name TEXT NOT NULL`, a nullable `description`, and `status project_status NOT NULL DEFAULT 'active'` (enums usually get a default). Its owner is `owner_id UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT`. You can omit `(id)`, because it is the primary key.
+
+That `ON DELETE` clause is **referential integrity**: what should happen to child rows when their parent is deleted?
+
+| Action | Meaning |
+| --- | --- |
+| ON DELETE NO ACTION | The default if you write nothing. Like RESTRICT, but checked at the end of the statement, and deferrable to the end of the transaction. |
+| ON DELETE RESTRICT | Deleting a user who owns projects **fails** immediately. You must delete or reassign the projects first. |
+| ON DELETE CASCADE | Deleting the parent **also deletes** the child rows. |
+| ON DELETE SET NULL | The child’s foreign key becomes NULL (an error if the column is NOT NULL). |
+| ON DELETE SET DEFAULT | The child’s foreign key becomes its default value. |
+
+### One-to-many: tasks
+
+```sql title="The tasks table"
+CREATE TABLE tasks (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id  UUID NOT NULL
+              REFERENCES projects ON DELETE CASCADE,
+  title       TEXT NOT NULL,
+  description TEXT,
+  priority    INTEGER NOT NULL DEFAULT 1
+              CHECK (priority BETWEEN 1 AND 5),
+  status      task_status NOT NULL DEFAULT 'pending',
+  due_date    DATE,
+  assigned_to UUID REFERENCES users ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+- `ON DELETE CASCADE` on `project_id` means **no orphan tasks**: deleting a project deletes its tasks.
+- The **CHECK** constraint enforces a custom condition: the operation only goes through while the condition holds, so nobody can set priority 55.
+- `assigned_to ... ON DELETE SET NULL`: if the assigned user is deleted, the task simply becomes unassigned.
+- A **foreign key constraint** means you can only insert IDs that **exist** in the referenced table. Even a perfectly valid UUID fails if no such row exists.
+
+This is **one-to-many**: one project has many tasks, through `project_id`, which is a foreign key but not a primary key. Here is what those constraints look like when they say no:
+
+```text title="psql: the database refusing bad data" frame="terminal"
+app=# INSERT INTO tasks (project_id, title) VALUES ('2b8e5f0c-1a7d-4c3e-9f6b-8d2a4e7c1b90', 'Write the spec');
+ERROR:  insert or update on table "tasks" violates foreign key constraint "tasks_project_id_fkey"
+DETAIL:  Key (project_id)=(2b8e5f0c-1a7d-4c3e-9f6b-8d2a4e7c1b90) is not present in table "projects".
+app=# DELETE FROM users WHERE email = 'jane@example.com';
+ERROR:  update or delete on table "users" violates foreign key constraint "projects_owner_id_fkey" on table "projects"
+DETAIL:  Key (id)=(e3a91c57-6b2d-4f08-8c4e-9a1d7b5f3e26) is still referenced from table "projects".
+```
+
+Your application gets these as errors with a **SQLSTATE** code (`23503` for a foreign-key violation, `23505` for a unique violation), which is what your error handler should match on to turn them into a 409 or 422 instead of a 500.
+
+### Many-to-many: project_members
+
+A user can belong to many projects, and a project can have many users. When the relationship makes sense in both directions, it is **many-to-many**, and we implement it with a **linking** (or junction) table:
+
+```sql title="A many-to-many linking table"
+CREATE TABLE project_members (
+  project_id UUID REFERENCES projects ON DELETE CASCADE,
+  user_id    UUID REFERENCES users ON DELETE CASCADE,
+  role       member_role NOT NULL DEFAULT 'member',
+  PRIMARY KEY (project_id, user_id)
+);
+```
+
+The **composite primary key** (`project_id, user_id`) means "user 1 is in project 2" is recorded exactly once, never null. And the **role** belongs to that particular membership, so it lives here, not on the user.
+
+| Relationship | How to model it |
+| --- | --- |
+| One-to-one | The child’s primary key is also a foreign key to the parent (user_profiles.user_id). |
+| One-to-many | The child has a foreign-key column (tasks.project_id). |
+| Many-to-many | A linking table with a composite primary key of both foreign keys. |
+
+The down migration drops the tables, then the types, in the **reverse** order of creation. Run `dbmate up`, and the tables appear in TablePlus, along with `schema_migrations`.
+
+## Seeding Test Data
+
+In production, data arrives through user flows: sign-up forms, creating projects. In development, you need **test data**. Inserting it with a script is called **seeding**, and I like to keep it as its own file, for example `dbmate new seed_data`, so it is versioned with everything else.
+
+My seed script uses **CTEs (common table expressions)**: it inserts users with `RETURNING id, email` into a named result called `inserted_users`, then inserts profiles by selecting from it (a static avatar URL, a `CASE WHEN email = …` to give each user a different bio, random phone numbers), then projects, and so on. `dbmate up`, and every table is populated.
+
+```sql title="db/seeds/dev.sql (the start of it)"
+WITH inserted_users AS (
+  INSERT INTO users (email, full_name, password_hash) VALUES
+    ('jane@example.com',  'Jane Smith',  '$2b$12$…'),
+    ('john@example.com',  'John Doe',    '$2b$12$…'),
+    ('alice@example.com', 'Alice Brown', '$2b$12$…')
+  RETURNING id, email
+)
+INSERT INTO user_profiles (user_id, avatar_url, bio)
+SELECT id,
+       'https://example.com/avatar.png',
+       CASE WHEN email = 'jane@example.com' THEN 'Backend engineer' ELSE 'Product person' END
+FROM inserted_users;
+```
+
+<Callout kind="warning" title="Don’t seed production by accident">
+
+If the seed lives in the same migrations folder that your deploy runs, then `dbmate up` in production inserts Jane, John and Alice there too. Keep development seeds in a separate folder or script that only runs locally (for example `psql "$DATABASE_URL" -f db/seeds/dev.sql`), and reserve migrations for schema changes and data that every environment really needs.
+
+</Callout>
+
+## Writing the Queries Our APIs Need
+
+### GET /v1/users: users with their profiles
+
+A tip: write the **FROM** clause first, so you know where the data is coming from.
+
+```sql title="Users with an embedded profile"
+SELECT u.id, u.email, u.full_name, u.created_at, u.updated_at,
+       to_jsonb(up.*) AS profile
+FROM users u
+LEFT JOIN user_profiles up ON u.id = up.user_id
+ORDER BY u.created_at DESC;
+```
+
+- **Name the columns.** `SELECT u.*` would include `password_hash`, and one careless serializer later it is in your API response. Selecting explicit columns makes leaking a column an explicit act.
+- **Aliases** (`u`, `up`) make repeated references convenient.
+- A **LEFT JOIN**, not an INNER JOIN, because some users may **never have edited** their profile; an inner join would drop them from the list. Inner and left joins are the ones you will use most.
+- **to_jsonb** turns the profile row into a JSON object, embedded as `profile`; for a user with no profile row it is simply `null`. One API call returns both, so the frontend doesn’t need a second request.
+- **Always ORDER BY.** Rows come back in no guaranteed order. The default is `created_at DESC`, newest first.
+
+### Parameterized queries
+
+Never build a query by **concatenating strings**. Here is what concatenation builds when a "user" types `' OR '1'='1` into a login form:
+
+```wire title="String concatenation, with a crafted email"
+SELECT * FROM users WHERE email = '' OR '1'='1'  # The input closed your quote and added a condition that is always true: every user comes back
+```
+
+Instead, leave a **slot** in the query and supply the value separately. Whatever goes into the slot is treated as plain data and **never executed** as SQL. Even if someone sends `DELETE FROM users` as their name, it is just text. This is what prevents **SQL injection**, and it isn’t escaping: the SQL and the values travel to Postgres as **separate messages**, so the value is never parsed as SQL at all.
+
+```sequence title="With parameters, the SQL and the values travel separately"
+A: API [server]
+P: Postgres [db]
+A -> P: Parse
+    SELECT id FROM users WHERE email = $1
+A -> P: Bind
+    $1 = "' OR '1'='1"
+A -> P: Execute
+P --> A: 0 rows {ok}
+note over P: The value was compared as data, never parsed as SQL
+```
+
+In real code your **driver** or ORM handles the parameters; TablePlus gives you a dialog for them in demos. Postgres drivers number the slots `$1`, `$2`:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="node-postgres"
+// never: pool.query("SELECT … WHERE id = '" + userId + "'")
+const { rows } = await pool.query(
+  'SELECT id, email, full_name FROM users WHERE id = $1',
+  [userId],
+);
+const user = rows[0];   // undefined → answer 404
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="asyncpg"
+# never: f"SELECT … WHERE id = '{user_id}'"
+user = await pool.fetchrow(
+    "SELECT id, email, full_name FROM users WHERE id = $1",
+    user_id,
+)
+if user is None:
+    raise HTTPException(status_code=404)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="pgx v5"
+// never: "SELECT … WHERE id = '" + userID + "'"
+var u User
+err := pool.QueryRow(ctx,
+	"SELECT id, email, full_name FROM users WHERE id = $1", userID,
+).Scan(&u.ID, &u.Email, &u.FullName)
+if errors.Is(err, pgx.ErrNoRows) {
+	http.NotFound(w, r)
+	return
+}
+```
+
+</Tab>
+</Tabs>
+
+### GET /v1/users/:userId
+
+The same query with `WHERE u.id = :user_id`. The request flows route → handler → service → repository → parameterized query → JSON back to the frontend.
+
+### Filtering, sorting and pagination
+
+The backend supplies the defaults we discussed in the REST chapter: `page=1`, `limit` of 10 or 20, `sortBy=created_at`, `sortOrder=desc`. A filter is **only added to the WHERE clause if its parameter is present**, so these queries are **built dynamically**. And sorting is only allowed on a **whitelist** of columns, such as `full_name`, `email` and `created_at`.
+
+```sql title="Filter by first letter, sort, paginate"
+WHERE u.full_name ILIKE :letter || '%'
+ORDER BY u.email ASC
+LIMIT :limit OFFSET :offset;
+```
+
+**ILIKE** is a case-insensitive LIKE, and `%` means "anything after." With `J`, two users come back; with `X`, none; with `A`, Alice Brown. For pagination, note that the **database offset starts at 0**, while the page the user sees starts at 1; the backend translates (`offset = (page − 1) × limit`). With a limit of 1, offset 0 returns Jane Smith and offset 1 returns John. For deep pages or fast-changing lists, use the cursor version from the REST chapter: `WHERE (created_at, id) < ($1, $2)`.
+
+<Callout kind="note" title="Note: sorting can’t be parameterized">
+
+Values can go into parameter slots; column names and ASC/DESC can’t. That is exactly why the sort field must come from a **whitelist** in your code: map the client’s `sortBy` to a known column name, and reject anything else. Never paste the raw query parameter into ORDER BY.
+
+</Callout>
+
+### POST /v1/users
+
+```sql title="Creating a user"
+INSERT INTO users (email, full_name, password_hash)
+VALUES (:email, :full_name, :password_hash)
+RETURNING id, email, full_name, created_at, updated_at;
+```
+
+`RETURNING` sends back the newly created row, which is exactly what the API returns with its 201. (Same rule as before: list the columns, so the hash stays in the database.)
+
+### PATCH: a partial update
+
+The user may send any combination of `bio`, `phone` and `avatar_url`. The backend checks which **allowed** fields are present and updates only those. If only bio and phone arrive:
+
+```sql title="Updating only the fields that were sent"
+UPDATE user_profiles
+SET bio = :bio, phone = :phone
+WHERE user_id = :user_id
+RETURNING *;
+```
+
+## Triggers: Keeping updated_at Honest
+
+After that update, look at `updated_at`: it still equals `created_at`. Nothing updated it. We have two options: set it manually in every update from application code, or let the database do it with a **trigger**, a feature that runs an action automatically when a condition is met.
+
+```sql title="db/migrations/20261205102233_add_updated_at_triggers.sql"
+-- migrate:up
+CREATE FUNCTION set_updated_at() RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = CURRENT_TIMESTAMP;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER users_updated_at
+  BEFORE UPDATE ON users
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+-- …and the same for user_profiles, projects and tasks
+
+-- migrate:down
+DROP TRIGGER users_updated_at ON users;
+-- …drop the other three triggers here too
+DROP FUNCTION set_updated_at();
+```
+
+Create one such trigger for each table (users, user_profiles, projects, tasks), and name them clearly so the down migration can drop them. After `dbmate up`, updating a bio sets `updated_at` to the current time automatically. (`CURRENT_TIMESTAMP` is the time the **transaction** started, so every row changed in one transaction gets the same `updated_at`. That is usually what you want.)
+
+## Indexes
+
+Think of the **index at the back of a book**: it tells you chapter 4 starts on page 54, so you don’t flip through fifty pages to find it.
+
+Without an index, Postgres stores rows in its table file, the **heap**, in 8 KB **pages**, wherever there is free space. To find tasks by some column, the database reads **every page and checks every row**: a **sequential scan**. It can’t stop at the first match, because there might be more further on. Fine for six rows; very slow for **millions or billions**.
+
+An index is, conceptually, a **lookup table** of `value → location on disk`, kept **ordered**, so the database can find a value quickly and jump straight to the row. Postgres’s default index type is the **B-tree**: a shallow tree of pages, where each level narrows the search, and the bottom level, the **leaves**, holds every value in sorted order with the row’s address (its **TID**: heap page and position).
+
+```arch title="Finding jane@x.com through a B-tree index on users (email)"
+direction down
+root: Root page (… h … q …)
+l1: Leaf page (alice@ · bob@ · gita@)
+l2: Leaf page (hana@ · jane@ · omar@) {accent}
+l3: Leaf page (quinn@ · sara@ · zoe@)
+heap: users heap [db] (page 7, item 3: Jane’s row)
+root -> l1: below h
+root -> l2: h to q {main}
+root -> l3: q and up
+l2 -> heap: TID (7,3) {main}
+```
+
+The drawing has two levels to fit the page; an index over half a million rows typically has three. Either way, a lookup reads **one page per level**, then the row itself, no matter how large the table. Because the leaves are sorted and linked to their neighbours, the same index also answers **ranges** (`created_at > now() - interval '7 days'`), **prefix matches** (`LIKE 'jan%'`, with the right collation or operator class) and **ORDER BY**, by walking along the leaves.
+
+**Direction mostly doesn’t matter.** Postgres can walk a B-tree backward, so a plain index on `created_at` serves `ORDER BY created_at DESC` without sorting, exactly as well as an index declared `DESC`. Declaring a direction only helps a **multi-column** index with **mixed** orders, such as `ORDER BY priority DESC, created_at ASC`.
+
+### When to add an index
+
+Look for three signals, in queries that are **called frequently**:
+
+1. Columns used in **JOIN** conditions.
+2. Columns used in **WHERE** clauses.
+3. Columns used in **ORDER BY**.
+
+| Index | Why |
+| --- | --- |
+| users(email) | Already there: the UNIQUE constraint created it. Don’t add a second one. |
+| users(created_at) | Default sort of the frequently called list-users API; it also serves DESC |
+| tasks(project_id) | Join projects to tasks: "all tasks of a project." Foreign keys are not indexed automatically |
+| tasks(assigned_to) | Join users to tasks: "all tasks of a user" |
+| tasks(created_at) | Default sort when listing tasks |
+| tasks(project_id, status) | "Pending tasks of this project." An index on `status` alone rarely helps: with four values, each one matches a quarter of the table |
+| project_members(user_id) | "All projects of a user." `project_id` is already covered: it is the first column of the composite primary key |
+
+Two rules hide in that table. **Primary keys and UNIQUE constraints are indexed automatically; foreign keys are not.** And a **multi-column index** serves queries on its **leading columns**: an index on `(project_id, status)` also answers `WHERE project_id = $1` alone, but not `WHERE status = $1` alone. So with `tasks(project_id, status)` in place, you can drop the plain `tasks(project_id)`.
+
+Indexes have a cost: every **INSERT** and **UPDATE** must also update each index, which adds overhead, and they take disk space and memory. So don’t index blindly. Start from the three signals, **measure**, and **drop** indexes that aren’t earning their keep.
+
+## Reading a Query Plan
+
+How do you know whether a query uses your index? Ask Postgres. `EXPLAIN` shows the **plan** the planner chose; `EXPLAIN (ANALYZE, BUFFERS)` also **runs** the query and reports what really happened: time per step, actual row counts, and how many 8 KB pages it touched. Our `tasks` table has 500,000 rows; we want the 12 tasks of one project:
+
+```text title="psql (PostgreSQL 16): before the index" frame="terminal"
+app=# EXPLAIN (ANALYZE, BUFFERS)
+app-# SELECT * FROM tasks WHERE project_id = '7c1e4b2a-9d3f-4e8a-b5c6-0f2d8e1a3b74';
+                                                      QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------
+ Gather  (cost=1000.00..13810.37 rows=12 width=162) (actual time=0.512..41.583 rows=12 loops=1)
+   Workers Planned: 2
+   Workers Launched: 2
+   Buffers: shared hit=10205
+   ->  Parallel Seq Scan on tasks  (cost=0.00..12809.17 rows=5 width=162) (actual time=11.207..34.877 rows=4 loops=3)
+         Filter: (project_id = '7c1e4b2a-9d3f-4e8a-b5c6-0f2d8e1a3b74'::uuid)
+         Rows Removed by Filter: 166663
+         Buffers: shared hit=10205
+ Planning:
+   Buffers: shared hit=4
+ Planning Time: 0.162 ms
+ Execution Time: 41.736 ms
+(12 rows)
+```
+
+Read it from the most indented line outward:
+
+- **Parallel Seq Scan**: two worker processes plus the leader (`loops=3`) each scanned a third of the table. Each found about 4 matching rows and threw away about 166,663: half a million rows checked to return 12.
+- **cost=…** is the planner’s estimate in arbitrary units (startup..total). **actual time=…** is real milliseconds, **per loop**. Compare the estimated `rows=12` with the actual `rows=12`: when those differ wildly, the planner’s statistics are off, and that is your next lead.
+- **Buffers: shared hit=10205** means 10,205 pages, about 80 MB, were read, all of them from Postgres’s RAM cache (`hit`). Pages fetched from outside that cache would show up as `read=`. On a cold cache, this query would be much slower than 41 ms.
+- **Gather** collects the workers’ rows.
+
+"Seq Scan" with most rows removed by a filter is your signal. Add the index and run it again:
+
+```text title="psql (PostgreSQL 16): after CREATE INDEX tasks_project_id_idx ON tasks (project_id)" frame="terminal"
+app=# EXPLAIN (ANALYZE, BUFFERS)
+app-# SELECT * FROM tasks WHERE project_id = '7c1e4b2a-9d3f-4e8a-b5c6-0f2d8e1a3b74';
+                                                           QUERY PLAN
+---------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using tasks_project_id_idx on tasks  (cost=0.42..52.63 rows=12 width=162) (actual time=0.029..0.058 rows=12 loops=1)
+   Index Cond: (project_id = '7c1e4b2a-9d3f-4e8a-b5c6-0f2d8e1a3b74'::uuid)
+   Buffers: shared hit=15
+ Planning:
+   Buffers: shared hit=17 read=1
+ Planning Time: 0.231 ms
+ Execution Time: 0.081 ms
+(7 rows)
+```
+
+**Index Scan** with an **Index Cond**: no rows removed by a filter, because the index only led to matching rows. 15 pages instead of 10,205: three to walk down the B-tree, and one heap page for each of the 12 tasks. The query went from 41.7 ms to 0.08 ms, about 500 times faster, and, more important, it will **stay** that fast as the table grows, while the sequential scan grows with it.
+
+```chart bar unit="pages" scale=log title="8 KB pages read to find 12 tasks among 500,000"
+Seq Scan: 10205 {err}
+Index Scan: 15 {ok}
+```
+
+And here is the backward scan from the indexes section, serving the default newest-first sort with a plain ascending index:
+
+```text title="psql (PostgreSQL 16): the newest 20 tasks, with an index on tasks (created_at)" frame="terminal"
+app=# EXPLAIN (ANALYZE, BUFFERS)
+app-# SELECT * FROM tasks ORDER BY created_at DESC LIMIT 20;
+                                                                      QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=0.42..1.40 rows=20 width=162) (actual time=0.018..0.041 rows=20 loops=1)
+   Buffers: shared hit=5
+   ->  Index Scan Backward using tasks_created_at_idx on tasks  (cost=0.42..24512.43 rows=500000 width=162) (actual time=0.017..0.036 rows=20 loops=1)
+         Buffers: shared hit=5
+ Planning Time: 0.104 ms
+ Execution Time: 0.058 ms
+(6 rows)
+```
+
+The index scan’s total cost covers all 500,000 rows, but `Limit` stops it after 20, so only a sliver of that cost is ever paid. Without the index, the plan would be a full scan followed by a sort of the whole table to find the top 20.
+
+These outputs are from PostgreSQL 16. Newer versions print a little more: from PostgreSQL 18, `EXPLAIN ANALYZE` includes buffer counts without being asked, and row counts show two decimals (`rows=12.00`). The way you read them is the same.
+
+<Callout kind="try" title="Try it yourself">
+
+Make a big table in seconds and watch the plan change:
+
+```sql
+CREATE TABLE demo AS
+  SELECT g AS id, md5(g::text) AS code FROM generate_series(1, 1000000) AS g;
+ANALYZE demo;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM demo WHERE code = md5('424242');
+CREATE INDEX ON demo (code);
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM demo WHERE code = md5('424242');
+```
+
+Your numbers will differ from mine; the shape won’t: thousands of pages before, a handful after.
+
+</Callout>
+
+<MCQ q="The list API runs `SELECT … FROM tasks ORDER BY created_at DESC LIMIT 20`, and there is already an index on `tasks (created_at)`. Do you need another index on `tasks (created_at DESC)`?" options={["Yes: an ascending index can’t produce descending order", "No: Postgres scans the existing B-tree backward", "Yes, but only once the table passes a million rows", "No: Postgres never uses indexes for ORDER BY"]} answer={1}>
+
+A B-tree can be read in either direction, so the plan uses **Index Scan Backward** on the existing index. Index direction only matters for multi-column indexes with mixed orders, such as `(priority DESC, created_at ASC)`.
+
+</MCQ>
+
+## The N+1 Problem
+
+A classic performance trap, often hidden by ORMs: fetch a list of 20 projects (1 query), then, in a loop, fetch each project’s owner (20 more queries). That is N+1 round trips where one or two would do.
+
+```sequence title="N+1: one query for the list, then one per row"
+A: API [server]
+P: Postgres [db]
+A -> P: SELECT … FROM projects LIMIT 20
+P --> A: 20 projects
+loop for each of the 20 projects
+A -> P: SELECT … FROM users WHERE id = $1
+P --> A: 1 owner
+end
+note over A: 21 round trips for one page
+```
+
+Each query is fast. The problem is the **round trips**: with 1 ms of network between your app and the database, 21 queries spend at least 21 ms just waiting, and the cost grows with the page size. It hides well in development, where the database is on your laptop and the round trip is almost free. In production it shows up in the database log as the same statement, again and again, within one request:
+
+```wire title="An N+1 in the Postgres log (log_min_duration_statement = 0, prefixes trimmed)"
+LOG:  duration: 0.412 ms  execute <unnamed>: SELECT id, name, owner_id FROM projects ORDER BY created_at DESC LIMIT 20  # One query for the list
+LOG:  duration: 0.051 ms  execute <unnamed>: SELECT id, full_name FROM users WHERE id = $1  # Then one per project…
+DETAIL:  parameters: $1 = '0c5d2e8a-7f41-4b9e-a3d6-1e8f5c2b7a94'  # ^
+LOG:  duration: 0.047 ms  execute <unnamed>: SELECT id, full_name FROM users WHERE id = $1  # …the same statement again…
+DETAIL:  parameters: $1 = 'a71f9c3e-2d58-4e0b-9b6a-5c3e8d1f2a07'  # ^
+LOG:  duration: 0.049 ms  execute <unnamed>: SELECT id, full_name FROM users WHERE id = $1  # …and 18 more times
+DETAIL:  parameters: $1 = '5e2b8d4f-9c13-4a7e-8f0d-2b6a9e1c4d58'  # ^
+```
+
+Two fixes. A **JOIN**, as we did with users and profiles, gets everything in one round trip. Or, when the second set is fetched separately (an ORM’s "eager loading" usually does this), **one** extra query for all the owners at once:
+
+```sql title="Fix 1: one query with a JOIN"
+SELECT p.id, p.name, p.status,
+       jsonb_build_object('id', u.id, 'fullName', u.full_name) AS owner
+FROM projects p
+JOIN users u ON u.id = p.owner_id
+ORDER BY p.created_at DESC, p.id DESC
+LIMIT 20;
+```
+
+```sql title="Fix 2: two queries, whatever the page size"
+SELECT id, name, status, owner_id FROM projects ORDER BY created_at DESC, id DESC LIMIT 20;
+
+-- collect the distinct owner_ids in your code, then:
+SELECT id, full_name FROM users WHERE id = ANY($1::uuid[]);
+```
+
+Either way the number of queries no longer depends on the number of rows. Watch your logs, or your tracing tool, for the same query repeating dozens of times in a single request.
+
+<Ornament />
+
+## Transactions and ACID
+
+Remember the lost update with the text file? Databases solve it, and much more, with **transactions**: a group of statements that succeed or fail **as one unit**.
+
+```sql title="A money transfer as one transaction"
+BEGIN;
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+COMMIT;   -- or ROLLBACK; if anything went wrong
+```
+
+If the server crashes between the two updates, the money must not vanish. Transactions guarantee four properties, known as **ACID**:
+
+| Property | Meaning | In the transfer |
+| --- | --- | --- |
+| Atomicity | All statements happen, or none do | Never debit without crediting |
+| Consistency | Every constraint still holds afterwards | Balances never break a `CHECK (balance >= 0)` |
+| Isolation | Concurrent transactions don’t see each other’s half-finished work | Nobody sees the money "in flight" |
+| Durability | Once committed, it survives crashes | A committed transfer is permanent |
+
+Watch atomicity and consistency work together. Account 1 holds 60.00, and the `CHECK` forbids a negative balance:
+
+```text title="psql: a failed statement aborts the whole transaction" frame="terminal"
+app=# BEGIN;
+BEGIN
+app=*# UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+ERROR:  new row for relation "accounts" violates check constraint "accounts_balance_check"
+DETAIL:  Failing row contains (1, -40.00).
+app=!# UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+app=!# ROLLBACK;
+ROLLBACK
+```
+
+The `*` in the prompt means "inside a transaction", and `!` means "inside a failed one". After the first error Postgres refuses everything until you roll back, so account 2 can never be credited for money that was never debited.
+
+In application code, a service that performs several related writes (creating an order, its items and the stock changes) should wrap them in one transaction. The one rule every driver shares: **all statements of a transaction must run on the same connection**.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="transfer.js (node-postgres)"
+export async function transfer(pool, fromId, toId, amount) {
+  const client = await pool.connect();      // one connection for the whole transaction
+  try {
+    await client.query('BEGIN');
+    await client.query('UPDATE accounts SET balance = balance - $1 WHERE id = $2', [amount, fromId]);
+    await client.query('UPDATE accounts SET balance = balance + $1 WHERE id = $2', [amount, toId]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();                       // forget this and the pool slowly runs dry
+  }
+}
+```
+
+`pool.query()` may pick a different connection for each call, so never use it for the statements of a transaction.
+
+</Tab>
+<Tab label="Python">
+
+```python title="transfer.py (asyncpg)"
+from decimal import Decimal
+
+
+async def transfer(pool, from_id: int, to_id: int, amount: Decimal) -> None:
+    async with pool.acquire() as conn:      # one connection, returned to the pool afterwards
+        async with conn.transaction():      # BEGIN; COMMIT on success, ROLLBACK on any exception
+            await conn.execute(
+                "UPDATE accounts SET balance = balance - $1 WHERE id = $2", amount, from_id)
+            await conn.execute(
+                "UPDATE accounts SET balance = balance + $1 WHERE id = $2", amount, to_id)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="transfer.go (pgx v5)"
+// amount is a decimal string such as "100.00": never a float64 for money.
+func transfer(ctx context.Context, pool *pgxpool.Pool, fromID, toID int64, amount string) error {
+	// BeginFunc commits if the function returns nil, and rolls back on an error or a panic.
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx,
+			"UPDATE accounts SET balance = balance - $1 WHERE id = $2", amount, fromID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx,
+			"UPDATE accounts SET balance = balance + $1 WHERE id = $2", amount, toID)
+		return err
+	})
+}
+```
+
+</Tab>
+</Tabs>
+
+You will see transactions again in [the task-queue chapter](/backend/task-queues/), where they make retries safe.
+
+## Isolation and Locking
+
+Isolation comes in **levels**, trading safety for concurrency. The SQL standard defines four, by which **anomalies** each one allows:
+
+- **Dirty read**: you see another transaction’s changes before it commits (and maybe it never does).
+- **Nonrepeatable read**: you read the same row twice in one transaction and get different values, because someone committed in between.
+- **Phantom read**: you run the same `WHERE` twice and get a different **set** of rows, because someone inserted or deleted matching rows.
+- **Serialization anomaly**: the combined result of transactions that each ran correctly could not have come from running them one at a time, in any order.
+
+Here is exactly what each level allows in **PostgreSQL**, which is stricter than the standard requires:
+
+| Level | Dirty read | Nonrepeatable read | Phantom read | Serialization anomaly |
+| --- | --- | --- | --- | --- |
+| Read Uncommitted | Not in Postgres (behaves as Read Committed) | Possible | Possible | Possible |
+| **Read Committed** (default) | Not possible | Possible | Possible | Possible |
+| Repeatable Read | Not possible | Not possible | Not in Postgres | Possible |
+| Serializable | Not possible | Not possible | Not possible | Not possible |
+
+- **Read Committed**, the default: **each statement** sees a snapshot of the data committed before that statement started. Two `SELECT`s in one transaction can see different data.
+- **Repeatable Read**: the **whole transaction** sees one snapshot, taken at its first query. If it tries to update a row that another transaction changed and committed after that snapshot, Postgres refuses with `ERROR: could not serialize access due to concurrent update`, rather than silently overwriting.
+- **Serializable**: Postgres also tracks what each transaction **read**, and aborts one of them if their combination could not have happened serially, with `ERROR: could not serialize access due to read/write dependencies among transactions`.
+
+Both errors carry SQLSTATE **`40001`** (serialization failure). They are not bugs: they are Postgres protecting your data, and the correct response is to **retry the whole transaction** from the start. If you use Repeatable Read or Serializable, build that retry loop into your data layer once, rather than at every call site.
+
+For the classic read-then-write race, you have simpler tools even at Read Committed. Do the arithmetic **in the database** (`SET amount = amount + 20`): a concurrent update waits for the first one to commit, then applies its change on top of the new value. Or lock the row while you work: `SELECT … FOR UPDATE` makes other transactions that want the same row wait until you commit.
+
+```sequence title="SELECT … FOR UPDATE: the second request waits its turn"
+A: Request A [server] (adds 20)
+P: Postgres [db] (amount = 40)
+B: Request B [server] (subtracts 20)
+A -> P: SELECT … FOR UPDATE
+P --> A: 40, row now locked {ok}
+B -> P: SELECT … FOR UPDATE
+note over P: B waits for A’s lock {warn}
+A -> P: UPDATE to 60; COMMIT
+P --> B: 60, row now locked {ok}
+B -> P: UPDATE to 40; COMMIT
+note over A,B: Final amount 40: both changes kept {ok}
+```
+
+Compare it with the text file: same two requests, same order, and this time the answer is right, because B could not read until A had finished. Locks bring their own hazard: two transactions each waiting for a row the other holds is a **deadlock**. Postgres detects it (after `deadlock_timeout`, one second by default) and aborts one of them with SQLSTATE `40P01`, which your code should be ready to retry. Locking rows in a consistent order, for example always by ascending ID, avoids most deadlocks in the first place.
+
+<MCQ q="In PostgreSQL, what is the lowest isolation level at which a transaction that runs the same `SELECT … WHERE` twice is guaranteed to get the same set of rows both times?" options={["Read Uncommitted", "Read Committed", "Repeatable Read", "Serializable"]} answer={2}>
+
+Postgres implements Repeatable Read with one snapshot for the whole transaction, so new rows committed by others are invisible to it: no phantoms, even though the SQL standard would allow them at this level. Read Committed takes a fresh snapshot per statement, so the second `SELECT` can see new rows. Serializable also prevents phantoms, but it isn’t the lowest level that does.
+
+</MCQ>
+
+## Connection Pools
+
+Opening a database connection costs a network handshake (often with TLS), authentication, and a whole **new server process**: Postgres runs one process per connection, each with its own memory. Doing that per request would be slow, and Postgres allows only a limited number of connections (`max_connections`, **100 by default**, a few of them reserved for superusers). So backends keep a **pool**: a handful of open connections that requests borrow and return in milliseconds. Your driver (pgx, node-postgres, postgres.js, asyncpg, psycopg) usually provides one.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="db.js (node-postgres)"
+import pg from 'pg';
+
+export const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 10,                        // at most 10 connections from this process (the default)
+  idleTimeoutMillis: 30_000,      // close connections idle for 30 s
+  connectionTimeoutMillis: 2_000, // fail fast instead of queueing forever when all 10 are busy
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="db.py (asyncpg)"
+import os
+
+import asyncpg
+
+
+async def create_pool() -> asyncpg.Pool:
+    return await asyncpg.create_pool(
+        os.environ["DATABASE_URL"],
+        min_size=2,    # keep two connections warm
+        max_size=10,   # never more than ten from this process
+    )
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="db.go (pgx v5)"
+func newPool(ctx context.Context) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxConns = 10                      // never more than ten from this process
+	cfg.MinConns = 2                       // keep two connections warm
+	cfg.MaxConnIdleTime = 30 * time.Second // close connections idle for 30 s
+	return pgxpool.NewWithConfig(ctx, cfg)
+}
+```
+
+</Tab>
+</Tabs>
+
+Size it deliberately, and remember that **every instance of your app brings its own pool**. Five instances with a pool of 20 is 100 connections, all of `max_connections` before you have connected a single admin tool. Then autoscaling adds a sixth instance on a busy afternoon, and its connections fail:
+
+```text title="What the sixth instance gets" frame="terminal"
+FATAL:  sorry, too many clients already
+```
+
+Too small a pool, and requests queue up waiting for a connection; too large, and the database spends its memory and CPU juggling connections that mostly sit idle. More connections rarely mean more throughput: a database with 8 cores can only run so many queries at once. When you need many app instances, put a connection pooler such as **PgBouncer** between them and Postgres:
+
+```arch title="Many app connections, few Postgres connections"
+direction down
+group apps "Autoscaled app instances" {
+  a1: App 1 [server] (pool: 20)
+  a2: App 2 [server] (pool: 20)
+  a3: App 3 [server] (pool: 20)
+}
+pgb: PgBouncer [gateway] (transaction pooling)
+pg: Postgres [db] (max_connections = 100)
+a1 -> pgb: 20
+a2 -> pgb: 20
+a3 -> pgb: 20
+pgb -> pg: 20 server connections
+```
+
+In **transaction pooling** mode, PgBouncer lends a real Postgres connection to a client only for the length of one transaction, so 60 client connections can share 20 server connections. The catch: anything that lives on a session, such as `SET`, `LISTEN`, session-level advisory locks or temporary tables, doesn’t follow you from one transaction to the next, because the next transaction may run on a different server connection.
+
+When "connection pool exhausted" or a timeout waiting for a connection appears in your logs, the usual causes are slow queries holding connections, long transactions, or code that forgets to release them, like the missing `client.release()` above. A bigger pool only hides those for a while.
+
+<MCQ q="Your API runs on 4 instances with a pool of 25 each, against a Postgres with the default `max_connections` of 100. On a busy day, autoscaling adds 2 more instances. What happens?" options={["Nothing: Postgres queues extra connections until one frees up", "The new instances’ connections are refused with “too many clients already”", "Postgres raises max_connections automatically", "Each pool shrinks to share the 100 connections"]} answer={1}>
+
+Postgres refuses connections beyond `max_connections` (and a few slots are reserved for superusers, so you hit the limit even sooner). Pools don’t coordinate with each other. Budget instances × pool size below the limit, or put PgBouncer in front.
+
+</MCQ>
+
+## Going deeper: ORMs, Query Builders and Raw SQL
+
+| Approach | Examples | Trade-off |
+| --- | --- | --- |
+| ORM | Prisma, TypeORM, SQLAlchemy, GORM, Diesel | Fast to start, typed models; can hide inefficient queries (hello, N+1) and fight you on complex ones |
+| Query builder | Knex, Drizzle, Kysely, Squirrel | Composable, close to SQL; still need SQL knowledge |
+| SQL + code generation | sqlc (Go), PgTyped | You write real SQL; types are generated for you |
+| Raw SQL with a driver | pgx, node-postgres, postgres.js, asyncpg, psycopg | Full control and performance; more boilerplate |
+
+Whichever you choose, everything in this chapter still applies, because every approach ends in SQL. The engineers who use ORMs best are the ones who could have written the SQL themselves, and who turn on query logging to check what the ORM actually sends.
+
+## Looking Back
+
+That was a long chapter, because databases sit under almost everything else in this book. Most of the time you will do what we did here: analyse the API’s payload, **construct a dynamic query**, **parameterize** it, run it, and return the data. The rest of the chapter is about keeping that correct and fast when the tables grow and the requests arrive at the same time.
+
+<KeyPoints title="Remember">
+
+- Databases provide **persistence**; backend databases live on **disk**, managed by a **DBMS** for organisation, access, integrity and security, with hot pages cached in RAM.
+- Text files fail on **parsing**, **structure** and **concurrency**.
+- **Relational** for integrity and relationships; **NoSQL** for flexibility. Postgres covers both, thanks to **JSONB**.
+- Prefer **TEXT**, **NUMERIC for money**, **JSONB**, **UUID** or **identity** keys, and **TIMESTAMPTZ**, which stores an instant, not a zone.
+- Use **migrations** (up and down), **enums**, **NOT NULL**, **constraints** and **referential integrity**; on live tables, build indexes **concurrently** and set a **lock_timeout**.
+- Model **one-to-one**, **one-to-many** and **many-to-many** correctly.
+- Always **ORDER BY**, always **parameterize**, never `SELECT *` from a table with secrets; paginate with **LIMIT/OFFSET** or a cursor.
+- A **B-tree** index turns a scan of every page into a walk of a few; read the proof with **`EXPLAIN (ANALYZE, BUFFERS)`**. Foreign keys aren’t indexed for you.
+- Kill **N+1** queries with a JOIN or one `= ANY($1)` query.
+- **Transactions** make a group of writes all-or-nothing; Postgres defaults to **Read Committed**; Repeatable Read and Serializable may fail with `40001`, so retry.
+- Every app instance brings its own **pool**; keep instances × pool size under `max_connections`, or add PgBouncer.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Persistence | Data surviving after the program stops. |
+| DBMS | Database management system. |
+| Schema | The structure of tables, columns, types and constraints. |
+| Primary key | A unique, non-null identifier for a row. |
+| Foreign key | A column referencing another table’s primary key. |
+| Identity column | The SQL-standard auto-numbered column, `GENERATED ALWAYS AS IDENTITY`; the modern SERIAL. |
+| Referential integrity | Rules keeping foreign keys valid (RESTRICT, CASCADE, SET NULL…). |
+| Migration | A versioned, ordered schema change with up and down parts. |
+| Seeding | Inserting test data into a development database. |
+| CTE | Common table expression: a named temporary result inside a query. |
+| Parameterized query | A query with value slots filled safely by the driver. |
+| SQL injection | Smuggling SQL into a query through input that was pasted into the query text. |
+| Trigger | An action the database runs automatically on a condition. |
+| Heap / page | The table’s data file, stored in 8 KB pages. |
+| Index | An ordered lookup structure that speeds up reads. |
+| B-tree | Postgres’s default index: a shallow tree of sorted pages, searched level by level. |
+| Sequential scan | Reading every page of a table and checking every row. |
+| Query plan | The steps Postgres chose to run a query, shown by `EXPLAIN`. |
+| N+1 queries | One query for a list, then one more per item in it. |
+| Transaction | Statements that succeed or fail together (ACID). |
+| Isolation level | How much concurrent transactions may see of each other: Read Committed, Repeatable Read, Serializable. |
+| Deadlock | Two transactions each waiting for a lock the other holds. |
+| Connection pool | A set of open connections that requests borrow and return. |
+
+## Check Your Understanding
+
+<Quiz>
+
+<Question q="What does persistence mean? Give the to-do app example.">
+
+Data that survives after the program stops; your to-do list is exactly as you left it when you reopen the app.
+
+</Question>
+
+<Question q="Why do caches use RAM and databases use disk?">
+
+RAM is fast but costly, limited and volatile, which suits caches; disk is slower but cheap, large and persistent, which suits databases. Postgres still caches hot pages in RAM.
+
+</Question>
+
+<Question q="What three problems make text files a poor database?">
+
+Parsing is slow and error-prone; there is no enforced structure; and there is no way to manage concurrent changes.
+
+</Question>
+
+<Question q="When would you choose MongoDB over Postgres?">
+
+For unstructured or rapidly changing shapes, such as CMS content, or fast prototyping. Postgres’s JSONB often covers those too.
+
+</Question>
+
+<Question q="Why TEXT instead of VARCHAR(255) in Postgres?">
+
+There is no performance difference; 255 means nothing in Postgres; and every limit is a future migration. Enforce lengths in code, or with a CHECK constraint if the database must.
+
+</Question>
+
+<Question q="When should you use DECIMAL, and when a float?">
+
+DECIMAL when accuracy matters (money); floats when tiny errors don’t matter and speed does. 0.1 + 0.2 is 0.30000000000000004 as a float, and 0.3 as NUMERIC.
+
+</Question>
+
+<Question q="Does TIMESTAMPTZ store a time zone?">
+
+No. It stores an absolute instant (internally UTC) and displays it in the session’s time zone. Plain TIMESTAMP stores a wall-clock time with no zone at all.
+
+</Question>
+
+<Question q="Why prefer an identity column to SERIAL for new tables?">
+
+It is the SQL-standard form, the sequence belongs to the column so permissions and drops work cleanly, and GENERATED ALWAYS rejects accidental hand-written IDs.
+
+</Question>
+
+<Question q="What are up and down migrations, and how does the tool know what has run?">
+
+Up applies changes; down reverts them. The tool records applied versions in a table such as schema_migrations, in the same transaction as the migration itself.
+
+</Question>
+
+<Question q="Why can a plain CREATE INDEX hurt a production database, and what do you use instead?">
+
+It blocks writes to the table until the build finishes. CREATE INDEX CONCURRENTLY lets writes continue; it can’t run inside a transaction, so the migration must disable its transaction.
+
+</Question>
+
+<Question q="Give two reasons to use enums, and one limitation.">
+
+Integrity enforced at the database level, and self-documenting allowed values. Postgres can’t remove a value from an enum.
+
+</Question>
+
+<Question q="How do you model one-to-one, one-to-many and many-to-many?">
+
+One-to-one: the child’s PK is also an FK. One-to-many: an FK column on the child. Many-to-many: a linking table with a composite PK.
+
+</Question>
+
+<Question q="Why use a LEFT JOIN to list users with profiles, and why not SELECT u.*?">
+
+Users who never edited their profile would disappear with an inner join. SELECT u.* would include password_hash; naming the columns keeps secrets out of responses.
+
+</Question>
+
+<Question q="What do parameterized queries protect against, and how?">
+
+SQL injection: the SQL and the values reach the database as separate messages, so values are treated as data and never parsed as SQL.
+
+</Question>
+
+<Question q="What are the three signals for adding an index, and what is the cost of indexes?">
+
+Columns in JOINs, WHERE clauses and ORDER BY of frequent queries. Every insert and update must also update the index, and indexes use disk and memory.
+
+</Question>
+
+<Question q="Which indexes does Postgres create for you, and which must you add?">
+
+It creates them for primary keys and UNIQUE constraints. Foreign-key columns are not indexed automatically.
+
+</Question>
+
+<Question q="In EXPLAIN (ANALYZE, BUFFERS), what do &quot;Rows Removed by Filter&quot; and &quot;shared hit&quot; tell you?">
+
+Rows Removed by Filter counts rows read and discarded: a large number next to a Seq Scan suggests a missing index. shared hit counts 8 KB pages found in Postgres’s RAM cache; read counts pages fetched from outside it.
+
+</Question>
+
+<Question q="What is an N+1, and two ways to fix it?">
+
+One query for a list, then one query per item, so the number of round trips grows with the page. Fix it with a JOIN, or with one extra query using WHERE id = ANY($1) for all the related rows at once.
+
+</Question>
+
+<Question q="What does Postgres’s default isolation level guarantee, and what must you do at Repeatable Read or Serializable?">
+
+Read Committed: no dirty reads; each statement sees data committed before it began. At the stronger levels, transactions can fail with SQLSTATE 40001, and you must retry the whole transaction.
+
+</Question>
+
+<Question q="How does SELECT … FOR UPDATE prevent the lost update?">
+
+It locks the row, so a second transaction that wants the same row waits until the first commits, then reads the new value before computing its own change.
+
+</Question>
+
+<Question q="Why must all statements of a transaction use the same connection, and what happens if you forget to release one?">
+
+A transaction lives on one connection; statements sent on another connection aren’t part of it. A connection that is never released is lost to the pool, which eventually runs dry.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [PostgreSQL: Character Types](https://www.postgresql.org/docs/current/datatype-character.html): the documentation’s own word on CHAR, VARCHAR and TEXT.
+- [PostgreSQL wiki: Don’t Do This](https://wiki.postgresql.org/wiki/Don%27t_Do_This): serial, varchar(n), timestamp without time zone, money, and more.
+- [PostgreSQL: Identity Columns](https://www.postgresql.org/docs/current/ddl-identity-columns.html): the modern way to auto-number rows.
+- [PostgreSQL: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html): every field of a query plan, with worked examples.
+- [PostgreSQL: Indexes and ORDER BY](https://www.postgresql.org/docs/current/indexes-ordering.html): backward scans, and when index direction matters.
+- [PostgreSQL: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html): the isolation table above, and what each level does in detail.
+- [Use The Index, Luke](https://use-the-index-luke.com/), by Markus Winand: the best free guide to indexing for developers.
+- [dbmate](https://github.com/amacneil/dbmate): the migration tool used in this chapter.
+- [PgBouncer features](https://www.pgbouncer.org/features.html): pooling modes, and which SQL features each one supports.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Why | Persistence; disk-based; DBMS for organisation, access, integrity, security. |
+| Choice | Postgres first: free, close to standard SQL, extensible, reliable, great JSONB. |
+| Types | TEXT, NUMERIC for money, UUID or identity keys, TIMESTAMPTZ (an instant), JSONB, enums. |
+| Migrations | Versioned up/down SQL files in Git, run by a tool, each in a transaction; concurrent indexes and lock timeouts on live tables. |
+| Schema | id/created_at/updated_at; NOT NULL by default; snake_case; referential integrity. |
+| Relationships | 1:1 shared key; 1:many FK; many:many linking table. |
+| Queries | FROM first; named columns; LEFT JOIN; to_jsonb; ORDER BY; parameterize; dynamic filters; whitelisted sorts. |
+| Indexes | B-trees on join, filter and sort columns; FKs need their own; leading columns rule; prove it with EXPLAIN. |
+| N+1 | One query per row is a round trip per row; JOIN or `= ANY($1)`. |
+| Transactions | ACID; Read Committed by default; FOR UPDATE or atomic updates for read-then-write; retry 40001 and 40P01. |
+| Pools | Borrow, don’t open; instances × pool size under max_connections; PgBouncer when you outgrow it. |

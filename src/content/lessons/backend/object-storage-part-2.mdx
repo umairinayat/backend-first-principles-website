@@ -1,0 +1,949 @@
+---
+title: "Object Storage, Part Two:"
+subtitle: "Large Files, Downloads and Video"
+kind: chapter
+number: 25
+module: storage-and-testing
+summary: "In which single uploads hit their limits, multipart uploads split files into parallel, resumable parts, lifecycle rules stop the hidden cost of abandoned uploads and age old data into cheaper classes, downloads leave the bucket or a CDN without touching our servers, range requests let video seek, and pricing shapes the whole architecture."
+epigraph:
+  quote: "Object storage plus a CDN is everything you need to serve a streaming platform."
+  cite: "the surprising conclusion"
+legacyId: 25
+---
+
+<Outcomes>
+
+- Explain why a single PUT fails for large files, and how multipart uploads fix each problem.
+- Choose a part size that respects S3’s limits: 5 MiB to 5 GiB per part, at most 10,000 parts.
+- Build browser multipart uploads with pre-signed part URLs, bounded concurrency, retries and resume.
+- Verify integrity without trusting multipart ETags, and stop abandoned uploads from costing money forever.
+- Pick a download pattern: a CDN in front of a private bucket, pre-signed GETs, or CDN-signed URLs and cookies.
+- Explain range requests, and how video seeking and adaptive streaming are built on plain objects.
+
+</Outcomes>
+
+## Why a Single PUT Fails
+
+Everything in the [last chapter](/backend/object-storage-part-1/) works for files of a few hundred megabytes. For large ones (long videos, **CAD files**, **database dumps**, wedding or drone footage), a single PUT breaks down for four reasons.
+
+1. **A hard limit.** A single PUT can’t exceed **5 GB**. The storage API enforces it, so if you accept such files, you are **architecturally required** to do something else.
+2. **All or nothing.** At **4.8 GB of 5**, the Wi-Fi blinks, and the upload is gone, with **no resume**; the next attempt starts from **zero**. On ordinary mobile data such an upload takes 20–30 minutes, and brief glitches are common.
+3. **Throughput.** A single **TCP** connection often can’t fill a fast link: its throughput is roughly **window size divided by round-trip time**, and one lost packet **shrinks the congestion window**, which must climb back. On a 200–500 Mbps link far from the data centre, one stream may manage only **30 Mbps**. The fix is **more connections**, each with its own window; this is exactly why **download managers** open several connections to one file.
+4. **User experience.** Only rough progress, **no pause**, and no survival of errors or a closed tab.
+
+## Multipart Upload: Three Calls
+
+1. **CreateMultipartUpload**: send bucket, key, content type and any metadata; receive an **upload ID**. Think of it as a **staging area**, like Git’s: uncommitted, discardable. **The new object doesn’t exist yet**: a GET on the key returns 404 (or the previous version, if one was there) until the final commit.
+2. **UploadPart**, once per chunk: the upload ID, a **part number** (1 to 10,000) and the bytes. Each part is an **independent HTTP request**, so parts go **in parallel** and **in any order** (part 7 may land before part 2), and a failed part is **retried alone**; uploading the same part number again simply replaces it. Each returns an **ETag**: **keep them all**.
+3. **CompleteMultipartUpload**: the upload ID plus the **ordered list** of part numbers and ETags. The service assembles **one object**. It doesn’t need your bytes again: conceptually it records, in the metadata plane from the last chapter, that the object consists of these parts in this order. That makes it far faster than another upload, though AWS warns that completing a very large upload can take several minutes, and that it may answer `200 OK` and then report an error in the response body, which the SDKs check for you.
+
+```sequence title="A multipart upload: one create, parallel parts with a retry, one complete"
+C: Client [browser]
+S: S3 [storage]
+C -> S: CreateMultipartUpload
+    POST /video.mp4?uploads
+S --> C: 200 OK, UploadId "VXBsb2Fk…"
+par parts in parallel
+  C -> S: UploadPart 1
+      PUT /video.mp4?partNumber=1&uploadId=…
+  S --> C: 200 OK, ETag "a54357…"
+  C -x S: UploadPart 2: connection drops {err}
+  C -> S: UploadPart 2, retried alone
+  S --> C: 200 OK, ETag "0c78ae…"
+  C -> S: UploadPart 3
+  S --> C: 200 OK, ETag "acbd18…"
+end
+C -> S: CompleteMultipartUpload
+    POST /video.mp4?uploadId=…
+S --> C: 200 OK, ETag "3858f6…-3" {ok}
+```
+
+The complete call is an ordinary HTTP request whose body is the parts list:
+
+```wire http label="POST /t_9f2c/u_42/video.mp4?uploadId=VXBsb2Fk…" dir="client → S3" title="CompleteMultipartUpload: the ordered list of parts"
+POST /t_9f2c/u_42/video.mp4?uploadId=VXBsb2Fk… HTTP/1.1  # The upload ID names the staging area
+Host: uploads-prod.s3.eu-west-1.amazonaws.com
+Content-Type: application/xml
+  # Empty line: the body starts
+<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Part><PartNumber>1</PartNumber><ETag>"a54357af…"</ETag></Part>  # Ascending part numbers
+  <Part><PartNumber>2</PartNumber><ETag>"0c78aef8…"</ETag></Part>  # Each with the ETag its upload returned
+  <Part><PartNumber>3</PartNumber><ETag>"acbd18db…"</ETag></Part>  # ^
+</CompleteMultipartUpload>
+```
+
+## Choosing the Part Size
+
+S3’s rules: every part except the last must be at least **5 MiB**, no part may exceed **5 GiB**, and there can be at most **10,000 parts**. (A non-final part that is too small is rejected with `EntityTooSmall` when you complete.) Together these cap one object at **48.8 TiB**: AWS raised the maximum from the long-standing **5 TB**, so older articles quote the smaller figure.
+
+With the common **5 MiB** part size, the largest possible file is about **50 GB**. Upload **60 GB** with 5 MiB parts, and it fails at part 10,001, **after 50 GB has already gone up**: an expensive lesson. Some SDK helpers (boto3’s transfer manager, for one) raise the part size for you when they know the file’s size, but when you pre-sign parts for a browser, the arithmetic is yours. So **compute the part size**: file size divided by 10,000 gives the minimum. But don’t chop small files into 10,000 crumbs; use **the larger of a floor and the computed size**. My floor is **16 or 32 MiB**, which handles files up to 160–320 GB without further thought.
+
+Why not enormous parts? Because a part is your **retry unit**. A failed **500 MB** part on mobile means resending 500 MB. With 16–32 MiB parts, retries are cheap. The sweet spot is roughly **16 to 64 MiB**.
+
+```js title="Computing the part size"
+const MiB = 1024 * 1024;
+const MAX_PARTS = 10_000;
+const FLOOR = 16 * MiB;
+
+function partSize(fileSize) {
+  return Math.max(FLOOR, Math.ceil(fileSize / MAX_PARTS));  // never below S3’s 5 MiB minimum
+}
+
+partSize(2 * 1024 ** 3);    // 2 GiB   -> 16 MiB, 128 parts
+partSize(300 * 1024 ** 3);  // 300 GiB -> about 30.7 MiB, 10,000 parts
+```
+
+<MCQ q="A client uploads a 200 GB database dump with a fixed 5 MiB part size. What happens?" options={["It succeeds, just slowly", "S3 automatically enlarges the later parts", "It fails when it needs part 10,001, after about 49 GB has already gone up", "S3 rejects the first part with EntityTooLarge"]} answer={2}>
+
+Part numbers stop at 10,000, so 5 MiB parts top out at about 49 GiB. Nothing warns you at the start: the failure arrives after hours of uploading. Compute the part size from the file size before you begin.
+
+</MCQ>
+
+## Integrity: The Multipart ETag Trap
+
+For a **single PUT** without KMS encryption, the ETag is the **MD5 hash** of the content. You can see it on any public object: here MDN’s favicon, stored in a Google Cloud Storage bucket, reports its MD5 twice, once in base64 and once, as the ETag, in hex. Decode `y70WG6R0BnfGG2wLXLXwjg==` and you get exactly `cbbd161ba4740677c61b6c0b5cb5f08e`.
+
+```text frame="terminal" title="curl -sI https://developer.mozilla.org/favicon.ico  (trimmed)"
+HTTP/1.1 200 OK
+Content-Length: 763
+etag: "cbbd161ba4740677c61b6c0b5cb5f08e"
+cache-control: public, max-age=3600
+x-goog-hash: crc32c=Pe8olw==, md5=y70WG6R0BnfGG2wLXLXwjg==
+x-goog-stored-content-length: 763
+x-goog-storage-class: STANDARD
+server: Google Frontend
+content-type: image/x-icon
+Accept-Ranges: bytes
+Age: 1587
+X-Cache: MISS, HIT, HIT
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+```
+
+So many people check integrity by hashing locally and comparing with the ETag. For a **multipart** upload, the ETag is **not** the file’s MD5. It is the MD5 of the **concatenated per-part MD5s**, followed by a **hyphen and the number of parts** (ending in `-42`, say). The comparison fails, or worse, someone "fixes" it by removing the check.
+
+For real end-to-end integrity, **don’t use ETags**. Since releases around the turn of 2025, the AWS SDKs compute a **CRC32** checksum for every upload by default and S3 verifies it on arrival, and S3 now stores a **CRC64NVME** checksum for new objects. For multipart uploads you can ask for a **full-object** checksum that covers the whole file rather than each part. My own approach for user uploads: compute a **SHA-256** in the client, send it with the init request so the server stores it as **user metadata** and in the database, and verify it in a **background job** after upload, which also gives you **deduplication** for free (see the end of this chapter). In the browser, `crypto.subtle.digest` needs the whole file in one buffer, so for large files use an incremental hashing library that reads one slice at a time.
+
+## The Hidden Cost Leak
+
+There is a fourth call, **AbortMultipartUpload**, and forgetting it is expensive. Imagine **300 parts of 32 MB**, about **10 GB**, sitting in the staging area when the user closes the tab. Neither Complete nor Abort is ever called. Those 10 GB stay **stored and billed every month, forever**, and they are **invisible**: LIST finds objects, and these objects don’t exist yet. In my demo, the console showed **one 184 MB object**; the CLI command listing **unfinished** multipart uploads revealed **three** more, started days earlier, holding about **460 MB** that appeared nowhere, and that I was paying for.
+
+```text frame="terminal" title="Finding the invisible uploads with the AWS CLI"
+$ aws s3api list-multipart-uploads --bucket my-bucket \
+    --query 'Uploads[].[Key, Initiated]' --output text
+t_9f2c/u_42/01JF2X7K3M.mp4	2026-12-07T18:22:41+00:00
+t_9f2c/u_42/01JF3A1Q9D.mp4	2026-12-08T09:05:13+00:00
+t_b81a/u_77/01JF3C8V2T.mov	2026-12-09T21:47:02+00:00
+
+$ aws s3api list-parts --bucket my-bucket --key t_b81a/u_77/01JF3C8V2T.mov \
+    --upload-id "$UPLOAD_ID" --query 'sum(Parts[].Size)'
+167772160
+```
+
+That last upload alone holds ten 16 MiB parts that no listing of objects will ever show you.
+
+<Callout kind="production" title="Production — Do this on every bucket, today">
+
+Add a **lifecycle rule** that **aborts incomplete multipart uploads after 7 days**, on **every production bucket**, before you write a single feature. It costs nothing, it applies to uploads already sitting there, and it closes the leak permanently. Your own code should still call AbortMultipartUpload when a user cancels; the rule is the safety net.
+
+</Callout>
+
+## Lifecycle Rules
+
+A lifecycle rule is a standing instruction to the bucket: for objects matching a **filter** (a key prefix, object tags, or a size range), do something after a number of **days**. The actions are:
+
+- **Expiration**: delete the object (or, in a versioned bucket, add a delete marker).
+- **Transition**: move it to a cheaper **storage class**: Standard-IA (infrequent access), Glacier Instant Retrieval, and colder archive classes that need a restore before reading.
+- **AbortIncompleteMultipartUpload**: discard staged parts, as above.
+- In versioned buckets, expire **old versions** after a number of days, so versioning doesn’t grow forever.
+
+```json title="lifecycle.json: one file holds every rule for the bucket"
+{
+  "Rules": [
+    {
+      "ID": "abort-incomplete-multipart",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    },
+    {
+      "ID": "expire-abandoned-uploads",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "pending/" },
+      "Expiration": { "Days": 1 }
+    },
+    {
+      "ID": "age-out-logs",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "logs/" },
+      "Transitions": [
+        { "Days": 30, "StorageClass": "STANDARD_IA" },
+        { "Days": 90, "StorageClass": "GLACIER_IR" }
+      ],
+      "Expiration": { "Days": 365 }
+    }
+  ]
+}
+```
+
+```timeline title="What the age-out-logs rule does to one log file" unit="days"
+logs/2026-01-03.gz | 0-30 ok "Standard", 30-90 io "Standard-IA", 90-365 idle "Glacier Instant Retrieval"
+mark 365 "deleted" {err}
+```
+
+<Callout kind="warning" title="Warning — Three lifecycle traps">
+
+- **`put-bucket-lifecycle-configuration` replaces every existing rule.** Applying a file with one new rule silently deletes the others. Keep all rules in one file, in version control.
+- **Cold classes have minimum storage durations**: 30 days for Standard-IA, 90 for Glacier Instant Retrieval, 180 for Deep Archive. Delete earlier and you still pay for the minimum. Standard-IA also bills small objects as if they were **128 KB**, and by default S3 doesn’t transition objects smaller than 128 KB at all.
+- **Rules run in the background.** S3 rounds the deadline to the next midnight UTC and may act some time after that, so never rely on a rule for anything that must happen at an exact moment.
+
+</Callout>
+
+<Ornament />
+
+## The Full Production Architecture
+
+Now we combine multipart with pre-signed URLs from the last chapter, so the bytes still never touch our servers.
+
+1. The browser calls `POST /uploads/init` with the file’s **size and type** (and its SHA-256, if you verify).
+2. The backend **authenticates and authorises**, computes the **part size**, calls **CreateMultipartUpload**, inserts a **pending** row, **pre-signs a URL for each part** in the first batch, and returns the upload ID, part size and URLs.
+3. The browser sends **several parts in parallel** (four to six at a time) **directly to the bucket**.
+4. The browser calls `POST /uploads/:id/complete`.
+5. The backend calls **CompleteMultipartUpload**, sends a **HEAD** request to verify **type and size** match what the browser declared, flips the row to **ready**, and optionally emits a `file.uploaded` **event** onto a queue (for audit logs, or a WebSocket message that confirms success in the UI).
+
+```sequence title="The production flow: signed part URLs, parallel PUTs, one complete"
+autonumber
+B: Browser [browser]
+A: API [server]
+D: Postgres [db]
+S: Bucket [storage]
+B -> A: POST /uploads/init
+    {"size": 2147483648}
+A -> S: CreateMultipartUpload
+S --> A: UploadId
+A -> D: INSERT: pending
+A --> B: 201: part size + URLs
+par five at a time, straight to the bucket
+  B -> S: PUT part n
+  S --> B: 200, ETag
+end
+B -> A: POST …/complete
+A -> S: CompleteMultipartUpload
+S --> A: 200, ETag "…-128"
+A -> D: UPDATE: ready
+A --> B: 200 OK {ok}
+```
+
+The two server endpoints look like this. Signing a part URL is the same local computation as before, with the upload ID and part number baked into the signature:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/multipart.js (Express 5, AWS SDK v3)"
+import { randomUUID } from 'node:crypto';
+import {
+  S3Client, CreateMultipartUploadCommand, UploadPartCommand,
+  CompleteMultipartUploadCommand, HeadObjectCommand,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+
+const Bucket = 'uploads-prod';
+// Only add checksums when S3 requires them: keeps checksum parameters out of URLs signed for browsers.
+const s3 = new S3Client({ region: 'eu-west-1', requestChecksumCalculation: 'WHEN_REQUIRED' });
+
+const signParts = (Key, UploadId, first, last) =>
+  Promise.all(Array.from({ length: last - first + 1 }, (_, i) =>
+    getSignedUrl(s3, new UploadPartCommand({ Bucket, Key, UploadId, PartNumber: first + i }),
+      { expiresIn: 3600 })));
+
+app.post('/uploads/init', async (req, res) => {
+  const { size, type } = req.body;
+  if (!Number.isInteger(size) || size <= 0 || size > 50 * 1024 ** 3) {
+    return res.status(422).json({ error: 'size must be between 1 byte and 50 GiB' });
+  }
+  const key = `${req.user.tenantId}/${req.user.id}/${randomUUID()}`;
+  const partSz = partSize(size);
+  const count = Math.ceil(size / partSz);
+
+  const { UploadId } = await s3.send(
+    new CreateMultipartUploadCommand({ Bucket, Key: key, ContentType: type }));
+  const upload = await db.uploads.createPending({                // your data layer
+    userId: req.user.id, key, uploadId: UploadId, size, partSize: partSz, count,
+  });
+  const urls = await signParts(key, UploadId, 1, Math.min(count, 100));   // first batch only
+  res.status(201).json({ id: upload.id, partSize: partSz, count, urls });
+});
+
+app.post('/uploads/:id/complete', async (req, res) => {
+  const upload = await db.uploads.findPending(req.params.id, req.user.id);
+  if (!upload) return res.sendStatus(404);
+
+  await s3.send(new CompleteMultipartUploadCommand({
+    Bucket, Key: upload.key, UploadId: upload.uploadId,
+    MultipartUpload: { Parts: req.body.parts.map(({ PartNumber, ETag }) => ({ PartNumber, ETag })) },
+  }));
+  const head = await s3.send(new HeadObjectCommand({ Bucket, Key: upload.key }));
+  if (head.ContentLength !== upload.size) {
+    return res.status(422).json({ error: 'uploaded size does not match' });
+  }
+  await db.uploads.markReady(upload.id, { etag: head.ETag });
+  res.json({ id: upload.id, status: 'ready' });
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/multipart.py (FastAPI, boto3)"
+import asyncio
+import uuid
+
+import boto3
+from botocore.config import Config
+from fastapi import Depends, HTTPException
+from pydantic import BaseModel, Field
+
+BUCKET = "uploads-prod"
+s3 = boto3.client("s3", region_name="eu-west-1", config=Config(signature_version="s3v4"))
+MiB = 1024 * 1024
+
+
+def part_size_for(size: int) -> int:
+    return max(16 * MiB, -(-size // 10_000))  # ceiling division
+
+
+def sign_parts(key: str, upload_id: str, first: int, last: int) -> list[str]:
+    return [
+        s3.generate_presigned_url(  # local computation: no network call
+            "upload_part",
+            Params={"Bucket": BUCKET, "Key": key, "UploadId": upload_id, "PartNumber": n},
+            ExpiresIn=3600,
+        )
+        for n in range(first, last + 1)
+    ]
+
+
+class InitRequest(BaseModel):
+    size: int = Field(gt=0, le=50 * 1024**3)
+    type: str
+
+
+@app.post("/uploads/init", status_code=201)
+async def init_upload(body: InitRequest, user: User = Depends(current_user)):
+    key = f"{user.tenant_id}/{user.id}/{uuid.uuid4()}"
+    part_size = part_size_for(body.size)
+    count = -(-body.size // part_size)
+
+    mpu = await asyncio.to_thread(  # boto3 blocks: keep it off the event loop
+        s3.create_multipart_upload, Bucket=BUCKET, Key=key, ContentType=body.type
+    )
+    upload = await db.create_pending_upload(  # your data layer
+        user.id, key, mpu["UploadId"], body.size, part_size, count
+    )
+    urls = sign_parts(key, mpu["UploadId"], 1, min(count, 100))  # first batch only
+    return {"id": upload.id, "partSize": part_size, "count": count, "urls": urls}
+
+
+class Part(BaseModel):
+    PartNumber: int
+    ETag: str
+
+
+class CompleteRequest(BaseModel):
+    parts: list[Part]
+
+
+@app.post("/uploads/{upload_id}/complete")
+async def complete(upload_id: int, body: CompleteRequest, user: User = Depends(current_user)):
+    upload = await db.find_pending_upload(upload_id, user.id)
+    if upload is None:
+        raise HTTPException(status_code=404)
+
+    await asyncio.to_thread(
+        s3.complete_multipart_upload,
+        Bucket=BUCKET, Key=upload.key, UploadId=upload.upload_id,
+        MultipartUpload={"Parts": [p.model_dump() for p in body.parts]},
+    )
+    head = await asyncio.to_thread(s3.head_object, Bucket=BUCKET, Key=upload.key)
+    if head["ContentLength"] != upload.size:
+        raise HTTPException(status_code=422, detail="uploaded size does not match")
+
+    await db.mark_upload_ready(upload.id, etag=head["ETag"])
+    return {"id": upload.id, "status": "ready"}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="multipart.go (net/http, AWS SDK for Go v2)"
+const bucket = "uploads-prod"
+const mib = 1 << 20
+
+func partSizeFor(size int64) int64 { return max(16*mib, (size+9_999)/10_000) }
+
+func signParts(ctx context.Context, key, uploadID string, first, last int32) ([]string, error) {
+	urls := make([]string, 0, last-first+1)
+	for n := first; n <= last; n++ {
+		req, err := presigner.PresignUploadPart(ctx, &s3.UploadPartInput{
+			Bucket:     aws.String(bucket),
+			Key:        aws.String(key),
+			UploadId:   aws.String(uploadID),
+			PartNumber: aws.Int32(n),
+		}, s3.WithPresignExpires(time.Hour))
+		if err != nil {
+			return nil, err
+		}
+		urls = append(urls, req.URL)
+	}
+	return urls, nil
+}
+
+mux.HandleFunc("POST /uploads/init", func(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Size int64  `json:"size"`
+		Type string `json:"type"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Size <= 0 || body.Size > 50<<30 {
+		http.Error(w, "size must be between 1 byte and 50 GiB", http.StatusUnprocessableEntity)
+		return
+	}
+	u := currentUser(r)
+	key := fmt.Sprintf("%s/%s/%s", u.TenantID, u.ID, uuid.NewString())
+	partSize := partSizeFor(body.Size)
+	count := int32((body.Size + partSize - 1) / partSize)
+
+	mpu, err := client.CreateMultipartUpload(r.Context(), &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), ContentType: aws.String(body.Type),
+	})
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	uploadID := aws.ToString(mpu.UploadId)
+	id, err := store.CreatePending(r.Context(), u.ID, key, uploadID, body.Size, partSize, count)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	urls, err := signParts(r.Context(), key, uploadID, 1, min(count, 100)) // first batch only
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]any{"id": id, "partSize": partSize, "count": count, "urls": urls})
+})
+
+mux.HandleFunc("POST /uploads/{id}/complete", func(w http.ResponseWriter, r *http.Request) {
+	up, err := store.PendingUpload(r.Context(), r.PathValue("id"), currentUser(r).ID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	var body struct {
+		Parts []struct {
+			PartNumber int32
+			ETag       string
+		} `json:"parts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	parts := make([]types.CompletedPart, len(body.Parts))
+	for i, p := range body.Parts {
+		parts[i] = types.CompletedPart{PartNumber: aws.Int32(p.PartNumber), ETag: aws.String(p.ETag)}
+	}
+	_, err = client.CompleteMultipartUpload(r.Context(), &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(bucket),
+		Key:             aws.String(up.Key),
+		UploadId:        aws.String(up.UploadID),
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+	})
+	if err != nil {
+		http.Error(w, "could not complete upload", http.StatusBadGateway)
+		return
+	}
+	// Then HEAD the key, compare the size and mark the row ready, as in the last chapter.
+})
+```
+
+</Tab>
+</Tabs>
+
+### Implementation details that matter
+
+- **Don’t pre-sign 10,000 URLs up front**; the response would be megabytes of JSON, and the last URLs might expire before they are used. Sign in **batches of about 100** as the browser progresses.
+- **Four to six parallel PUTs** is the sweet spot. Browsers open at most six HTTP/1.1 connections to one host anyway, and more connections just fight each other, and other devices, for the same bandwidth.
+- **Read slices lazily.** A browser `File` has `slice()`, which returns a **lazy Blob**, read into memory only when it is sent. Memory is about **part size times concurrency**, not the file size.
+- **CORS must expose the ETag header**; otherwise JavaScript **can’t read** the part ETags and can’t complete the upload.
+- **You needn’t trust the browser’s list.** The server can call **ListParts** at completion and build the parts list from what S3 actually holds.
+
+```js title="Uploading parts with limited concurrency and retries, in the browser"
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function putPart(url, blob, attempts = 4) {
+  for (let attempt = 1; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(url, { method: 'PUT', body: blob });
+    } catch (err) {                                   // network error: retry below
+      if (attempt === attempts) throw err;
+    }
+    if (res?.ok) return res.headers.get('ETag');      // readable only if CORS exposes ETag
+    if (res && res.status < 500) {                    // 403: URL expired, so ask for a fresh one
+      throw new Error(`part rejected with ${res.status}`);
+    }
+    if (attempt === attempts) throw new Error(`part failed with ${res?.status}`);
+    await sleep(2 ** attempt * 250 + Math.random() * 250);   // exponential backoff with jitter
+  }
+}
+
+export async function uploadParts(file, partSize, urls, limit = 5) {
+  const parts = new Array(urls.length);
+  let next = 0;
+  async function worker() {
+    while (next < urls.length) {
+      const i = next++;                                       // safe: one thread, no await in between
+      const blob = file.slice(i * partSize, (i + 1) * partSize);
+      parts[i] = { PartNumber: i + 1, ETag: await putPart(urls[i], blob) };
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, worker));
+  return parts;                                                 // in part order, ready for complete
+}
+```
+
+Here is what that does over the first few seconds of an upload with four connections. Part 3’s connection drops; it waits, retries, and only that worker is delayed while the others keep pulling parts from the shared counter:
+
+```timeline title="Four workers sharing one queue of parts; part 3 fails once and is retried" unit="s"
+Connection 1 | 0-2 send "part 1", 2-4.2 send "part 5", 4.2-6.3 send "part 10"
+Connection 2 | 0-2.3 send "part 2", 2.3-4.4 send "part 7", 4.4-6.5 send "part 11"
+Connection 3 | 0-1.2 err "part 3 ✕", 1.2-1.9 idle, 1.9-4 send "part 3 again", 4-6 send "part 8"
+Connection 4 | 0-2.1 send "part 4", 2.1-4.1 send "part 6", 4.1-6.2 send "part 9"
+```
+
+## Resumable Uploads for Free
+
+After a refresh, the client asks the API whether it has an upload in progress for this file. The backend finds the **pending row**, calls **ListParts** with the upload ID to see which parts are already staged (it returns at most 1,000 parts per call, so follow `NextPartNumberMarker` or use the SDK’s paginator), and returns **fresh URLs for only the missing parts**. The client resumes from, say, **part 341**, instead of starting over.
+
+In my demo of a **2 GB** upload, the server planned **125 parts of 16 MB** with **concurrency 5**. A grid showed each part: grey for waiting, blinking blue for in flight (five at a time), green for done. The progress bar, computed from finished parts, was **stable**, and the speed and ETA were computed in the client. The network panel showed **125 separate PUTs** straight to the bucket’s domain, and then a single **complete** request to our **API**.
+
+<Ornament />
+
+## Downloads: Never Relay
+
+Files are **downloaded far more often than they are uploaded**, so downloads dominate data use. The rule: **never relay downloads through your backend.** A handler that calls GetObject and copies bytes to the response **occupies a worker** for the whole download, **costs bandwidth** twice (into your server, then out of it), and is **slower** than a CDN, whose servers sit in every region while yours sit in one to three. Data should leave **directly from the bucket**, or better, **from a CDN**.
+
+```flow title="Which download pattern?"
+req: A user needs a file [user]
+pub: Same bytes for everyone? [decision]
+heavy: Video, or many files per visit? [decision]
+cdn: CDN in front of a private bucket {ok}
+signed: CDN-signed URLs or cookies {ok}
+presign: Pre-signed GET from your API {ok}
+req -> pub {main}
+pub -> cdn: yes
+pub -> heavy: no {main}
+heavy -> signed: yes
+heavy -> presign: no {main}
+```
+
+## Three Download Patterns
+
+### Pattern 1: public content behind a CDN
+
+For objectively public content (your site’s images and **CSS bundles**, public product photos), keep the bucket **private** and put a **CDN** in front that alone may read it. Set a **very long Cache-Control** and use **content-addressed keys**, where the key contains a **hash of the content**, so changed content gets a new URL and you never worry about invalidation. This is the **cheapest and fastest** option, and very widely used.
+
+```arch title="A CDN in front of a private bucket: only the CDN can read it"
+u: Viewers [browser] (worldwide)
+edge: CDN edge [cdn] (caches near viewers)
+b: Private bucket [storage] (public access blocked)
+u -> edge: GET /img/… {main}
+edge -> b: on a miss, signed by the CDN {main}
+u -x b: direct: 403
+```
+
+On AWS, CloudFront’s **origin access control** (OAC) signs every request it sends to the bucket, and the bucket policy allows reads only from that one distribution:
+
+```json title="Bucket policy: only this CloudFront distribution may read objects"
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowCloudFrontServicePrincipalReadOnly",
+      "Effect": "Allow",
+      "Principal": { "Service": "cloudfront.amazonaws.com" },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::uploads-prod/*",
+      "Condition": {
+        "StringEquals": {
+          "AWS:SourceArn": "arn:aws:cloudfront::111122223333:distribution/EDFDVBD6EXAMPLE"
+        }
+      }
+    }
+  ]
+}
+```
+
+(The older mechanism, origin access identity, is now called legacy; use OAC for new setups.)
+
+### Pattern 2: pre-signed GET
+
+For private files, the browser asks your server, which **authorises** access and returns a **pre-signed GET**, usually valid for a few minutes. Redirecting to it means a plain link to your API works as a download link.
+
+```sequence title="A pre-signed GET: your API authorises, the bucket serves the bytes"
+B: Browser [browser]
+A: API [server]
+S: Bucket [storage] (private)
+B -> A: GET /files/7/download
+    Cookie: session=…
+note over A: Owns file 7? Sign a 5-minute GET
+A --> B: 302 Found
+    Location: https://uploads-prod.s3…
+B -> S: GET the signed URL
+S --> B: 200 OK, the bytes {ok}
+    Content-Disposition: attachment
+```
+
+The signed URL can also override response headers, which is how you make the browser **save** the file under its **original name** (stored in your database, never used as the key):
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/files.js (Express 5)"
+import { GetObjectCommand } from '@aws-sdk/client-s3';
+
+app.get('/files/:id/download', async (req, res) => {
+  const file = await db.files.findForUser(req.params.id, req.user.id);   // authorise first
+  if (!file) return res.sendStatus(404);
+
+  const url = await getSignedUrl(s3, new GetObjectCommand({
+    Bucket: 'uploads-prod',
+    Key: file.key,
+    ResponseContentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+  }), { expiresIn: 300 });
+  res.redirect(302, url);
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/files.py (FastAPI)"
+from urllib.parse import quote
+
+from fastapi.responses import RedirectResponse
+
+
+@app.get("/files/{file_id}/download")
+async def download(file_id: int, user: User = Depends(current_user)):
+    f = await db.find_file_for_user(file_id, user.id)  # authorise first
+    if f is None:
+        raise HTTPException(status_code=404)
+
+    url = s3.generate_presigned_url(
+        "get_object",
+        Params={
+            "Bucket": "uploads-prod",
+            "Key": f.key,
+            "ResponseContentDisposition": f"attachment; filename*=UTF-8''{quote(f.name, safe='')}",
+        },
+        ExpiresIn=300,
+    )
+    return RedirectResponse(url, status_code=302)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="files.go (net/http, AWS SDK for Go v2)"
+mux.HandleFunc("GET /files/{id}/download", func(w http.ResponseWriter, r *http.Request) {
+	f, err := store.FileForUser(r.Context(), r.PathValue("id"), currentUser(r).ID) // authorise first
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	req, err := presigner.PresignGetObject(r.Context(), &s3.GetObjectInput{
+		Bucket:                     aws.String("uploads-prod"),
+		Key:                        aws.String(f.Key),
+		ResponseContentDisposition: aws.String("attachment; filename*=UTF-8''" + url.PathEscape(f.Name)),
+	}, s3.WithPresignExpires(5*time.Minute))
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, req.URL, http.StatusFound)
+})
+```
+
+</Tab>
+</Tabs>
+
+The catch arrives with a CDN. Every signature includes the **signing time**, so **every request has a different URL**, and to a CDN that keys its cache on the URL, each is a different resource. Your **cache hit rate is about zero**: you pay for a CDN that doesn’t cache, plus full **egress**. The cheap fix is to make URLs **repeat**: sign every URL as if at the **start of the current hour**, with an expiry at the end of it, so everyone asking for that file in that hour gets **the same URL** (in the JavaScript SDK, `getSignedUrl` accepts a `signingDate` alongside `expiresIn`). Both the signing time and the expiry must be fixed, and URLs signed with short-lived role credentials will still change whenever the credentials rotate. You trade a little precision for a real hit rate.
+
+### Pattern 3: CDN-signed URLs and cookies
+
+The proper fix at scale: use the **CDN’s own signed URLs or signed cookies** (CloudFront offers both; other CDNs have token-authentication equivalents), so **authorization happens at the edge**: the edge checks the signature itself and can serve every authorised viewer from the same cached copy. **Signed cookies** suit **video** especially well: one viewing session fetches hundreds or thousands of segments, and signing each one through your backend would be absurd.
+
+<MCQ q="A private video platform puts a CDN in front of its bucket, and signs a fresh pre-signed S3 URL for every segment request. What cache hit rate should it expect?" options={["About the same as for public files", "Close to zero: every signed URL is unique", "100%, because segments never change", "It depends only on Cache-Control"]} answer={1}>
+
+Every signature contains its own signing time, so no two URLs match and the CDN treats each as a new resource. Fix it with time-aligned signing, or better, CDN-signed cookies checked at the edge.
+
+</MCQ>
+
+## Range Requests
+
+A client can say: "don’t send everything; send **bytes 1,000,000 to 1,999,999**." The server answers **206 Partial Content**, with a **Content-Range** header naming the bytes and the total size; a range past the end of the file gets **416 Range Not Satisfiable**. This is plain **HTTP**, and since object storage speaks HTTP, it supports ranged reads natively (S3 accepts one range per request). Here eight bytes of a public image on Wikimedia Commons, whose media lives in an object store, are enough to prove it is a PNG without downloading the other 224,558:
+
+```text frame="terminal" title="Eight bytes reveal a PNG without downloading it  (headers trimmed)"
+$ curl -s -r 0-7 -D - -o first8.bin \
+    https://upload.wikimedia.org/wikipedia/commons/4/47/PNG_transparency_demonstration_1.png
+HTTP/1.1 206 Partial Content
+etag: 9dcbe10291023468fcdecffa0a9ce85d
+content-type: image/png
+x-object-meta-sha1base36: rno417fqgkfk4m3i2dagbw2cegdo7uh
+accept-ranges: bytes
+content-range: bytes 0-7/224566
+content-length: 8
+
+$ xxd first8.bin
+00000000: 8950 4e47 0d0a 1a0a                      .PNG....
+
+$ curl -s -o /dev/null -w "%{http_code}\n" -r 999999999- \
+    https://upload.wikimedia.org/wikipedia/commons/4/47/PNG_transparency_demonstration_1.png
+416
+```
+
+(The `x-object-meta-` header is user metadata, in the naming style of OpenStack Swift, the object store behind it.) Ranges make three things possible:
+
+- **Video seeking.** Drag the scrubber to 30 minutes; the player uses the file’s **index** to work out the byte offset, requests a range from there, and playback starts at once. The first 30 minutes are never downloaded.
+- **Resumable downloads.** A download that dies at byte 400 million restarts **from byte 400 million**. In my demo, curl killed mid-download resumed by requesting only the **missing range** (`curl -C -`). Send `If-Match` with the ETag you saw first, so you never stitch together two different versions of a file.
+- **Parallel downloads.** Six connections, six different ranges of the same object.
+
+```sequence title="Seeking in an MP4: the player asks for exactly the bytes it needs"
+P: Video player [browser]
+S: Bucket or CDN [storage]
+P -> S: GET talk.mp4
+    Range: bytes=0-
+S --> P: 206 Partial Content
+    Content-Range: bytes 0-52428799/52428800
+note over P: Reads the index; the user drags to 30:00
+P -> S: GET talk.mp4
+    Range: bytes=31457280-
+S --> P: 206 Partial Content {ok}
+    Content-Range: bytes 31457280-52428799/52428800
+```
+
+That index (the `moov` box in an MP4) must be at the **start** of the file for playback to begin quickly. Many encoders write it at the end, which costs the player extra round trips before the first frame. One command fixes it without re-encoding:
+
+```sh title="Move the MP4 index to the front"
+ffmpeg -i talk.mp4 -c copy -movflags +faststart talk-web.mp4
+```
+
+## Video Streaming
+
+Progressive download with ranges goes a long way, but it serves **one version** of the file to everyone. **Netflix, YouTube** and **Hotstar** detect connection quality and serve low quality or **4K** to match. The core technique is **segmented streaming** with **HLS** or **DASH**: **transcode** the original into **several qualities** (renditions); **chop** each into **segments** of a few seconds; and write a **manifest** listing them all. The player fetches the manifest, then segments one by one, measures how long each took, and steps **up or down** in quality: **adaptive bitrate**.
+
+```timeline title="Adaptive bitrate: the player picks a rendition for every 6-second segment" unit="s"
+1080p (5 Mbps) | 0-6 idle, 6-12 idle, 12-18 idle, 18-24 ok "seg 4", 24-30 ok "seg 5", 30-36 idle
+720p (2.8 Mbps) | 0-6 idle, 6-12 ok "seg 2", 12-18 ok "seg 3", 18-24 idle, 24-30 idle, 30-36 ok "seg 6"
+480p (1.4 Mbps) | 0-6 ok "seg 1", 6-12 idle, 12-18 idle, 18-24 idle, 24-30 idle, 30-36 idle
+mark 30 "network dips" {warn}
+```
+
+An HLS manifest is a small text file. The top-level (multivariant) playlist lists the renditions; each rendition has its own playlist of segments:
+
+```wire label="master.m3u8" title="The multivariant playlist: one entry per rendition"
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080  # Bits per second the player needs
+1080p/index.m3u8  # A relative URL: just another object key
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720
+720p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=854x480
+480p/index.m3u8
+```
+
+```wire label="720p/index.m3u8" title="A media playlist: the segments of one rendition"
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:6  # No segment is longer than 6 seconds
+#EXT-X-PLAYLIST-TYPE:VOD  # The list is complete: video on demand, not live
+#EXTINF:6.000000,  # Duration of the next segment
+segment000.ts  # More object keys
+#EXTINF:6.000000,
+segment001.ts
+#EXT-X-ENDLIST
+```
+
+```sh title="Producing one rendition with ffmpeg"
+ffmpeg -i talk.mp4 -vf scale=-2:720 -c:v libx264 -b:v 2800k -c:a aac \
+  -f hls -hls_time 6 -hls_playlist_type vod \
+  -hls_segment_filename "720p/segment%03d.ts" 720p/index.m3u8
+```
+
+Run it once per rendition (or use ffmpeg’s `-var_stream_map` to produce all of them in one pass), write the multivariant playlist, and upload the whole folder. Safari plays HLS natively; for other browsers, a JavaScript player such as hls.js is the dependable choice.
+
+**Nothing changes on the storage side.** Segments are objects; the manifests are objects. **Object storage plus a CDN is everything needed to serve a streaming platform.** The hard engineering is the **transcoding pipeline**, the **queues and workers** triggered by each upload ([Chapter 14](/backend/task-queues/)), not the serving. My advice: if video is a **small feature**, use a hosted service (I have used **Mux** and **Bunny CDN**) and let them transcode. If video **is** your product, build the pipeline yourself so the **costs** make sense.
+
+## Pricing Shapes Architecture
+
+| Charge | How it works |
+| --- | --- |
+| Storage | Per **GB per month**, cheaper in colder storage classes |
+| Operations | Per **request**. On S3, writes and listings (PUT, COPY, POST, LIST) cost roughly **ten times** as much as reads (GET); DELETE is free |
+| Egress | Data **leaving** the provider to the internet, i.e. every download from the bucket |
+
+Three consequences. **Many tiny objects** cost more in requests than in storage, so batch small records instead of writing one object each. **Downloads** usually dominate the bill, which is another reason to put a **CDN** in front: on AWS, transfer from S3 to CloudFront is free, and you pay CloudFront’s delivery price instead. And **Cloudflare R2** is famous for **free egress**, however much you download, which is a huge deal for high-volume apps (it still charges for storage and operations). Prices change every few years, so check the providers’ **pricing pages** rather than any figure in a book.
+
+## Going deeper: Deduplication by Hash
+
+Once each upload carries a **SHA-256** of its content (verified by a background job), deduplication is a database query. Store files under a key derived from the hash, keep a `blobs` table (`sha256`, `key`, `size`, `ref_count`), and let each user-visible `files` row point to a blob. When the same viral meme is uploaded for the ten-thousandth time, the job sees the hash already exists, points the new row at the existing blob, increments the reference count, and deletes the duplicate upload. Deleting a file decrements the count; a periodic job removes blobs whose count reaches zero. Mind the privacy angle: never reveal to a user that someone else already uploaded identical content.
+
+<Ornament />
+
+## Looking Back
+
+<KeyPoints title="Remember">
+
+- **Single PUTs** stop at 5 GB, restart from zero, and use one TCP stream. **Multipart** uploads fix all three: create, parallel parts, complete.
+- **Part sizes**: 5 MiB minimum (except the last), 5 GiB maximum, 10,000 parts, 48.8 TiB per object. Compute the size from the file size, with a floor of 16–32 MiB.
+- **Multipart ETags** are not MD5s of the file. Use checksums (CRC by default in current SDKs) or your own SHA-256.
+- **Abandoned uploads** are billed and invisible. Add the abort-incomplete lifecycle rule on every bucket, and remember that applying a lifecycle file replaces all rules.
+- **Browser multipart**: sign part URLs in batches, upload four to six at once with retries, expose ETag in CORS, resume with ListParts.
+- **Downloads** never go through your server: CDN in front of a private bucket for public data, pre-signed GETs for private files, CDN-signed cookies for video and heavy use.
+- **Range requests** (206, Content-Range, 416) power seeking, resuming and parallel downloads; put the MP4 index first.
+- **Streaming** is renditions, segments and manifests: all plain objects behind a CDN.
+- **Pricing**: storage, requests and egress. Egress usually dominates; R2 waives it.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Multipart upload | Uploading an object as independent parts, then assembling them. |
+| Upload ID | The identifier of a multipart staging area. |
+| Part size | Bytes per part: your retry granularity. |
+| AbortMultipartUpload | Discards a staging area and its parts. |
+| Lifecycle rule | A bucket rule that expires objects, moves them to other storage classes, or aborts incomplete uploads. |
+| Storage class | A price and access tier for objects, such as Standard, Standard-IA or Glacier. |
+| Full-object checksum | A checksum covering the whole assembled object rather than each part. |
+| Origin access control (OAC) | CloudFront signing its requests to a private S3 bucket. |
+| Content-addressed key | A key derived from a hash of the content. |
+| Egress | Data leaving a provider, which is usually billed. |
+| Range request | Asking for specific bytes; answered with 206 Partial Content. |
+| Faststart | Moving an MP4’s index to the front so playback starts sooner. |
+| HLS / DASH | Segmented streaming formats with a manifest. |
+| Rendition | One quality level of a video, such as 720p at 2.8 Mbps. |
+| Adaptive bitrate | Switching quality per segment based on measured speed. |
+
+## Check Your Understanding
+
+<MCQ q="A player sends `Range: bytes=1000000-1999999` for a 50 MB object in S3. What comes back?" options={["200 OK with the whole object", "206 Partial Content, Content-Range: bytes 1000000-1999999/52428800, one million bytes", "416 Range Not Satisfiable", "304 Not Modified"]} answer={1}>
+
+The range is inside the object, so S3 returns exactly those bytes with 206. Ranges are inclusive and zero-based, so this one is exactly 1,000,000 bytes long. Only a range starting past the end of the object gets 416.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Give four reasons a single PUT fails for large files.">
+
+The 5 GB cap, all-or-nothing failure, single-connection throughput limits, and poor UX (no pause or resume).
+
+</Question>
+
+<Question q="Why is CompleteMultipartUpload so much faster than uploading again?">
+
+It doesn’t need the bytes again: it records which parts, in which order, form the object. AWS still warns that very large completions can take minutes and may return an error after a 200 status line, which the SDKs detect.
+
+</Question>
+
+<Question q="What are S3’s multipart limits, and what is the largest object they allow?">
+
+Parts of 5 MiB to 5 GiB (the last part may be smaller), at most 10,000 parts, so up to 48.8 TiB per object. A single PUT is limited to 5 GB.
+
+</Question>
+
+<Question q="Why compute the part size, and why not make parts huge?">
+
+To stay under 10,000 parts for big files; huge parts make every retry expensive.
+
+</Question>
+
+<Question q="Why can’t you check a multipart object’s integrity with its ETag?">
+
+It is the MD5 of the part MD5s plus a part count, not the file’s MD5. Use checksums or your own SHA-256.
+
+</Question>
+
+<Question q="What hidden cost do abandoned multipart uploads create, and how do you stop it?">
+
+Invisible staged parts billed forever. A lifecycle rule aborting incomplete uploads after 7 days, plus calling AbortMultipartUpload when a user cancels.
+
+</Question>
+
+<Question q="Why can applying a new lifecycle rule break your bucket?">
+
+Putting a lifecycle configuration replaces all existing rules, so the old ones, such as the abort rule, disappear unless they are in the same file.
+
+</Question>
+
+<Question q="How do resumable uploads work in the production architecture?">
+
+The backend finds the pending row, calls ListParts (paging past 1,000 parts), and returns fresh URLs for the missing parts only.
+
+</Question>
+
+<Question q="Why do pre-signed GETs defeat a CDN’s cache, and what are the two fixes?">
+
+Each signature contains its signing time, so every URL is unique. Fix the signing time and expiry to the hour, or use CDN-signed URLs or cookies checked at the edge.
+
+</Question>
+
+<Question q="What does a range request return, and name three things it enables.">
+
+206 Partial Content with Content-Range. Video seeking, resumable downloads, parallel downloads.
+
+</Question>
+
+<Question q="How does adaptive bitrate streaming work?">
+
+Video is transcoded into renditions, split into segments, and listed in manifests; the player picks each segment’s rendition from measured speed.
+
+</Question>
+
+<Question q="What are the three components of object-storage pricing?">
+
+Storage per GB-month, operations per request (writes and lists cost more; DELETE is free on S3), and egress.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Amazon S3: Uploading and copying objects using multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html): the three calls, part numbers and checksums.
+- [Amazon S3 multipart upload limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html): the table of part sizes, part counts and object size.
+- [Amazon S3: Deleting incomplete multipart uploads with a lifecycle rule](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html): the rule every bucket should have.
+- [Amazon S3: Managing the lifecycle of objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html): expirations, transitions and their costs.
+- [Amazon S3: Checking object integrity](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html): default CRC checksums and full-object checksums.
+- [Amazon CloudFront: Restrict access to an Amazon S3 origin](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html): origin access control and the bucket policy.
+- [MDN: HTTP range requests](https://developer.mozilla.org/en-US/docs/Web/HTTP/Range_requests): 206, Content-Range, multipart ranges and If-Range.
+- [RFC 8216: HTTP Live Streaming](https://datatracker.ietf.org/doc/html/rfc8216): the playlist format, tag by tag.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| Multipart | Create, parallel parts, complete; computed part sizes within S3’s limits. |
+| Hygiene | Abort-incomplete lifecycle rule; checksums, not ETags; one lifecycle file. |
+| Architecture | Signed part URLs in batches, lazy slices, retries, ETag exposed, resumable. |
+| Downloads | Never relay; CDN plus private bucket; mind signed-URL caching. |
+| Ranges and video | 206 for seeking and resuming; faststart MP4s; HLS/DASH segments. |
+| Costs | Storage, operations, egress (free on R2, free from S3 to CloudFront). |

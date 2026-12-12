@@ -1,0 +1,698 @@
+---
+title: "Real-Time Fraud Detection"
+kind: case
+number: 62
+level: hard
+module: cases-hard
+summary: "Score every card payment in tens of milliseconds inside its authorisation: streaming features, rules plus a model under a hard deadline, thresholds as business decisions, and labels that arrive months late."
+---
+
+A fraud system sits inside someone else's critical path. When a customer presses Pay, the payment service has a fixed time to answer the card network, and a slice of that time belongs to you. In that slice you must gather what you know about this card, device, IP address and merchant, apply rules and a model, and say approve, challenge or decline. Then the hard part starts: you only learn whether you were right weeks or months later, and only for the payments you let through. The case combines a latency-budgeted online service, a streaming pipeline and a machine-learning loop, and each of the three breaks in its own way.
+
+<Outcomes>
+
+- Size the system from transactions per day to feature-store reads, writes, memory and the training log.
+- Design a scoring call that always answers within its deadline, even when some features are missing.
+- Keep features fresh with a stream processor, and keep training and serving consistent.
+- Combine hard rules, a model and per-segment thresholds, and explain why thresholds are a business decision.
+- Explain delayed and missing labels, and what they do to retraining.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Score each card payment (and, with the same machinery, each login): **approve**, **challenge** (3-D Secure or a one-time code), **decline**, or send to **manual review**.
+- Return reasons with every decision, for analysts, auditors and the customer-facing message.
+- Analysts write and change rules without a deploy, test them on history first, and switch them off instantly.
+- Outcomes flow back: authorisation results, challenge results, chargebacks and analyst verdicts become labels for retraining.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **p99 under 100 ms** as seen by the payment service, at peak load.
+- **Always answer.** A slow dependency degrades the decision; it never fails the payment.
+- Features reflect events from **seconds** ago, not hours.
+- Every decision is **reproducible**: which features, rules and model version produced it.
+- Card numbers never enter the system: only tokens or keyed hashes.
+
+</div>
+</Columns>
+
+Out of scope: anti-money-laundering monitoring (slow, investigation-driven), identity verification at sign-up, dispute handling, and moving the money itself, which is the [payment system](/system-design/cases/payments/) case.
+
+## 2. Estimates
+
+Two assumptions drive everything: **150 million card transactions a day**, and a **fraud rate of about 0.1%**. Both are round numbers for a large processor, chosen for the arithmetic.
+
+```text title="Back of the envelope"
+Scores        150 M ÷ 86,400 s                       ≈ 1,700 /s     (peak hour ×3 ≈ 5,200 /s)
+Entities      card, device, IP, email, merchant      = 5 per transaction
+Reads         5,200 × 5                              ≈ 26,000 entity reads /s at peak
+Writes        each transaction updates the same 5    ≈ 26,000 entity updates /s at peak
+Hot state     400 M entities seen in 30 days × 2 KB  ≈ 800 GB in memory, before replicas
+Decision log  150 M × 1 KB (features + decision)     ≈ 150 GB a day, 55 TB a year
+Labels        0.1% of 150 M                          ≈ 150,000 frauds a day: 1 in 1,000
+Model         500 trees × depth 6                    = 3,000 comparisons: microseconds
+```
+
+The 400 million active entities and 2 KB per entity are further assumptions; the point is the order of magnitude. Three conclusions follow:
+
+1. **Throughput is easy; latency is the problem.** 5,200 requests per second is a modest fleet. The difficulty is answering at p99 within 100 ms while making several remote reads, so every read must be a single in-memory round trip, and they must run in parallel.
+2. **The model is cheap; the features are expensive.** Walking 500 shallow trees costs microseconds. Almost all of the budget goes to fetching features, so that is where the design effort goes.
+3. **Labels are rare and late.** One fraud in a thousand means a heavily imbalanced training set, and chargebacks arrive weeks to months after the payment. Today's model is always trained on last quarter's fraud.
+
+## 3. API
+
+One synchronous call does the work. The payment service calls it during authorisation, with its own timeout:
+
+```wire http label="POST https://risk.internal/v1/score" dir="payment service → scoring" title="Scoring one payment"
+POST /v1/score HTTP/1.1  # Internal call, made during the authorisation
+Host: risk.internal  # Service to service, over mutual TLS
+Content-Type: application/json  # How to read the body
+Content-Length: 174  # ^
+X-Deadline-Ms: 100  # Our own header: how long the caller will wait
+  # Empty line: headers end
+{"txnId":"tx_8Kq2Lm","amount":8500000,"currency":"PKR",  # Minor units: PKR 85,000.00
+ "card":"ctok_7f3a9c","cardCountry":"PK","device":"dv_91c2",  # A token, never the card number
+ "ip":"203.0.113.7","merchant":"m_4410","channel":"ecom"}  # Exactly 174 bytes
+```
+
+```wire http label="Response" dir="scoring → payment service" title="A decision, a score and the reasons"
+HTTP/1.1 200 OK  # 200 whenever a decision was made, including decline
+Content-Type: application/json  # How to read the body
+Content-Length: 197  # ^
+  # Empty line: headers end
+{"decisionId":"dec_5Hh1","decision":"challenge","score":0.78,  # Act on decision; log the score
+ "reasons":["amount_vs_p95","new_device","ip_country_mismatch"],  # Top contributions, strongest first
+ "modelVersion":"gbdt-2026-12-01","rulesVersion":412,"degraded":false}  # What decided, for audit and replay
+```
+
+A decline is a successful answer, so it is a `200`, not a `4xx`: the HTTP status describes the call, the body describes the payment. `degraded` tells the caller that some features were missing and the decision leaned on rules and defaults.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/score` | Score a payment or login | `200` | `400` malformed; on timeout the caller applies its fallback policy |
+| `POST /v1/outcomes` | Report what happened: authorisation, 3-D Secure result, chargeback, analyst verdict | `202` | `400`, `404` unknown transaction |
+| `GET /v1/decisions/{id}` | Explain a decision: features, rules hit, model contributions | `200` | `404` |
+| `PUT /v1/rules/{id}` | Create or change a rule; new versions start in shadow mode | `200` | `400` invalid expression, `412` stale `If-Match` version |
+| `POST /v1/rules/{id}/backtest` | Replay the last 30 days of decisions through a rule | `202` | `400` |
+
+## 4. Data model
+
+There are two very different stores. The **online feature store** answers "what do we know about this card right now" in a millisecond; the **decision log** remembers exactly what each decision saw, for audits and for training.
+
+### The online feature store
+
+Short windows ("payments on this card in the last hour") are kept as **bucketed counters**: one tiny hash per entity per minute, written by the stream processor and expired automatically. Long windows and profiles ("95th percentile amount over 90 days", "first seen") change slowly, so a batch or streaming job computes them and writes one value.
+
+```text title="Redis layout for one card (minute bucket 29951141 = 09:41 UTC, 12 Dec 2026)"
+HINCRBY f:{card:7f3a9c}:m:29951141  n   1          # count in this minute
+HINCRBY f:{card:7f3a9c}:m:29951141  sum 8500000    # amount in this minute, minor units
+EXPIRE  f:{card:7f3a9c}:m:29951141  3900           # 65 minutes, then Redis drops it
+HSET    f:{card:7f3a9c}  amount_p95_90d 3400000  first_seen 1733990400  countries_30d PK
+```
+
+The `{card:7f3a9c}` part is a Redis Cluster **hash tag**: only the text inside the braces is hashed, so every key for one card lands on the same shard. Reading "the last hour" is then one pipelined round trip to one node: 60 `HMGET`s for the minute buckets plus one `HGETALL` for the profile, summed in the scoring service. The key is a card token or a keyed hash, never the card number: a store full of card numbers would fall under PCI DSS and would be a prize for attackers.
+
+### The decision log, labels and rules
+
+At 150 GB a day the decision log belongs in a warehouse or lake table, partitioned by day. It is shown here as SQL for readability:
+
+```sql title="decisions.sql"
+CREATE TABLE decisions (
+  decision_id   text        PRIMARY KEY,
+  txn_id        text        NOT NULL,
+  scored_at     timestamptz NOT NULL,
+  decision      text        NOT NULL CHECK (decision IN ('approve','challenge','decline','review')),
+  score         real        NOT NULL,
+  model_version text        NOT NULL,
+  rules_version int         NOT NULL,
+  features      jsonb       NOT NULL,  -- exactly what the model saw: tomorrow's training row
+  reasons       text[]      NOT NULL,
+  degraded      boolean     NOT NULL DEFAULT false
+) PARTITION BY RANGE (scored_at);
+
+-- Labels arrive later, from several sources, and can disagree.
+CREATE TABLE labels (
+  txn_id      text        NOT NULL,
+  label       text        NOT NULL CHECK (label IN ('fraud','legit')),
+  source      text        NOT NULL,   -- chargeback, analyst, customer_report, matured
+  labelled_at timestamptz NOT NULL,
+  PRIMARY KEY (txn_id, source)
+);
+
+-- Rules are versioned rows, never edited in place, so any past decision can be replayed.
+CREATE TABLE rules (
+  rule_id  text NOT NULL,
+  version  int  NOT NULL,
+  expr     text NOT NULL,   -- e.g. card.n_10m > 5 AND amount > 5000000
+  action   text NOT NULL CHECK (action IN ('decline','challenge','review','allow')),
+  mode     text NOT NULL CHECK (mode IN ('shadow','enforce','off')),
+  author   text NOT NULL,
+  PRIMARY KEY (rule_id, version)
+);
+```
+
+Storing the `features` column looks wasteful. It is the most valuable column in the system: it lets you train on exactly what production saw (section 7) and answer an auditor's "why was this declined?" a year later.
+
+## 5. Architecture
+
+```arch title="Fraud scoring: the synchronous path and the learning loop"
+direction down
+pay: Payment service [service] (authorisation)
+score: Scoring × N [server] (rules + model in-process)
+fs: Online feature store [cache] (Redis Cluster)
+bus: Event stream [stream] (Kafka)
+sp: Stream processor [worker] (windows, Flink)
+lake: Decisions + labels [db] (warehouse)
+train: Training [ai] (weekly)
+reg: Model + rules registry [storage]
+cb: Chargebacks, analysts [external]
+pay -> score: POST /v1/score {main}
+score -> fs: features
+score ~> bus: decision
+pay ~> bus: outcome
+bus ~> sp
+sp -> fs: update windows
+bus ~> lake
+cb ~> lake: labels
+lake -> train
+train -> reg
+reg --> score: hot reload
+```
+
+Only the top of this picture is on the payment path: the scoring service and the feature store. Everything else is asynchronous. Scoring servers are stateless and keep the model and the current rule set **in process memory**, reloading them from the registry when a new version is published, so a decision never waits on a model server or a rules database.
+
+Press Play to watch one payment being scored and the outcome feeding back:
+
+<Viz kind="flow" spec={{"nodes":[["pay","Payment service",80,190,"svc"],["sc","Scoring service",300,190,"lb"],["fs","Online feature store",300,40,"cache"],["ru","Rules engine",520,100,"svc"],["ml","ML model",520,280,"svc"],["st","Stream processor",720,40,"queue"],["lab","Labels (chargebacks)",720,280,"db"]],"scenarios":[{"name":"Score a payment","steps":[["pay","sc","txn Rs 85,000, new device, card from Lahore, IP in another country",""],["sc","fs","features","Card spend last 1 h, device age, distance from usual location, merchant risk."],["sc","ru","hard rules","Block lists, velocity limits."],["sc","ml","score","Gradient-boosted trees or a neural net; p = 0.82."],["sc","pay","CHALLENGE (OTP)","Medium-high risk → ask for step-up authentication rather than decline.","ok"],["pay","st","outcome event","Updates features for the next transaction in seconds.","async"],["lab","ml","retrain weekly","Chargebacks become labels weeks later.","async"]]}]}} />
+
+### One payment, step by step
+
+```sequence title="Scoring one payment inside its authorisation"
+P: Payments [service]
+S: Scoring [server]
+F: Feature store [cache]
+K: Kafka [stream]
+P -> S: POST /v1/score
+note over S: Blocklists (in memory)
+par in parallel, 30 ms deadline
+S -> F: card buckets + profile
+F --> S: card features {ok}
+and
+S -> F: device, IP, merchant
+F --> S: their features {ok}
+end
+note over S: Rules, then model, then thresholds
+S --> P: 200 challenge {ok}
+S ~> K: decision event
+... customer completes 3-D Secure ...
+P ~> K: outcome event
+note over K: Flink updates windows
+```
+
+The current payment is scored against features that do **not** yet include it; the stream processor adds it a second or two later. That ordering matters for training, as section 7 explains.
+
+## 6. Scoring within a deadline
+
+The scoring service promises the payment service an answer within 100 ms at p99. Internally it gives feature fetches a **30 ms deadline**, which leaves room for network, queueing, garbage-collection pauses and the occasional slow shard. A typical slow request looks like this:
+
+```timeline title="A slow request: the device lookup misses the feature deadline" unit="ms"
+Receive and parse | 0-3 send
+Blocklists (memory) | 3-4 cpu
+Card features | 4-26 io "22 ms"
+Device + IP features | 4-30 err "timed out"
+Rules + model | 30-33 cpu "3 ms"
+Respond | 33-35 send
+Log decision (async) | 35-40 idle
+mark 30 "feature deadline" {warn}
+mark 100 "caller gives up" {err}
+```
+
+The code below is the whole decision in miniature: in-memory rules first, parallel fetches under one deadline, defaults for whatever is missing, a model, and a policy that refuses to auto-approve a large payment on partial data. A logistic regression stands in for the real model (usually a gradient-boosted tree ensemble) so the example runs on its own; for a linear model, each feature's contribution is simply its weight times its value, which gives the reasons for free.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="score.js"
+const FEATURE_BUDGET_MS = 30;          // the rest of the 100 ms goes to network, queueing, GC
+const HIGH_AMOUNT = 5_000_000;         // minor units: PKR 50,000.00
+const BIAS = -4.0;
+const WEIGHTS = { new_device: 1.6, ip_country_mismatch: 1.4, amount_vs_p95: 0.7, card_txn_1h: 0.25 };
+const BLOCKED_CARDS = new Set(['ctok_00dead']);
+
+const sleep = (ms, value) => new Promise((resolve) => setTimeout(resolve, ms, value));
+
+// store: { card(token), device(id), ip(addr) }, each returning a Promise of one entity's features
+export async function score(txn, store) {
+  // 1. Hard rules that need no remote data run first, and they win.
+  if (BLOCKED_CARDS.has(txn.card)) return { decision: 'decline', score: 1, reasons: ['blocklisted_card'], degraded: false };
+
+  // 2. Fetch every entity in parallel; whatever is not back by the deadline counts as missing.
+  //    (Promise.race does not cancel the slow fetch: a real client passes an AbortSignal.)
+  const deadline = sleep(FEATURE_BUDGET_MS, null);
+  const [card, device, ip] = await Promise.all([
+    Promise.race([store.card(txn.card), deadline]),
+    Promise.race([store.device(txn.device), deadline]),
+    Promise.race([store.ip(txn.ip), deadline]),
+  ]);
+
+  // 3. Raw values become model inputs. A missing entity gets a neutral default.
+  const x = {
+    new_device: device ? Number(device.ageDays < 1) : 0,
+    ip_country_mismatch: ip ? Number(ip.country !== txn.cardCountry) : 0,
+    amount_vs_p95: card ? Math.min(txn.amount / card.amountP95, 5) : 1,
+    card_txn_1h: card ? card.txn1h : 0,
+  };
+
+  // 4. The model, and each feature's contribution to it.
+  let z = BIAS;
+  const parts = [];
+  for (const [name, value] of Object.entries(x)) {
+    z += WEIGHTS[name] * value;
+    parts.push([name, WEIGHTS[name] * value]);
+  }
+  const p = 1 / (1 + Math.exp(-z));
+  const reasons = parts.filter(([, c]) => c >= 0.5).sort((a, b) => b[1] - a[1]).map(([n]) => n);
+
+  // 5. Policy: thresholds turn a probability into an action.
+  let decision = p >= 0.9 ? 'decline' : p >= 0.5 ? 'challenge' : 'approve';
+  const degraded = !card || !device || !ip;
+  if (degraded && decision === 'approve' && txn.amount >= HIGH_AMOUNT) {
+    decision = 'challenge';            // never auto-approve a big payment on partial data
+    reasons.push('features_missing');
+  }
+  return { decision, score: Math.round(p * 100) / 100, reasons, degraded };
+}
+
+// PKR 85,000 on a new device from a foreign IP; the card's 90-day p95 is PKR 34,000:
+// → { decision: 'challenge', score: 0.78,
+//     reasons: ['amount_vs_p95', 'new_device', 'ip_country_mismatch', 'card_txn_1h'], degraded: false }
+// Same payment, device lookup takes 200 ms:
+// → { decision: 'challenge', score: 0.41,
+//     reasons: ['amount_vs_p95', 'ip_country_mismatch', 'card_txn_1h', 'features_missing'], degraded: true }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="score.py"
+import asyncio
+import math
+
+FEATURE_BUDGET_S = 0.030       # the rest of the 100 ms goes to network, queueing, GC
+HIGH_AMOUNT = 5_000_000        # minor units: PKR 50,000.00
+BIAS = -4.0
+WEIGHTS = {"new_device": 1.6, "ip_country_mismatch": 1.4, "amount_vs_p95": 0.7, "card_txn_1h": 0.25}
+BLOCKED_CARDS = {"ctok_00dead"}
+
+async def _within(coro, budget):
+    try:
+        return await asyncio.wait_for(coro, budget)   # cancels the fetch on timeout
+    except asyncio.TimeoutError:
+        return None                                   # missing, not fatal
+
+async def score(txn: dict, store) -> dict:
+    # 1. Hard rules that need no remote data run first, and they win.
+    if txn["card"] in BLOCKED_CARDS:
+        return {"decision": "decline", "score": 1.0, "reasons": ["blocklisted_card"], "degraded": False}
+
+    # 2. Fetch every entity in parallel, all under the same deadline.
+    card, device, ip = await asyncio.gather(
+        _within(store.card(txn["card"]), FEATURE_BUDGET_S),
+        _within(store.device(txn["device"]), FEATURE_BUDGET_S),
+        _within(store.ip(txn["ip"]), FEATURE_BUDGET_S),
+    )
+
+    # 3. Raw values become model inputs. A missing entity gets a neutral default.
+    x = {
+        "new_device": int(device["age_days"] < 1) if device else 0,
+        "ip_country_mismatch": int(ip["country"] != txn["card_country"]) if ip else 0,
+        "amount_vs_p95": min(txn["amount"] / card["amount_p95"], 5) if card else 1,
+        "card_txn_1h": card["txn_1h"] if card else 0,
+    }
+
+    # 4. The model, and each feature's contribution to it.
+    parts = {name: WEIGHTS[name] * value for name, value in x.items()}
+    p = 1 / (1 + math.exp(-(BIAS + sum(parts.values()))))
+    reasons = [n for n, c in sorted(parts.items(), key=lambda kv: -kv[1]) if c >= 0.5]
+
+    # 5. Policy: thresholds turn a probability into an action.
+    decision = "decline" if p >= 0.9 else "challenge" if p >= 0.5 else "approve"
+    degraded = None in (card, device, ip)
+    if degraded and decision == "approve" and txn["amount"] >= HIGH_AMOUNT:
+        decision = "challenge"     # never auto-approve a big payment on partial data
+        reasons.append("features_missing")
+    return {"decision": decision, "score": round(p, 2), "reasons": reasons, "degraded": degraded}
+
+# Normal:              {'decision': 'challenge', 'score': 0.78,
+#                       'reasons': ['amount_vs_p95', 'new_device', 'ip_country_mismatch', 'card_txn_1h'],
+#                       'degraded': False}
+# Device takes 200 ms: {'decision': 'challenge', 'score': 0.41,
+#                       'reasons': ['amount_vs_p95', 'ip_country_mismatch', 'card_txn_1h', 'features_missing'],
+#                       'degraded': True}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="score.go"
+package fraud
+
+import (
+	"context"
+	"math"
+	"sort"
+	"sync"
+	"time"
+)
+
+const featureBudget = 30 * time.Millisecond // the rest of the 100 ms goes to network, queueing, GC
+const highAmount = 5_000_000                // minor units: PKR 50,000.00
+const bias = -4.0
+
+var blockedCards = map[string]bool{"ctok_00dead": true}
+
+type Txn struct {
+	Card, CardCountry, Device, IP string
+	Amount                        int64 // minor units
+}
+
+type CardFeatures struct {
+	Txn1h     int
+	AmountP95 int64
+}
+type DeviceFeatures struct{ AgeDays int }
+type IPFeatures struct{ Country string }
+
+// Store is the online feature store. Every method must return once ctx is done.
+type Store interface {
+	Card(ctx context.Context, token string) (*CardFeatures, error)
+	Device(ctx context.Context, id string) (*DeviceFeatures, error)
+	IP(ctx context.Context, addr string) (*IPFeatures, error)
+}
+
+type Result struct {
+	Decision string
+	Score    float64
+	Reasons  []string
+	Degraded bool
+}
+
+type input struct {
+	name          string
+	weight, value float64
+}
+
+func Score(ctx context.Context, s Store, t Txn) Result {
+	// 1. Hard rules that need no remote data run first, and they win.
+	if blockedCards[t.Card] {
+		return Result{Decision: "decline", Score: 1, Reasons: []string{"blocklisted_card"}}
+	}
+
+	// 2. Fetch every entity in parallel under one deadline; errors and timeouts leave nil.
+	ctx, cancel := context.WithTimeout(ctx, featureBudget)
+	defer cancel()
+	var (
+		wg     sync.WaitGroup
+		card   *CardFeatures
+		device *DeviceFeatures
+		ip     *IPFeatures
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		if f, err := s.Card(ctx, t.Card); err == nil {
+			card = f
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if f, err := s.Device(ctx, t.Device); err == nil {
+			device = f
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if f, err := s.IP(ctx, t.IP); err == nil {
+			ip = f
+		}
+	}()
+	wg.Wait()
+
+	// 3. Raw values become model inputs. A missing entity keeps its neutral default.
+	x := []input{
+		{"new_device", 1.6, 0},
+		{"ip_country_mismatch", 1.4, 0},
+		{"amount_vs_p95", 0.7, 1},
+		{"card_txn_1h", 0.25, 0},
+	}
+	if device != nil && device.AgeDays < 1 {
+		x[0].value = 1
+	}
+	if ip != nil && ip.Country != t.CardCountry {
+		x[1].value = 1
+	}
+	if card != nil {
+		x[2].value = math.Min(float64(t.Amount)/float64(card.AmountP95), 5)
+		x[3].value = float64(card.Txn1h)
+	}
+
+	// 4. The model, and each feature's contribution to it.
+	z := bias
+	for _, in := range x {
+		z += in.weight * in.value
+	}
+	p := 1 / (1 + math.Exp(-z))
+	sort.SliceStable(x, func(i, j int) bool { return x[i].weight*x[i].value > x[j].weight*x[j].value })
+	var reasons []string
+	for _, in := range x {
+		if in.weight*in.value >= 0.5 {
+			reasons = append(reasons, in.name)
+		}
+	}
+
+	// 5. Policy: thresholds turn a probability into an action.
+	decision := "approve"
+	if p >= 0.9 {
+		decision = "decline"
+	} else if p >= 0.5 {
+		decision = "challenge"
+	}
+	degraded := card == nil || device == nil || ip == nil
+	if degraded && decision == "approve" && t.Amount >= highAmount {
+		decision = "challenge" // never auto-approve a big payment on partial data
+		reasons = append(reasons, "features_missing")
+	}
+	return Result{Decision: decision, Score: math.Round(p*100) / 100, Reasons: reasons, Degraded: degraded}
+}
+```
+
+</Tab>
+</Tabs>
+
+Look at the second example. Without the device data, the model's score falls from 0.78 to 0.41, low enough to approve. **Missing data is not evidence of safety**, so the policy steps the payment up to a challenge instead. The `degraded` flag goes into the decision log too, so analysts can see how many decisions ran on partial data during an incident.
+
+<Callout kind="warning" title="Fail open or fail closed?">
+
+If the scoring service itself does not answer, the payment service needs a fallback policy of its own: approve everything (fail open, fraud gets through), decline everything (fail closed, every customer is hurt), or a middle ground such as approving small amounts and challenging large ones. This is a business decision, often configured per merchant. Decide it before the outage, and test it.
+
+</Callout>
+
+## 7. Deep dives
+
+### Streaming features without training/serving skew
+
+A feature such as "payments on this card in the last 10 minutes" must be computed **the same way** in two places: online, in milliseconds, for scoring; and offline, over months of history, for training. If the two definitions drift apart even slightly (a different window boundary, a different time zone, whether refunds count), the model learns one world and is served another. This is **training/serving skew**, and it fails silently: offline metrics look excellent while production accuracy drops.
+
+Two habits prevent it:
+
+- **One definition, two runtimes.** Define each feature once and run it in a stream processor such as Flink for the online store and in batch over the same event log for backfills.
+- **Log what you served.** The `features` column of the decision log is the training row. Training on logged features guarantees the model learns from exactly what it will see, including any missing values and defaults.
+
+The subtle trap is **time travel**. If you rebuild training features from today's tables, "payments on this card in the last 10 minutes" may include the fraudster's next five attempts, or even the transaction itself. The model then learns from information it will never have in production. Building training data from features as they were at decision time is called a **point-in-time correct** join, and the decision log gives it to you for free:
+
+```sql title="Building a training set from logged decisions"
+SELECT d.features,
+       EXISTS (SELECT 1 FROM labels l
+               WHERE l.txn_id = d.txn_id AND l.label = 'fraud') AS is_fraud
+FROM decisions d
+WHERE d.scored_at >= now() - interval '270 days'
+  AND d.scored_at <  now() - interval '90 days'       -- labels have had time to arrive
+  AND d.decision IN ('approve', 'challenge');          -- declined payments have no outcome
+```
+
+### Rules and models
+
+<Compare left="Rules" right="Model">
+<div>
+
+- Written by analysts: `card.n_10m > 5 AND amount > 5000000`.
+- Instant to deploy, easy to explain, perfect for **known** patterns and emergencies (block this BIN now).
+- Brittle: fraudsters learn the thresholds and stay just under them.
+- Thousands of rules interact in ways nobody can reason about.
+
+</div>
+<div>
+
+- Learned from labelled history, hundreds of features at once.
+- Catches **subtle combinations** that no analyst would write as a rule.
+- Needs labels (late), retraining and monitoring.
+- Explanations need work: contributions for linear models, SHAP values for trees.
+
+</div>
+</Compare>
+
+Real systems use both, in a fixed order: **hard rules** (blocklists, sanctions, card-testing velocity) can decline before the model runs; the **model** produces a probability; **policy rules** map that probability to an action per segment, and analysts can add override rules on top.
+
+Rules are code that skips code review, so they need guard rails. A new rule version starts in **shadow mode**: it is evaluated on live traffic and its would-be action is logged, but it does not act. The backtest endpoint replays the last 30 days of logged decisions through it. Only then does someone switch it to `enforce`, with an alert if the overall decline rate jumps afterwards.
+
+### Choosing thresholds
+
+A score is not a decision. The threshold that turns one into the other is a business trade-off between fraud losses and lost sales. Suppose the model is **calibrated** (of all payments scored 0.2, about 20% really are fraud) and the merchant earns a 20% margin:
+
+```text title="When is declining worth it? (margin m = 20%)"
+Approve   expected loss = p × amount                       (goods and money gone)
+Decline   expected loss = (1 − p) × m × amount             (a good customer's margin gone)
+Equal when p = (1 − p) × 0.2   →   p = 0.2 ÷ 1.2 ≈ 0.17
+```
+
+For this merchant, declining pays off from a fraud probability of about 17%, far below the 0.5 used in the sample code. A low-margin merchant would decline much sooner, and a merchant whose customers return for years would decline much later, because a false decline also loses future purchases. That is why thresholds are configured **per merchant segment**, not baked into the model.
+
+The **challenge** band exists because a challenge is cheap for a genuine customer and hard for a fraudster. 3-D Secure asks the card issuer to authenticate the cardholder, and under card-network rules a successfully authenticated payment can shift chargeback liability to the issuer. The cost is friction: some genuine customers abandon at the extra step, so the band should not be wider than it needs to be.
+
+### Labels arrive late, and some never arrive
+
+```state title="One payment, from score to label"
+s: start [start]
+appr: Approved
+chal: Challenged {warn}
+decl: Declined {err}
+fraud: Fraud {err}
+legit: Legit {ok}
+none: No label {muted}
+s -> appr: low score
+s -> chal: middle band
+s -> decl: high score
+chal -> appr: passed
+chal -> decl: failed
+appr -> fraud: chargeback
+appr -> legit: 90 days quiet
+decl -> none: never known
+```
+
+Three things follow from this lifecycle:
+
+- **Delay.** A chargeback can arrive months after the payment. Faster but noisier signals help: analyst reviews, customers reporting fraud, a fraudster's other cards being confirmed. A payment counts as "legit" only once its dispute window has mostly passed, which is why the training query skips the last 90 days.
+- **Missing labels.** You never learn whether a declined payment was really fraud. Train only on approved payments and the model learns from a world your previous model already filtered. A common mitigation is to send a small random share of would-be declines to a challenge instead, so some of them produce outcomes, and to weight those examples when training.
+- **Imbalance.** At one fraud in a thousand, accuracy is meaningless: "approve everything" is 99.9% accurate. Measure precision and recall at the operating threshold, and the money caught versus the money declined.
+
+### Fraudsters adapt
+
+A fraud model is the only system in this course whose input is written by an adversary who reads your output. Some patterns to design for:
+
+- **Card testing.** Thousands of small payments test stolen card numbers at one weak merchant. Every card looks new and every amount looks harmless; the signal is on the **merchant, IP and BIN** (the card number's issuer prefix) entities, which is why the store keeps windows for all of them, not just the card.
+- **Probing thresholds.** Fraudsters try amounts until they find what passes. Randomising small parts of the policy, and not returning precise decline reasons to the customer, makes that harder.
+- **Drift.** Patterns shift within weeks. Monitor the score distribution, the decline rate per segment and the distribution of each top feature; alert on sudden changes, and retrain on a schedule.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Feature-store shard slow or down | Features missing for that shard's entities | Deadline plus defaults, `degraded` flag, no auto-approve of large amounts; replicas with failover |
+| Scoring service down or over budget | Payment service gets no answer | Its own fallback policy, decided in advance per merchant; alert immediately |
+| Stream processor lagging | Velocity features stale: a burst of card testing goes unseen | Alert on consumer lag; update the most critical counters from the scoring path itself |
+| Bad model version | Decline rate jumps, or fraud slips through | Shadow scoring, canary by traffic share, automatic rollback on decline-rate alarms, a rules-only kill switch |
+| Bad analyst rule (declines a whole country) | Many good customers declined | Shadow mode, backtest, a second approver, decline-rate alarm per rule |
+| Labels delayed or biased | Model trained on stale or filtered data | Fast proxy labels, exploration traffic, scheduled retraining with drift monitoring |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start from the budget: "5,000 scores a second is small; 100 ms at p99 with five remote lookups is the problem, so features live in memory, keyed by entity, fetched in parallel under a deadline, and the model runs in process." Then show you know what happens when things go wrong (missing features degrade the decision, they never fail the payment), separate the score from the threshold and tie the threshold to money, and finish with the learning loop: point-in-time features, labels that arrive months later, and the bias from never seeing outcomes of declined payments.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="The device lookup times out. Without it the model scores a PKR 85,000 payment at 0.41, below the challenge threshold. What should the scoring service do?" options={["Wait for the device lookup, however long it takes", "Return 503 so the payment service retries the call", "Answer now with the defaults, mark the decision degraded, and step the payment up to a challenge rather than approve it", "Approve it: the score is below the threshold"]} answer={2}>
+
+The deadline is a promise to the caller, so the service answers on time. But a missing feature is missing evidence, not evidence of safety: the low score partly reflects the neutral default. Stepping a large payment up to a challenge keeps the customer moving while refusing to approve on partial data. Retrying would blow the caller's budget.
+
+</MCQ>
+
+<MCQ q="A data scientist rebuilds training features by running today's feature queries over last year's transactions. Offline accuracy is excellent; production accuracy is much worse. What is the most likely cause?" options={["The model is too small", "The rebuilt features include information from after each transaction (later attempts, sometimes the transaction itself), which production never has at decision time", "Redis lost data", "The thresholds are wrong"]} answer={1}>
+
+This is leakage through time travel, a form of training/serving skew. Features must be computed as they were at the moment of the decision. Logging the features you served, and training on that log, gives point-in-time correctness by construction.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the peak feature-store read rate from &quot;150 million transactions a day&quot;.">
+
+150 M ÷ 86,400 ≈ 1,700 per second on average; a peak hour at three times the average is about 5,200 per second. Five entities per transaction (card, device, IP, email, merchant) give about 26,000 entity reads per second, each a single pipelined round trip to one shard.
+
+</Question>
+
+<Question q="Why keep short windows as per-minute bucket keys with a TTL instead of a list of every transaction?">
+
+A bucket is a fixed-size counter: reading the last hour is at most 60 small reads in one pipelined round trip, whatever the card's volume, and old buckets expire on their own. A list of transactions grows with traffic and must be trimmed and scanned on every read. The cost is precision: the window is accurate to one bucket.
+
+</Question>
+
+<Question q="Why does a decline come back as 200 OK rather than 402 or 403?">
+
+The HTTP status describes the call between two services, and the call succeeded: the service made a decision. The decision is data in the body. Using error statuses for business outcomes confuses retries, metrics and circuit breakers, which would see a fraud wave as an outage.
+
+</Question>
+
+<Question q="A merchant earns a 5% margin. Is their decline threshold higher or lower than for a 20% margin merchant?">
+
+Lower. Break-even is p = m ÷ (1 + m): about 0.05 for a 5% margin versus about 0.17 for 20%. A false decline costs the low-margin merchant little, while a fraud costs them the full amount.
+
+</Question>
+
+<Question q="Why can't you simply retrain on all payments that have labels?">
+
+Labels exist mostly for approved payments; declined ones never produce an outcome, and recent ones have not had time to collect chargebacks. Training only on what the old model let through biases the new one. Exclude immature payments, and keep a small exploration share so some would-be declines produce outcomes.
+
+</Question>
+
+<Question q="How do you let analysts change rules without a deploy, safely?">
+
+Store rules as versioned rows that the scoring servers reload into memory. New versions start in shadow mode (evaluated and logged, not enforced), are backtested against the decision log, and are switched to enforce by a second person, with alarms on the decline rate afterwards and an instant off switch.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Throughput is modest; the 100 ms p99 budget drives the design. Features in memory, fetched in parallel under a deadline, model in process.
+- Missing features degrade a decision; they never fail the payment, and they never justify auto-approving a large one.
+- Short windows as bucketed counters, keyed so each entity lives on one shard.
+- Log the features you served: it gives reproducible decisions and point-in-time correct training data.
+- A score is not a decision. Thresholds are business trade-offs, set per segment, and they need calibrated scores.
+- Labels are rare, late and biased by your own declines; plan the learning loop for all three.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Apache Flink: windows](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/windows/): tumbling, sliding and session windows over event streams.
+- [Feast: point-in-time joins](https://docs.feast.dev/getting-started/concepts/point-in-time-joins): building training data without leaking the future.
+- [Redis Cluster specification: hash tags](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/): keeping related keys on the same shard.
+- [Lundberg and Lee, A Unified Approach to Interpreting Model Predictions](https://arxiv.org/abs/1705.07874): the SHAP paper, the usual way to explain tree-model decisions.
+- [Stripe Radar documentation](https://docs.stripe.com/radar): a production fraud product that combines a model with user-written rules.
+- [EMVCo: EMV 3-D Secure](https://www.emvco.com/emv-technologies/3-d-secure/): the specification behind the challenge step.
+
+</Reading>

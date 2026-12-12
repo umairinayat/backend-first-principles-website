@@ -1,0 +1,78 @@
+title: "Backend Engineering"
+titleEm: "from First Principles"
+order: 1
+status: published
+level: "Beginner to advanced"
+tagline: "The story and philosophy behind the systems that run the internet."
+description: "Thirty chapters that take you from a single HTTP request to a fleet of containers, explained one principle at a time. Language-agnostic: the same ideas apply whether you write Go, Node.js, Python, Java or Rust."
+cover: "/img/cover.png"
+accent: "#8C3420"
+icon: "server"
+legacyProgress: true
+modules:
+  - slug: foundations
+    title: "Foundations"
+    summary: "What a backend is, and how to study it"
+    overview: true
+    lessons:
+      - walk-the-path
+      - what-is-a-backend
+      - why-first-principles
+      - roadmap
+  - slug: request-lifecycle
+    title: "HTTP and the Request Lifecycle"
+    summary: "From bytes on the wire to a handler"
+    overview: true
+    lessons:
+      - http
+      - routing
+      - serialization
+      - authentication-and-authorization
+      - validation-and-transformation
+      - controllers-services-repositories
+  - slug: apis-and-data
+    title: "API Design and Data"
+    summary: "REST, Postgres, caching, queues and search"
+    overview: true
+    lessons:
+      - rest-api-design
+      - databases-postgres
+      - caching
+      - task-queues
+      - full-text-search
+  - slug: production-readiness
+    title: "Production Readiness"
+    summary: "Errors, configuration, observability and shutdown"
+    overview: true
+    lessons:
+      - error-handling
+      - configuration
+      - observability
+      - graceful-shutdown
+  - slug: security-scale-concurrency
+    title: "Security, Scale and Concurrency"
+    summary: "Defending, measuring and growing a system"
+    overview: true
+    lessons:
+      - security
+      - scaling-part-1
+      - scaling-part-2
+      - concurrency
+  - slug: storage-and-testing
+    title: "Files and Testing"
+    summary: "Object storage, large uploads and tests you can trust"
+    overview: true
+    lessons:
+      - object-storage-part-1
+      - object-storage-part-2
+      - testing
+  - slug: architecture-and-delivery
+    title: "Contracts and Delivery"
+    summary: "Twelve factors, OpenAPI, webhooks and DevOps"
+    overview: true
+    lessons:
+      - twelve-factor-app
+      - openapi
+      - webhooks
+      - devops
+      - epilogue

@@ -1,0 +1,514 @@
+---
+title: "Distributed Job Scheduler"
+kind: case
+number: 12
+level: medium
+module: cases-medium
+summary: "Cron at scale: store millions of schedules, find due jobs with an index or a timing wheel, claim them safely with SKIP LOCKED, run them at least once under leases, retry with backoff, and survive the top-of-the-hour stampede and daylight saving time."
+---
+
+A job scheduler promises something deceptively simple: "run this at 02:00 every night", "send this reminder in three days", "retry this webhook in a minute". On one machine that is `cron`. Across a fleet it becomes a set of hard questions. How do you find the handful of jobs due this second among millions? How do several scheduler instances share the work without running a job twice? What happens when a worker dies halfway through? And what does "02:30 every night" mean on the night the clocks go forward?
+
+<Outcomes>
+
+- Size the system from executions per day, and use Little's law to size the worker fleet.
+- Find due jobs with an index on `next_run_at`, and explain when an in-memory timing wheel helps.
+- Claim due jobs from many scheduler instances with `FOR UPDATE SKIP LOCKED`.
+- Run jobs at least once with leases, heartbeats, retries with jittered backoff and a dead-letter state, and fence off stale workers.
+- Handle the top-of-the-hour spike, missed runs, overlapping runs and daylight saving time.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Schedule one-off jobs (`runAt`) and recurring jobs (cron expression plus time zone).
+- Retries with backoff; execution history and status.
+- Pause, resume, cancel, and "run now".
+- A policy for missed runs and for overlapping runs.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Jobs start within a few seconds of their scheduled time.
+- No scheduled run is ever lost, even if machines fail.
+- No run is started twice for the same scheduled time; a run may be **retried**, so jobs must be idempotent.
+- Millions of executions a day, with sharp peaks.
+
+</div>
+</Columns>
+
+Out of scope: workflow engines with dependencies between steps (a DAG of jobs), and the jobs' own business logic. The scheduler decides **when** and **who**; workers decide **what**.
+
+## 2. Estimates
+
+Assumptions: **5 million job definitions**, **10 million executions a day**, jobs that run for **30 seconds** on average, and **400,000 hourly jobs** whose owners all wrote `0 * * * *` (minute zero), which is what people do.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Executions   10 M / day ÷ 86,400 s                         ≈ 116 /s on average
+Concurrency  Little's law: 116 /s × 30 s per job            ≈ 3,500 jobs running at once
+Spike        400,000 jobs due at hh:00:00                   = 400,000 in ONE second
+  spread     the same jobs over 5 minutes                   ≈ 1,300 /s → 40,000 running at once
+Definitions  5 M × ~1 KB                                    = 5 GB
+History      10 M executions × ~500 B                       = 5 GB/day; 150 GB for 30 days
+```
+
+```chart bar scale=log unit="jobs/s" title="Jobs due per second, from the assumptions above"
+Average over the day: 116
+Top of the hour, as written: 400000 {err}
+Spread over 5 minutes: 1333 {accent}
+```
+
+Three conclusions:
+
+1. **The average is easy; the peak is the design problem.** A scheduler that handles 116 jobs a second comfortably will drown at 400,000 in one second unless it spreads them out and queues them.
+2. **Workers, not schedulers, are the expensive fleet.** Little's law (concurrency = arrival rate × time in system) says 3,500 jobs run at any moment on average and tens of thousands in a peak. The scheduler's job is to feed a queue; the queue's depth drives worker autoscaling.
+3. **The data is small.** Definitions fit in one relational database with room to spare; history is partitioned by day so old days can be dropped instantly.
+
+## 3. API
+
+```wire http label="POST https://scheduler.internal/v1/jobs" dir="client → server" title="Schedule a recurring job in a time zone"
+POST /v1/jobs HTTP/1.1  # Create a job definition
+Host: scheduler.internal  # Internal platform service
+Authorization: Bearer eyJhbGciOiJSUzI1NiJ9…  # The owning team
+Content-Type: application/json  # How to read the body
+Content-Length: 148  # ^
+  # Empty line: headers end
+{"name":"nightly-invoices","schedule":"0 2 * * *","timezone":"Europe/Berlin","target":{"queue":"billing","args":{"run":"invoices"}},"maxAttempts":5}  # 02:00 Berlin time, every day
+```
+
+```wire http label="Response" dir="server → client" title="The first run, in UTC"
+HTTP/1.1 201 Created  # The job exists
+Location: https://scheduler.internal/v1/jobs/job_8kq2  # Its address
+Content-Type: application/json  # How to read the body
+Content-Length: 52  # ^
+  # Empty line: headers end
+{"id":"job_8kq2","nextRunAt":"2026-12-13T01:00:00Z"}  # 02:00 in Berlin is 01:00 UTC in winter
+```
+
+The schedule is stored as written, with its time zone; `nextRunAt` is always computed and stored in UTC. Echoing the next run time back is a cheap way to catch mistakes: the caller can see at once whether "2" meant what they thought.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/jobs` | Create a one-off or recurring job | `201` | `400` invalid cron or zone, `409` name taken |
+| `GET /v1/jobs/{id}` | Definition and next run | `200` | `404` |
+| `PATCH /v1/jobs/{id}` | Change schedule, pause or resume | `200` | `400`, `404` |
+| `DELETE /v1/jobs/{id}` | Cancel future runs | `204` | `404` |
+| `POST /v1/jobs/{id}/runs` | Run now, outside the schedule | `202` | `409` a run is active and overlap is forbidden |
+| `GET /v1/jobs/{id}/executions?cursor=` | History: attempts, status, errors | `200` | `404` |
+
+## 4. Data model
+
+```sql title="schema.sql"
+CREATE TABLE jobs (
+  id            text PRIMARY KEY,
+  owner_id      bigint NOT NULL,
+  schedule      text,                       -- cron expression; NULL for a one-off job
+  timezone      text NOT NULL DEFAULT 'UTC',
+  next_run_at   timestamptz,                -- always UTC; NULL once a one-off job has run
+  paused        boolean NOT NULL DEFAULT false,
+  payload       jsonb NOT NULL,             -- where and what to run: queue, arguments
+  max_attempts  int NOT NULL DEFAULT 5,
+  overlap       text NOT NULL DEFAULT 'forbid'   -- allow | forbid | replace
+);
+-- The scheduler's only hot query: "what is due?"
+CREATE INDEX jobs_due ON jobs (next_run_at) WHERE NOT paused AND next_run_at IS NOT NULL;
+
+CREATE TABLE executions (
+  job_id         text NOT NULL,
+  scheduled_for  timestamptz NOT NULL,      -- which run this is
+  attempt        int NOT NULL DEFAULT 1,    -- also the fencing token for the worker
+  status         text NOT NULL,             -- queued → running → succeeded | failed | dead
+  lease_owner    text,
+  lease_until    timestamptz,
+  finished_at    timestamptz,
+  error          text,
+  PRIMARY KEY (job_id, scheduled_for)       -- one execution per job per scheduled time
+) PARTITION BY RANGE (scheduled_for);       -- daily partitions: old history is dropped, not deleted
+```
+
+Two keys carry the correctness. The **partial index on `next_run_at`** turns "find due jobs" into reading the start of an index, however many jobs exist. The **primary key `(job_id, scheduled_for)`** makes "start this run" idempotent: if two schedulers ever both try to create the 02:00 run of the same job, the second insert finds it already exists.
+
+## 5. Architecture
+
+```arch title="Schedulers claim due jobs; a queue feeds the workers"
+direction down
+c: Clients [browser] (API, console)
+api: Scheduler API [service]
+db: Jobs DB [db] (index on next_run_at)
+sch: Schedulers × 3 [cron] (claim due jobs)
+q: Ready queue [queue] (by priority)
+w: Workers × N [worker] (run, heartbeat)
+c -> api
+api -> db
+sch -> db: claim with SKIP LOCKED {main}
+sch -> q: enqueue {main}
+q -> w: deliver {main}
+w -> db: status, heartbeats
+```
+
+Schedulers are stateless loops: every second, claim a batch of due jobs, create their executions, advance `next_run_at`, and publish to the ready queue. Workers pull from the queue, so a burst becomes queue depth rather than overload, and the worker fleet scales on that depth. Press Play to watch a due job, a worker crash and the retry:
+
+<Viz kind="flow" spec={{"nodes":[["c","Clients",70,190,"client"],["api","Scheduler API",260,190],["db","Jobs DB (by next_run_at)",470,80,"db"],["sch","Scheduler (leader)",470,300],["q","Ready queue",680,300,"queue"],["w","Workers",680,80]],"scenarios":[{"name":"Due job","steps":[["c","api","schedule \"0 * * * *\"",""],["api","db","insert, next_run_at=10:00",""],["sch","db","SELECT due jobs FOR UPDATE SKIP LOCKED","Every second, the scheduler claims due jobs. SKIP LOCKED lets several schedulers share work safely."],["sch","q","enqueue job","Move it to the ready queue and compute the next run time."],["q","w","deliver","A worker takes the job with a lease (visibility timeout)."],["w","db","running, lease until 10:05",""],["!","w","down","The worker crashes mid-job."],["sch","q","lease expired → requeue","Another worker retries it: at-least-once, so jobs must be idempotent.","ok"]]}]}} />
+
+### One run, including a crash
+
+```sequence title="Claim, lease, heartbeat; a lost lease means a retry"
+S: Scheduler [cron]
+D: Jobs DB [db]
+Q: Ready queue [queue]
+W: Worker [worker]
+S -> D: claim due, SKIP LOCKED
+D --> S: job 42 @ 02:00
+S -> Q: enqueue 42, attempt 1
+Q -> W: deliver
+W -> D: running, lease 60 s
+loop every 20 s
+W -> D: heartbeat: +60 s
+end
+alt finishes
+W -> D: succeeded, attempt 1 {ok}
+else worker crashes
+note over D: lease expires
+S -> D: find expired leases
+S -> Q: enqueue 42, attempt 2 {warn}
+end
+```
+
+## 6. Finding and claiming due jobs
+
+### Claiming with SKIP LOCKED
+
+Several scheduler instances run the same loop for availability. They must not hand the same job out twice, and they must not wait on each other either. `FOR UPDATE SKIP LOCKED` does exactly that: each instance locks the due rows it reads, and rows already locked by another instance are skipped instead of waited on.
+
+```sql title="One scheduler tick (every second, on every instance)"
+BEGIN;
+
+SELECT id, schedule, timezone, next_run_at, payload
+FROM   jobs
+WHERE  next_run_at <= now() AND NOT paused
+ORDER  BY next_run_at
+LIMIT  500
+FOR UPDATE SKIP LOCKED;          -- rows another scheduler holds are skipped, not waited on
+
+-- For each claimed job ($3 = next cron match after $2, computed in its time zone by the app):
+INSERT INTO executions (job_id, scheduled_for, status)
+VALUES ($1, $2, 'queued')
+ON CONFLICT (job_id, scheduled_for) DO NOTHING;   -- each run is created at most once
+UPDATE jobs SET next_run_at = $3 WHERE id = $1;   -- NULL for a one-off job
+
+COMMIT;
+-- Then publish the new executions to the ready queue (or write them to an outbox in this transaction).
+```
+
+Advancing `next_run_at` in the same transaction that creates the execution is what makes a crash harmless: either both happened or neither did. If the scheduler dies after `COMMIT` but before publishing, a sweeper finds executions stuck in `queued` and publishes them. An outbox table removes even that gap.
+
+### When the index is not enough
+
+Polling an index every second is the right first design: simple, durable and fast up to very large tables. At extreme volume, or when sub-second precision matters, schedulers load the jobs due in the **next few minutes** into memory and fire them from a timer structure, keeping the database as the source of truth.
+
+<Compare left="Min-heap (priority queue)" right="Hashed timing wheel">
+<div>
+
+- Jobs ordered by due time; the earliest is always on top.
+- `O(log n)` to add or remove; exact times.
+- Cancelling an arbitrary job needs an index into the heap.
+
+</div>
+<div>
+
+- A ring of slots, one per tick (say one second); a job goes into the slot for its due tick, with a count of full turns to wait.
+- `O(1)` to add or cancel; each tick only looks at one slot.
+- Resolution is one tick, which is fine for "within a few seconds".
+
+</div>
+</Compare>
+
+Timing wheels come from Varghese and Lauck's 1987 paper and are common in network stacks and in-process timer libraries. The core is small:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="wheel.mjs"
+// A hashed timing wheel: O(1) to add a timer, O(1) per tick plus the timers that fire.
+class TimingWheel {
+  constructor(slots = 60, tickMs = 1000) {
+    this.slots = Array.from({ length: slots }, () => []);
+    this.tickMs = tickMs;
+    this.cursor = 0;                   // the slot of the current tick
+    this.ticks = 0;                    // ticks since start
+  }
+  add(job, delayMs) {
+    const t = Math.max(1, Math.ceil(delayMs / this.tickMs));  // fire on a future tick
+    const n = this.slots.length;
+    const slot = (this.cursor + t) % n;
+    this.slots[slot].push({ job, rounds: Math.floor((t - 1) / n) });  // full turns to wait
+  }
+  tick() {                             // advance one tick; return the jobs now due
+    this.cursor = (this.cursor + 1) % this.slots.length;
+    this.ticks++;
+    const due = [], waiting = [];
+    for (const e of this.slots[this.cursor]) {
+      if (e.rounds === 0) due.push(e.job);
+      else { e.rounds--; waiting.push(e); }
+    }
+    this.slots[this.cursor] = waiting;
+    return due;
+  }
+}
+
+const wheel = new TimingWheel(60, 1000);          // 60 slots of one second
+wheel.add('send-reminder', 5_000);
+wheel.add('nightly-report', 125_000);             // two full turns, then 5 more ticks
+wheel.add('cleanup', 60_000);
+const fired = [];
+for (let i = 0; i < 130; i++) for (const job of wheel.tick()) fired.push([wheel.ticks, job]);
+console.log(fired);   // [ [ 5, 'send-reminder' ], [ 60, 'cleanup' ], [ 125, 'nightly-report' ] ]
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="wheel.py"
+import math
+
+
+class TimingWheel:
+    """A hashed timing wheel: O(1) to add a timer, O(1) per tick plus the timers that fire."""
+
+    def __init__(self, slots=60, tick_ms=1000):
+        self.slots = [[] for _ in range(slots)]
+        self.tick_ms = tick_ms
+        self.cursor = 0                  # the slot of the current tick
+        self.ticks = 0                   # ticks since start
+
+    def add(self, job, delay_ms):
+        t = max(1, math.ceil(delay_ms / self.tick_ms))   # fire on a future tick
+        n = len(self.slots)
+        slot = (self.cursor + t) % n
+        self.slots[slot].append([job, (t - 1) // n])     # [job, full turns to wait]
+
+    def tick(self):                      # advance one tick; return the jobs now due
+        self.cursor = (self.cursor + 1) % len(self.slots)
+        self.ticks += 1
+        due, waiting = [], []
+        for entry in self.slots[self.cursor]:
+            if entry[1] == 0:
+                due.append(entry[0])
+            else:
+                entry[1] -= 1
+                waiting.append(entry)
+        self.slots[self.cursor] = waiting
+        return due
+
+
+wheel = TimingWheel(60, 1000)            # 60 slots of one second
+wheel.add("send-reminder", 5_000)
+wheel.add("nightly-report", 125_000)     # two full turns, then 5 more ticks
+wheel.add("cleanup", 60_000)
+fired = [(wheel.ticks, job) for _ in range(130) for job in wheel.tick()]
+print(fired)  # [(5, 'send-reminder'), (60, 'cleanup'), (125, 'nightly-report')]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="wheel.go"
+package sched
+
+import "time"
+
+type entry struct {
+	job    string
+	rounds int // full turns of the wheel still to wait
+}
+
+// TimingWheel is a hashed timing wheel: O(1) to add a timer, O(1) per tick plus what fires.
+type TimingWheel struct {
+	slots  [][]entry
+	tick   time.Duration
+	cursor int // the slot of the current tick
+	Ticks  int // ticks since start
+}
+
+func NewTimingWheel(slots int, tick time.Duration) *TimingWheel {
+	return &TimingWheel{slots: make([][]entry, slots), tick: tick}
+}
+
+func (w *TimingWheel) Add(job string, delay time.Duration) {
+	t := max(1, int((delay+w.tick-1)/w.tick)) // fire on a future tick (ceiling division)
+	n := len(w.slots)
+	slot := (w.cursor + t) % n
+	w.slots[slot] = append(w.slots[slot], entry{job: job, rounds: (t - 1) / n})
+}
+
+// Advance moves one tick forward and returns the jobs now due.
+// With 60 one-second slots, jobs added at 5 s, 125 s and 60 s fire on ticks 5, 125 and 60.
+func (w *TimingWheel) Advance() []string {
+	w.cursor = (w.cursor + 1) % len(w.slots)
+	w.Ticks++
+	var due []string
+	waiting := w.slots[w.cursor][:0] // filter in place
+	for _, e := range w.slots[w.cursor] {
+		if e.rounds == 0 {
+			due = append(due, e.job)
+		} else {
+			e.rounds--
+			waiting = append(waiting, e)
+		}
+	}
+	w.slots[w.cursor] = waiting
+	return due
+}
+```
+
+</Tab>
+</Tabs>
+
+A job due in 125 seconds on a 60-slot wheel goes into slot 5 with two full turns to wait: the wheel passes that slot at ticks 5 and 65, decrementing the count, and fires it at tick 125. Hierarchical wheels (seconds, minutes, hours) extend the range without making the ring huge.
+
+## 7. Deep dives
+
+### Running at least once, safely
+
+A worker takes an execution with a **lease**: `status = 'running'`, `lease_until = now() + 60 s`, renewed by a heartbeat every 20 seconds. If the worker dies, the lease expires and a reaper re-queues the execution with `attempt + 1`. That makes delivery **at least once**: a worker that was merely slow (a long GC pause, a network partition) may still finish after its job was handed to someone else. Two defences, the same ones as in the [distributed lock](/system-design/cases/distributed-lock/) case:
+
+- **Fencing:** the attempt number is a token. A worker records its result only `WHERE job_id = $1 AND scheduled_for = $2 AND attempt = $myAttempt`; a stale attempt updates zero rows and stops.
+- **Idempotent jobs:** the scheduler passes `job_id` plus `scheduled_for` to the job as an idempotency key, so the side effects of a duplicate run (an email, a charge) can be deduplicated downstream.
+
+### Retries and the dead-letter state
+
+Failed attempts are retried after an exponentially growing delay with random jitter, for example `delay = random(0, min(cap, base × 2^attempt))`. Without jitter, every job that failed because a dependency was down retries at the same instant when it comes back, and knocks it over again. After `max_attempts` the execution becomes `dead`: it stops retrying, alerts its owner, and can be replayed by hand once the cause is fixed.
+
+### Defusing the top of the hour
+
+- **Spread start times.** Offer `H * * * *` style schedules that pick a stable minute per job (hashing the job ID), or add a per-job jitter of a few minutes when the owner allows it.
+- **Claim early.** Load and enqueue jobs due in the next minute slightly ahead of time, with a "not before" time on each message, so the database is not read in a burst at `hh:00:00`.
+- **Prioritise.** Separate queues for latency-sensitive and bulk jobs, so 400,000 hourly reports do not delay a password-reset email.
+- **Scale workers on queue depth**, not CPU: depth is the leading signal.
+
+### Coordination: one leader or many?
+
+<Compare left="One leader" right="Many schedulers, SKIP LOCKED">
+<div>
+
+- Instances elect a leader through a lease in etcd or ZooKeeper; only the leader claims jobs.
+- Simple reasoning; one place to look.
+- Failover takes a lease period, and a paused old leader must be fenced off with the lease's token.
+
+</div>
+<div>
+
+- Every instance runs the claim loop; the database hands each one different rows.
+- No election, no idle standby; capacity grows with instances.
+- At very large scale, partition jobs by ID so each instance claims from its own range.
+
+</div>
+</Compare>
+
+### Time zones, missed runs and overlap
+
+- **Daylight saving time.** In Europe/Berlin on 28 March 2027 the clock jumps from 02:00 to 03:00, so a job at 02:30 has no 02:30 to run at; on 25 October 2026 the clock falls back and 02:30 happens twice. Decide the rule (run once, at the first valid time) and compute `next_run_at` with a real time-zone library, never by adding 24 hours.
+- **Missed runs.** If the scheduler was down from 01:00 to 04:00, should an hourly job run three times, once, or not at all? Make it a per-job policy. Kubernetes CronJobs, for example, expose `startingDeadlineSeconds` for this.
+- **Overlap.** If the 02:00 run is still going at 03:00, the next run can be allowed, skipped, or can replace the old one; Kubernetes names these `Allow`, `Forbid` and `Replace` in its `concurrencyPolicy`.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A scheduler instance dies | Its claimed rows unlock at rollback | Other instances keep claiming; nothing is lost |
+| Scheduler dies after commit, before publish | Executions stuck in `queued` | Sweeper republishes, or a transactional outbox |
+| A worker dies mid-job | Run stalls | Lease expires; re-queued with `attempt + 1` |
+| A slow worker finishes after re-queue | Duplicate side effects | Fencing on `attempt`; idempotency key per run |
+| 400,000 jobs due at hh:00 | Database burst, queue spike | Spread schedules, claim early, priorities, scale on depth |
+| Dependency down | Retry storm | Exponential backoff with jitter; dead-letter after N |
+| Jobs DB primary fails | No new claims for the failover time | Synchronous replica; runs start late, none are lost |
+| Clock change (DST) | Skipped or doubled runs | Store zone, compute in UTC with a zone library, explicit policy |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate deciding **when** from doing **what**: a durable table indexed by `next_run_at`, stateless schedulers that claim due rows with `SKIP LOCKED` and push to a queue, and workers that pull with leases. Say "at least once" out loud and follow it immediately with fencing by attempt number and idempotency keys. Then show you know where real schedulers hurt: the top-of-the-hour spike (with numbers), retries with jitter, and daylight saving time.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Two scheduler instances run the same SELECT … ORDER BY next_run_at LIMIT 500 FOR UPDATE SKIP LOCKED at the same moment. What happens?" options={["Both receive the same 500 jobs", "The second waits until the first commits", "Each receives a different set of due rows: rows locked by the other are skipped", "The database reports a deadlock"]} answer={2}>
+
+`FOR UPDATE` locks the rows each instance reads; `SKIP LOCKED` makes the other instance pass over locked rows instead of waiting for them. The two instances end up with disjoint batches and both keep moving, which is exactly what a pool of schedulers needs.
+
+</MCQ>
+
+<MCQ q="A worker paused for two minutes; its lease expired and attempt 2 ran on another worker. Now the first worker wakes up and tries to record its result. What should stop it from overwriting attempt 2's result?" options={["Nothing: the last write wins", "The completion UPDATE includes WHERE attempt = 1, which no longer matches", "The queue deletes the message", "The worker checks the wall clock before writing"]} answer={1}>
+
+The attempt number works as a fencing token. The reaper bumped it to 2 when it re-queued the run, so the stale worker's conditional update matches zero rows and it knows to stop. Checking the clock on the worker cannot help: it may pause again right after checking.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Use Little's law to size the worker fleet for 10 million executions a day of 30 seconds each.">
+
+10 M ÷ 86,400 ≈ 116 jobs per second arriving. Concurrency = arrival rate × duration = 116 × 30 ≈ 3,500 jobs running at once on average. Peaks are much higher, which is why workers scale on queue depth.
+
+</Question>
+
+<Question q="Why does the claim transaction advance next_run_at in the same transaction that creates the execution?">
+
+So that a crash leaves no half-done state: either the run was created and the schedule moved forward, or neither happened and another scheduler will claim the job. If they were separate, a crash between them would either lose a run or create it twice.
+
+</Question>
+
+<Question q="A 60-slot wheel with one-second ticks gets a job due in 125 seconds. Where does it go?">
+
+125 ticks ahead: slot (cursor + 125) mod 60, which is cursor + 5, with (125 − 1) div 60 = 2 full turns to wait. The wheel passes that slot at ticks 5 and 65, decrementing the count, and fires the job at tick 125.
+
+</Question>
+
+<Question q="Why add random jitter to retry backoff?">
+
+Jobs that failed together (because a dependency went down) would otherwise retry together at exactly the same moments, hitting the dependency with synchronised waves just as it recovers. Randomising the delay spreads the retries out.
+
+</Question>
+
+<Question q="What does &quot;02:30 every day, Europe/Berlin&quot; do on 28 March 2027 and on 25 October 2026?">
+
+On 28 March 2027 the clock jumps from 02:00 to 03:00, so 02:30 does not exist; on 25 October 2026 the clock falls back and 02:30 happens twice. The scheduler needs an explicit rule, typically run once at the first valid instant, and must compute times with a time-zone library.
+
+</Question>
+
+<Question q="What does PRIMARY KEY (job_id, scheduled_for) on executions guarantee?">
+
+At most one execution record per job per scheduled time. If two schedulers (or a retry of a scheduler transaction) try to create the same run, the second insert conflicts and does nothing. Retries of that run are attempts within the same record, not new runs.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Store schedules durably; find due work with an index on `next_run_at`, or a timing wheel for the next few minutes.
+- Many schedulers can share the work with `FOR UPDATE SKIP LOCKED`; create the run and advance the schedule in one transaction.
+- Execution is at least once: leases and heartbeats detect dead workers, the attempt number fences stale ones, and jobs must be idempotent.
+- Retry with exponential backoff and jitter; dead-letter after N attempts.
+- The top of the hour is the real load: spread, claim early, prioritise, scale on queue depth.
+- Compute times in UTC from a stored time zone, and decide policies for DST, missed runs and overlap.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [PostgreSQL: SELECT, the locking clause](https://www.postgresql.org/docs/current/sql-select.html): `FOR UPDATE`, `NOWAIT` and `SKIP LOCKED`.
+- [Varghese and Lauck, Hashed and Hierarchical Timing Wheels (SOSP 1987)](https://doi.org/10.1145/41457.37504): the timer data structures behind many schedulers.
+- [AWS Architecture Blog: Exponential backoff and jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/): why randomised backoff beats plain exponential backoff.
+- [Kubernetes: CronJob](https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/): time zones, `concurrencyPolicy` and `startingDeadlineSeconds` in a real scheduler.
+
+</Reading>

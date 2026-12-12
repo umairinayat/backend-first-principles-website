@@ -1,0 +1,528 @@
+---
+title: "File Sync and Sharing (Dropbox / Google Drive)"
+kind: case
+number: 39
+level: hard
+module: cases-hard
+summary: "Keep files in sync across devices and people without losing edits: content-addressed blocks, fixed-size versus content-defined chunking, a strongly consistent metadata journal per namespace, conditional commits that turn conflicts into conflicted copies, cursors and long polling, and the privacy trap in cross-user deduplication."
+---
+
+A sync service looks like file storage, but storing bytes is the easy half. The hard half is agreement: a laptop, a phone and a colleague's desktop each hold a copy of the same folder, any of them may be offline for a week, and when they reconnect every device must end up with the same files without silently discarding anyone's edit. Bandwidth matters too: re-uploading a 2 GB video because one byte of metadata changed is not acceptable. This case designs both halves: immutable, content-addressed blocks for the bytes, and a small, strongly consistent journal of changes for the agreement.
+
+<Outcomes>
+
+- Estimate commit rate, upload volume, metadata size and notification connections.
+- Split files into content-addressed blocks, and explain when fixed-size or content-defined chunking uploads less.
+- Implement content-defined chunking with a rolling hash, and measure what it saves.
+- Design a metadata journal with conditional commits, cursors and conflicted copies.
+- Explain shared folders as namespaces, stable file IDs, and the privacy risk of cross-user deduplication.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Upload, download and sync files across a user's devices.
+- Share files and folders with other people.
+- Version history and restore; deleted files recoverable for a period.
+- Offline edits sync when the device reconnects.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Never lose data**; resolve conflicts without discarding edits.
+- Minimise bandwidth: send only changed parts.
+- Changes reach other devices within seconds.
+- Handle both huge files (gigabytes) and huge numbers of small ones.
+
+</div>
+</Columns>
+
+Out of scope: real-time co-editing inside a document (see the [collaborative editor](/system-design/cases/collaborative-editor/)), previews and thumbnails, and full-text search of file contents.
+
+## 2. Estimates
+
+Assumptions: **500 million users**, **50 million daily active**, **20 file changes per active user per day**, **2 MB average changed file**, **5 GB stored per user**, **2,000 files per user**, **2 devices online** per active user.
+
+```text title="Back of the envelope (assumptions, rounded)"
+Commits       50 M × 20                            = 1 B/day ≈ 11,600/s; ~35,000/s at a 3× peak
+Uploads       1 B × 2 MB                           = 2 PB/day before delta sync and deduplication
+Stored        500 M × 5 GB                         = 2.5 EB logical
+Metadata      500 M × 2,000 files                  = 1 trillion file rows; at ~500 B each ≈ 500 TB
+Connections   50 M × 2 devices                     = 100 M long polls; at 100 k per server ≈ 1,000 servers
+Notifications 35,000 commits/s × ~3 other devices  ≈ 105,000/s at peak
+```
+
+What the numbers say:
+
+1. **Bandwidth is the cost to attack.** Two petabytes a day of naive uploads is the number that delta sync and deduplication exist to shrink.
+2. **Metadata is big, but small per namespace.** A trillion rows must be sharded, yet each user's or shared folder's metadata is tiny, so a namespace fits on one shard and can be strongly consistent.
+3. **Most connections are idle.** A hundred million clients wait for "something changed"; the server must hold them cheaply and wake only the right ones.
+
+## 3. API
+
+Uploading is three steps, so bytes and metadata travel separately: ask which blocks the server lacks, upload only those (directly to block storage), then commit the new **blocklist**, the ordered list of block hashes that defines the file's content.
+
+```wire http label="POST /v1/files/commit" dir="client → server" title="Commit a new version, based on revision 7"
+POST /v1/files/commit HTTP/1.1  # Every block in the list is already uploaded
+Host: sync.example  # Metadata API
+Content-Type: application/json  # How to read the body
+Content-Length: 198  # Three lines of JSON, two newlines included
+  # Empty line: headers end
+{"file_id":"f_8c1e","base_rev":7,"size":4194309,"blocklist":[  # base_rev: the version this edit started from
+"1ca3c063ae95ef8d4f6d50f694a5df3b47df5a4aec6dada057c85c5dfdff0090",  # SHA-256 of the first block (4 MiB)
+"87a4658e4596d0b1dd21cbd06afbcc9df78a21a6c031fcf742cfd41a689aa4f4"]}  # SHA-256 of the last block (5 bytes)
+```
+
+```wire http label="409 Conflict" dir="server → client" title="Someone else committed revision 8 first"
+HTTP/1.1 409 Conflict  # The file is no longer at revision 7
+Content-Type: application/json  # How to read the body
+Content-Length: 60  # ^
+  # Empty line: headers end
+{"error":"conflict","current_rev":8,"modified_by":"phone-2"}  # The client saves its edit as a conflicted copy. 60 bytes
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/blocks/check` | Which of these hashes are missing? | `200` with the missing list | `413` too many hashes |
+| `PUT /v1/blocks/{sha256}` | Upload one block (or a pre-signed URL to storage) | `201`; `200` if already present | `400` hash does not match the bytes |
+| `POST /v1/files/commit` | New version of a file from a blocklist | `200` with the new rev | `409` base revision is stale, `412` a block is missing |
+| `GET /v1/changes?cursor=` | Changes since a cursor (long poll up to ~60 s) | `200` with entries and a new cursor | `410` cursor too old: full rescan |
+| `GET /v1/blocks/{sha256}` | Download one block | `200` | `404` |
+| `POST /v1/shares` | Share a folder with people | `201` | `403` not the owner |
+
+The server verifies every uploaded block by hashing it. A block's address is its hash, so a block is immutable, can be cached anywhere forever, and an upload interrupted halfway resumes at the next missing block.
+
+## 4. Data model
+
+Following the model Dropbox has described publicly, every file lives in a **namespace**: each user has a root namespace, and each shared folder is its own namespace, mounted inside the root namespace of every member. Namespaces are the unit of sharding and of change ordering.
+
+```sql title="Metadata, sharded by ns_id (every key starts with it)"
+CREATE TABLE namespaces (
+  ns_id        bigint PRIMARY KEY,
+  kind         text NOT NULL,              -- 'root' or 'shared'
+  journal_seq  bigint NOT NULL DEFAULT 0   -- last sequence number handed out
+);
+
+-- A shared folder appears inside each member's root namespace at some path.
+CREATE TABLE mounts (
+  root_ns    bigint,
+  mounted_ns bigint,
+  path       text NOT NULL,
+  PRIMARY KEY (root_ns, mounted_ns)
+);
+
+CREATE TABLE files (
+  ns_id      bigint,
+  file_id    text,                          -- stable across renames and moves
+  parent_id  text,
+  name       text NOT NULL,
+  is_dir     boolean NOT NULL,
+  rev        bigint NOT NULL,               -- bumps on every change: the optimistic-concurrency token
+  size       bigint,
+  blocklist  text[],                        -- ordered SHA-256 hashes; empty for folders
+  deleted    boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (ns_id, file_id)
+);
+CREATE UNIQUE INDEX one_name_per_folder ON files (ns_id, parent_id, name) WHERE NOT deleted;
+
+CREATE TABLE file_versions (                -- version history: every blocklist ever committed
+  ns_id bigint, file_id text, rev bigint,
+  blocklist text[], size bigint, device_id text, committed_at timestamptz,
+  PRIMARY KEY (ns_id, file_id, rev)
+);
+
+-- The journal: a gapless, ordered log of changes per namespace. A cursor is (ns_id, seq).
+CREATE TABLE journal (
+  ns_id bigint, seq bigint, file_id text, rev bigint, op text,   -- op: upsert, move, delete
+  PRIMARY KEY (ns_id, seq)
+);
+
+-- Block index: lives in its own store, keyed by hash.
+CREATE TABLE blocks (
+  hash        text PRIMARY KEY,             -- hex SHA-256 of the contents
+  size        int NOT NULL,
+  storage_key text NOT NULL,
+  refcount    bigint NOT NULL               -- versions that reference it; GC at zero
+);
+```
+
+A commit is one transaction on the namespace's shard. The conditional `UPDATE` is the whole conflict-detection mechanism:
+
+```sql title="Commit a new version (one transaction)"
+BEGIN;
+-- 1. Reserve the next journal position. This row lock also orders commits within the namespace.
+UPDATE namespaces SET journal_seq = journal_seq + 1 WHERE ns_id = $1 RETURNING journal_seq;
+
+-- 2. Apply the change only if nobody committed since the client's base revision.
+UPDATE files
+   SET rev = rev + 1, blocklist = $4, size = $5
+ WHERE ns_id = $1 AND file_id = $2 AND rev = $3        -- $3 = base_rev
+RETURNING rev;
+-- 0 rows: ROLLBACK and answer 409 Conflict with the current revision.
+
+-- 3. Record history and the journal entry.
+INSERT INTO file_versions (ns_id, file_id, rev, blocklist, size, device_id, committed_at)
+VALUES ($1, $2, $3 + 1, $4, $5, $6, now());
+INSERT INTO journal (ns_id, seq, file_id, rev, op) VALUES ($1, $7, $2, $3 + 1, 'upsert');   -- $7 from step 1
+COMMIT;
+```
+
+Serializing commits per namespace sounds limiting, but one namespace sees a handful of commits a second at most, while the fleet spreads 35,000 a second over thousands of namespaces. In exchange, the journal has no gaps and a single total order, so "give me everything after seq 90412" is exact.
+
+## 5. Architecture
+
+```arch title="Bytes and metadata take different paths"
+direction down
+dev: Devices × N [mobile] (desktop, phone, web)
+api: Metadata API × N [server] (stateless)
+blk: Block store [storage] (content-addressed)
+notif: Notification servers [chat] (long polls)
+meta: Metadata DB [db] (sharded by namespace)
+dev -> api: check, commit {main}
+dev -> blk: missing blocks {main}
+dev -> notif: wait for changes
+api -> meta {main}
+api ~> notif: namespace changed
+```
+
+Clients talk to the **metadata API** for checks, commits and change lists, and move bytes straight to and from the **block store**, so the metadata tier never carries file contents. Each client also keeps a long poll open to a **notification server**, subscribed to the namespaces it can see. After a commit, the API publishes "namespace N changed"; the notification servers wake the subscribed clients, which then call `/changes` with their cursor. Press Play for an edit that syncs, and for a conflict:
+
+<Viz kind="flow" spec={{"nodes":[["d1","Laptop client",70,120,"client"],["d2","Phone client",70,300,"client"],["meta","Metadata service",330,190],["mdb","Metadata DB",560,70,"db"],["blk","Block storage (S3)",560,300,"db"],["notif","Notification service",330,330,"lb"]],"scenarios":[{"name":"Edit and sync","steps":[["d1","meta","which of these block hashes do you have?","The client splits the edited file into blocks and hashes them."],["meta","d1","missing: 2 of 300","Only changed blocks need uploading (delta sync); identical blocks across users are stored once."],["d1","blk","upload 2 blocks","Directly to storage via pre-signed URLs."],["d1","meta","commit v8 (base v7)","Commit the new block list, conditional on the base version."],["meta","mdb","write version","","ok"],["meta","notif","file changed","","async"],["notif","d2","changes since cursor","Other devices learn of the change and download only the new blocks.","ok"]]},{"name":"Conflict","steps":[["d1","meta","commit v8 (base v7)","Both devices edited version 7 while offline."],["meta","d1","ok","","ok"],["d2","meta","commit v8 (base v7)","The phone’s commit is based on an old version."],["meta","d2","conflict","Conditional write fails.","err"],["d2","meta","save as \"file (conflicted copy)\"","Keep both versions rather than silently overwriting.","ok"]]}]}} />
+
+### One edit, end to end
+
+```sequence title="Laptop edits a file; the phone catches up"
+L: Laptop [browser]
+S: Sync API [server]
+B: Block store [storage]
+P: Phone [mobile]
+P -> S: GET /changes (long poll)
+L -> S: check 300 hashes
+S --> L: missing: 2
+L -> B: PUT 2 blocks
+L -> S: commit, base_rev 7
+S --> L: 200, rev 8 {ok}
+S --> P: changes: rev 8 {ok}
+P -> B: GET 2 new blocks
+```
+
+The phone downloads only the two blocks it lacks, then rebuilds the file locally from blocks it already had plus the new ones, and writes it atomically (to a temporary file, then rename) so a half-written file is never visible.
+
+## 6. Deep dives
+
+### Blocks: fixed size or content-defined
+
+Dropbox has described splitting every file into 4 MB blocks hashed with SHA-256, with the file's content identified by that list of hashes. Fixed-size blocks are simple and handle in-place changes well: overwrite a few bytes and only the block containing them changes. But **insert** bytes near the start of a file and every later block boundary shifts, so every later block has a new hash.
+
+**Content-defined chunking** (CDC) fixes this by choosing boundaries from the content itself: a rolling hash runs over the bytes and a boundary is cut wherever the hash matches a pattern. An insertion changes the hash only near the edit, so boundaries elsewhere land on the same bytes as before and the chunks after the edit keep their hashes. The LBFS file system used it in 2001 with Rabin fingerprints; FastCDC (2016) uses a cheaper "gear" hash, as below. The demo chunks 1 MiB of data, then inserts 10 bytes at offset 1,000 and counts what must be uploaded.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="chunker.js"
+import { createHash } from 'node:crypto';
+
+// 256 fixed pseudo-random 32-bit values, one per byte value (every client must use the same table).
+const GEAR = new Uint32Array(256);
+for (let i = 0, x = 42; i < 256; i++) { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; GEAR[i] = x; }
+
+const MIN = 2048, MAX = 65536;
+const MASK = 0xfff80000;                       // top 13 bits zero ⇒ a cut, on average every 8 KiB past MIN
+
+// Content-defined chunking: cut where the rolling hash of the last ~32 bytes matches the mask.
+export function chunks(data) {
+  const out = [];
+  let start = 0, h = 0;
+  for (let i = 0; i < data.length; i++) {
+    h = ((h << 1) + GEAR[data[i]]) >>> 0;         // gear hash: each byte's influence shifts out after 32 steps
+    const len = i - start + 1;
+    if ((len >= MIN && (h & MASK) === 0) || len === MAX) {
+      out.push(data.subarray(start, i + 1)); start = i + 1; h = 0;
+    }
+  }
+  if (start < data.length) out.push(data.subarray(start));
+  return out;
+}
+
+export const fixed = (data, size) =>
+  Array.from({ length: Math.ceil(data.length / size) }, (_, i) => data.subarray(i * size, (i + 1) * size));
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+// Bytes a client must upload for `after` when the server already has every block of `before`.
+export function upload(before, after, split) {
+  const have = new Set(split(before).map(sha256));
+  return split(after).filter((c) => !have.has(sha256(c))).reduce((n, c) => n + c.length, 0);
+}
+
+// 1 MiB of pseudo-random bytes, then the same file with 10 bytes inserted at offset 1,000.
+const file = new Uint8Array(1 << 20);
+for (let i = 0, x = 7; i < file.length; i++) { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; file[i] = x >>> 24; }
+const edited = new Uint8Array(file.length + 10);
+edited.set(file.subarray(0, 1000));
+edited.set(new TextEncoder().encode('0123456789'), 1000);
+edited.set(file.subarray(1000), 1010);
+
+chunks(file).length;                                   // 100 chunks, 10,486 bytes on average
+upload(file, edited, chunks);                          // 5,330 bytes: one new chunk
+upload(file, edited, (d) => fixed(d, 8192));           // 1,048,586 bytes: every block shifted
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="chunker.py"
+import hashlib
+
+# 256 fixed pseudo-random 32-bit values, one per byte value (every client must use the same table).
+GEAR, x = [], 42
+for _ in range(256):
+    x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+    GEAR.append(x)
+
+MIN, MAX = 2048, 65536
+MASK = 0xFFF80000                 # top 13 bits zero => a cut, on average every 8 KiB past MIN
+
+def chunks(data: bytes) -> list:
+    """Content-defined chunking: cut where the rolling hash of the last ~32 bytes matches the mask."""
+    out, start, h = [], 0, 0
+    for i, b in enumerate(data):
+        h = ((h << 1) + GEAR[b]) & 0xFFFFFFFF      # gear hash: each byte's influence shifts out after 32 steps
+        length = i - start + 1
+        if (length >= MIN and h & MASK == 0) or length == MAX:
+            out.append(data[start:i + 1])
+            start, h = i + 1, 0
+    if start < len(data):
+        out.append(data[start:])
+    return out
+
+def fixed(data: bytes, size: int) -> list:
+    return [data[i:i + size] for i in range(0, len(data), size)]
+
+def upload(before: bytes, after: bytes, split) -> int:
+    """Bytes a client must upload for `after` when the server already has every block of `before`."""
+    have = {hashlib.sha256(c).digest() for c in split(before)}
+    return sum(len(c) for c in split(after) if hashlib.sha256(c).digest() not in have)
+
+buf, x = bytearray(1 << 20), 7
+for i in range(len(buf)):
+    x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+    buf[i] = x >> 24
+file = bytes(buf)
+edited = file[:1000] + b"0123456789" + file[1000:]
+
+len(chunks(file))                                  # 100
+upload(file, edited, chunks)                       # 5330
+upload(file, edited, lambda d: fixed(d, 8192))     # 1048586  (same results as the Node.js tab)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="chunker.go"
+package chunker
+
+import "crypto/sha256"
+
+const (
+	minSize = 2048
+	maxSize = 65536
+	mask    = 0xFFF80000 // top 13 bits zero => a cut, on average every 8 KiB past minSize
+)
+
+// gear: 256 fixed pseudo-random 32-bit values (every client must use the same table).
+var gear = func() (t [256]uint32) {
+	x := uint32(42)
+	for i := range t {
+		x = x*1664525 + 1013904223 // uint32 arithmetic wraps, like the other tabs
+		t[i] = x
+	}
+	return
+}()
+
+// Chunks cuts data where the rolling gear hash of the last ~32 bytes matches the mask.
+func Chunks(data []byte) [][]byte {
+	var out [][]byte
+	start, h := 0, uint32(0)
+	for i, b := range data {
+		h = h<<1 + gear[b]
+		n := i - start + 1
+		if (n >= minSize && h&mask == 0) || n == maxSize {
+			out = append(out, data[start:i+1])
+			start, h = i+1, 0
+		}
+	}
+	if start < len(data) {
+		out = append(out, data[start:])
+	}
+	return out
+}
+
+// Upload returns the bytes a client must send for after, when the server has every chunk of before.
+func Upload(before, after []byte, split func([]byte) [][]byte) int {
+	have := map[[32]byte]bool{}
+	for _, c := range split(before) {
+		have[sha256.Sum256(c)] = true
+	}
+	n := 0
+	for _, c := range split(after) {
+		if !have[sha256.Sum256(c)] {
+			n += len(c)
+		}
+	}
+	return n
+}
+```
+
+</Tab>
+</Tabs>
+
+The same demo, measured both ways, also shows the trade-off in the other direction. Overwriting 10 bytes in place at offset 500,000 costs fixed 8 KiB blocks one block (8,192 bytes), while CDC re-uploads the one chunk containing the change, which here happens to be the file's largest (41,803 bytes):
+
+```chart bar scale=log unit="bytes to upload" title="Measured with the code above on 1 MiB of data"
+Insert 10 B, fixed 8 KiB: 1048586 {err}
+Insert 10 B, CDC: 5330 {ok}
+Overwrite 10 B, fixed 8 KiB: 8192 {ok}
+Overwrite 10 B, CDC: 41803
+```
+
+<Compare left="Fixed-size blocks" right="Content-defined chunks">
+<div>
+
+- Trivial to compute; block N starts at N × size.
+- In-place edits (databases, disk images, appended logs) change exactly the touched blocks.
+- An insertion shifts every later block: everything after it is re-uploaded.
+
+</div>
+<div>
+
+- Boundaries follow content, so insertions and deletions disturb only nearby chunks.
+- Variable sizes: needs minimum and maximum sizes to avoid tiny or huge chunks.
+- Costs a rolling hash over every byte (cheap with gear hashing, but not free on phones).
+
+</div>
+</Compare>
+
+Real systems choose sizes in the megabytes, not kilobytes: smaller chunks find more duplicates, but every chunk costs a metadata entry, a hash check and a storage object. rsync solves a related problem differently: the receiver sends checksums of its fixed blocks, and the sender searches for them at every byte offset with a rolling checksum, which needs both versions in the conversation.
+
+### Conflicts and conflicted copies
+
+Two devices that both started from revision 7 both try to commit revision 8. The conditional update lets exactly one win. The loser does not overwrite and does not merge (the service cannot merge arbitrary binary files); it saves its version next to the original as "report (Alice's conflicted copy).docx" and commits that as a new file. Nothing is lost, and a human decides.
+
+The client also has to know **which side changed**. Dropbox's rewritten sync engine, Nucleus, keeps three trees for this, as its engineers have described: the **remote tree** (the latest server state), the **local tree** (the last observed state on disk) and the **synced tree**, the last state both agreed on. The synced tree acts as a merge base, like in version control: if local differs from synced but remote does not, the user edited locally and the client uploads; if remote changed and local did not, it downloads; if both changed, it is a conflict.
+
+### Moves, renames and stable IDs
+
+If a file's identity were its path, renaming a folder of 10,000 files would look like 10,000 deletions and 10,000 creations, and a rename on one device racing an edit on another would lose the edit. Giving every file and folder a **stable ID**, as the schema does, makes a rename one metadata update and lets an edit follow the file to its new location. Dropbox has written that Nucleus gives files and folders globally unique identifiers and supports atomic moves regardless of subtree size.
+
+### Change journal, cursors and notifications
+
+A client's cursor is, per namespace it can see, the last journal `seq` it has applied. `/changes` returns entries after the cursor, in order, plus a new cursor. If a client has been away so long that the journal was trimmed, the server answers `410` and the client rescans the namespace, comparing blocklists with its local state.
+
+The notification servers carry no data, only "namespace N has something new". That keeps them simple and stateless enough to hold 100,000 idle connections each, and it means a lost notification is harmless: the next long poll or periodic check finds the change through the cursor anyway. Shared folders fan out naturally: a commit in a shared namespace wakes every member's devices.
+
+### Deduplication and its privacy trap
+
+Content addressing gives deduplication for free: the same block uploaded by two people is stored once. Deduplicating **across users at upload time** is risky, though. If the server answers "already have it, no need to upload" for blocks owned by someone else, then anyone who learns a file's hashes can claim the file and download it, and anyone can test whether a particular file exists in the service by trying to upload it and watching what happens. The research literature calls the defence **proof of ownership**. The simpler common approach is to make the upload-time check per user or per namespace and, if deduplicating more broadly, do it invisibly on the server after the bytes have arrived.
+
+### Big files and history
+
+Large files upload block by block in parallel, and an interrupted upload resumes from the first missing block. Dropbox's "streaming sync" goes further, letting other devices start downloading blocks of a file before the upload has been committed. Version history is just old rows in `file_versions` pointing at blocks that still exist. Blocks are garbage-collected only when no version references them, and only after the retention period for deleted files has passed.
+
+## 7. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Two devices edit the same revision | One commit fails with `409` | Conflicted copy; nobody's edit is lost |
+| Upload interrupted | Some blocks uploaded, no commit | Blocks are idempotent by hash; resume; unreferenced blocks are collected later |
+| Commit references a missing block | File would be unreadable | Server checks all blocks exist before committing (`412`) |
+| Notification lost | Device does not wake | Periodic poll with the cursor finds the change |
+| Device offline longer than journal retention | Cursor unusable (`410`) | Full rescan and blocklist comparison |
+| Rename racing an edit | Edit could be lost with path-based identity | Stable file IDs |
+| Bug deletes files on a client | Deletion syncs everywhere | Version history and recoverable deletes; rate-limit mass deletes |
+| Hot shared folder | One namespace shard busy | Commits per namespace are small; split very large shared spaces |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate bytes from metadata early. Bytes become immutable, content-addressed blocks that any device uploads or downloads directly; metadata is a strongly consistent, per-namespace journal of blocklist commits. Show the three-step upload (check, upload missing, commit with a base revision) and how a stale base revision becomes a `409` and a conflicted copy. Discuss fixed versus content-defined chunking with the insertion example, cursors with long-poll notifications that carry no data, shared folders as namespaces, stable IDs for moves, and the privacy problem with cross-user deduplication. Interviewers listen for "never lose an edit" being enforced by a specific mechanism, not by hope.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A user inserts one paragraph near the beginning of a large file. With fixed 4 MB blocks, roughly how much is uploaded?" options={["Just the paragraph", "One 4 MB block", "Every block from the insertion point to the end of the file", "The file's metadata only"]} answer={2}>
+
+Inserting bytes shifts every later block boundary, so every later block's content and hash change. Content-defined chunking avoids this because boundaries move with the content: only the chunk or two around the insertion change.
+
+</MCQ>
+
+<MCQ q="Two offline devices edit revision 7 of a file. Both reconnect and commit with base_rev = 7. What should happen?" options={["The later commit overwrites the earlier one", "The server merges the two files byte by byte", "The first commit wins; the second gets 409 and is saved as a conflicted copy", "Both commits are rejected"]} answer={2}>
+
+The conditional update succeeds only while the file is still at revision 7, so exactly one commit wins. The other device keeps its version as a separate conflicted copy, so no edit is lost and a person decides how to reconcile them.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why upload blocks directly to block storage instead of through the metadata API?">
+
+File contents are large and need no coordination; metadata is small and needs strong consistency. Keeping bytes off the metadata tier lets each scale independently, and pre-signed URLs let storage absorb petabytes of traffic.
+
+</Question>
+
+<Question q="What does a client's cursor represent, and what happens if it is too old?">
+
+The last journal sequence number it has applied in each namespace. `/changes` returns entries after it. If the journal has been trimmed past the cursor, the server answers 410 and the client rescans and compares blocklists.
+
+</Question>
+
+<Question q="Why do notifications carry no file data?">
+
+So they can be lost, duplicated or delayed without harm: the cursor-based `/changes` call is the source of truth. That keeps notification servers simple enough to hold a hundred thousand idle connections each.
+
+</Question>
+
+<Question q="What is the risk of telling a client a block is already stored when another user uploaded it?">
+
+Knowing a hash becomes as good as having the file, and anyone can test whether a file exists in the service. Make the upload check per user or namespace, deduplicate invisibly on the server, or require proof of ownership.
+
+</Question>
+
+<Question q="Why give files stable IDs instead of using paths as identity?">
+
+A rename becomes one metadata update instead of a delete plus a create for every file under it, and an edit made on another device follows the file to its new path instead of being lost.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Bytes are immutable, content-addressed blocks; a file version is an ordered blocklist.
+- Upload is check, send missing blocks, commit with a base revision.
+- A conditional update on the revision detects conflicts; the loser becomes a conflicted copy.
+- Fixed blocks suit in-place edits; content-defined chunking survives insertions.
+- A per-namespace journal with cursors is the source of truth; notifications only say "look".
+- Shared folders are namespaces; files have stable IDs; cross-user deduplication leaks information.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Dropbox: streaming file synchronization](https://dropbox.tech/infrastructure/streaming-file-synchronization): namespaces, 4 MB blocks, blocklists and the server file journal.
+- [Dropbox: rewriting the heart of our sync engine](https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine): why Nucleus was built, stable identifiers and atomic moves.
+- [Dropbox: testing sync at Dropbox](https://dropbox.tech/infrastructure/-testing-our-new-sync-engine): the remote, local and synced trees.
+- [A low-bandwidth network file system (LBFS, SOSP 2001)](https://pdos.csail.mit.edu/papers/lbfs:sosp01/lbfs.pdf): content-defined chunking with Rabin fingerprints.
+- [FastCDC (USENIX ATC 2016)](https://www.usenix.org/conference/atc16/technical-sessions/presentation/xia): gear-hash chunking, fast enough for clients.
+- [The rsync algorithm](https://rsync.samba.org/tech_report/): rolling checksums for delta transfer.
+- [Proofs of ownership in remote storage systems](https://eprint.iacr.org/2011/207): the deduplication attack and defences.
+
+</Reading>

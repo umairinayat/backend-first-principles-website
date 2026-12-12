@@ -1,0 +1,1270 @@
+---
+title: "Understanding HTTP"
+subtitle: "for Backend Engineers"
+kind: chapter
+number: 5
+module: request-lifecycle
+summary: "In which we take HTTP apart piece by piece: what happens on the wire before the first byte, its two big ideas, messages, headers, methods and idempotency, CORS done right, status codes, caching, content negotiation, compression, connections, large files, and the TLS layer underneath, with working server code in Node.js, Python and Go."
+epigraph:
+  quote: "HTTP methods express the intent of a request. Headers are the remote control."
+  cite: "from this chapter"
+legacyId: 5
+---
+
+<Outcomes>
+
+- Trace one request from a URL to a rendered response, and say where the milliseconds go.
+- Read a raw HTTP message line by line, and produce one with `curl -v`.
+- Pick the right method, and explain idempotency well enough to design safe retries.
+- Explain CORS precisely: what it protects, when the browser preflights, and how to configure a server for it.
+- Choose status codes on purpose, and cache responses with `Cache-Control` and ETags.
+- Handle large uploads and downloads with multipart bodies, chunked responses and range requests.
+
+</Outcomes>
+
+## Only What Matters
+
+The backend is huge. If we tried to discuss every component that could be part of it, we would be stuck here for years. So here is my rule: we will discuss the topics used in the **majority of codebases**, let’s say **90%** of them. With that in mind, let’s talk about the **HTTP protocol**: the medium through which **browsers, mobile apps and other servers talk to our servers**, to send data or to receive it.
+
+There are other protocols that clients and servers use to communicate: gRPC, WebSockets, raw TCP, message queues. But HTTP is the one you will meet in almost every codebase, and most of the others borrow its ideas, so that is where we will focus.
+
+## One Request, Start to Finish
+
+Before we take HTTP apart, let’s watch it work end to end. You type `https://api.example.com/orders` (or your frontend calls `fetch` with it). Four things happen, in order, before you see a single byte of JSON.
+
+```sequence title="What happens when a client fetches https://api.example.com/orders"
+B: Browser [browser]
+D: DNS resolver [dns]
+S: api.example.com [server] (port 443)
+B -> D: Where is api.example.com?
+D --> B: 203.0.113.10 {ok}
+== TCP: open a reliable connection ==
+bracket 1 RTT
+B -> S: SYN
+S --> B: SYN-ACK
+endbracket
+B -> S: ACK
+== TLS 1.3: agree on keys, check the certificate ==
+bracket 1 RTT
+B => S: ClientHello + key share
+S --> B: ServerHello, Certificate, Finished
+endbracket
+== HTTP: finally, the request ==
+bracket 1 RTT
+B => S: Finished + GET /orders
+    Host: api.example.com
+    Accept: application/json
+S --> B: 200 OK {ok}
+    Content-Type: application/json
+    Content-Length: 1832
+endbracket
+```
+
+1. **DNS** turns the name into an IP address. Usually this is answered from a cache in a few milliseconds.
+2. **TCP** opens a connection with a three-way handshake. That costs one **round trip** (RTT): the time for a packet to reach the server and for the answer to come back.
+3. **TLS** agrees on encryption keys and proves the server really is `api.example.com`. TLS 1.3 needs one more round trip.
+4. Only now does the **HTTP request** go out, and the response come back: a third round trip, plus however long your code takes.
+
+Round trips are the unit of cost on a network, and they are set by physics: light in fibre covers about 200 km per millisecond, so a client in Europe talking to a server in Virginia pays roughly 80 ms per round trip, no matter how fast your code is.
+
+```timeline title="Where the time goes on a cold connection with an 80 ms round trip" unit="ms"
+DNS lookup | 0-20 dns "20 ms"
+TCP handshake | 20-100 tcp "1 RTT"
+TLS 1.3 handshake | 100-180 tls "1 RTT"
+Request and server work | 180-300 wait "1 RTT + 40 ms in your code"
+Download | 300-330 recv "30 ms"
+mark 180 "first HTTP byte leaves" {info}
+```
+
+Look at that waterfall: of 330 ms, your code ran for 40. **More than half the time went to opening the connection.** On a connection that is already open, the next request costs only the last two rows, about 150 ms. That single observation explains half the history of HTTP, as you will see in a moment.
+
+<Callout kind="try" title="Try it yourself">
+
+`curl` can print this exact breakdown for any URL. Run it a few times against an API you use:
+
+```sh
+curl -s -o /dev/null -w 'dns %{time_namelookup}s  tcp %{time_connect}s  tls %{time_appconnect}s  first byte %{time_starttransfer}s  total %{time_total}s\n' https://api.github.com/
+```
+
+Each number is the time *since the start*, so the TLS cost is `tls` minus `tcp`.
+
+</Callout>
+
+## The Two Big Ideas
+
+Two ideas sit at the heart of HTTP.
+
+### Idea one: statelessness
+
+**Statelessness** means HTTP has **no memory of past interactions**. Each request carries **all the information** the server needs to process it (the **method**, the **URL**, the **headers** and the **body**, which we will see in a moment), and once the server responds, it **forgets** the request. If the client makes another request, the server treats it as a **new, unrelated event**.
+
+It also means requests must be **self-contained**. Since the server remembers nothing, every request must include everything needed for that interaction, such as an **authentication token** or a **session cookie**. To access a user profile, the client sends its **credentials** with **every** request, so the server knows who is asking.
+
+What do we gain from this? Two things:
+
+- **Simplicity.** The server does not need to store conversation state between requests, which would otherwise cost memory and complexity.
+- **Scalability.** Because no request depends on the one before it, **any server can answer any request**. You can put ten identical servers behind a load balancer, add more on a busy day, and lose one to a crash without losing anyone’s session.
+
+```arch title="Stateless requests let any server answer"
+direction down
+c: Client [browser] (sends its token every time)
+lb: Load balancer [lb]
+group pool "Identical, stateless servers" [server] {
+  s1: Server 1 [server]
+  s2: Server 2 [server]
+  s3: Server 3 [server]
+}
+db: Postgres [db] (users, orders)
+c => lb: GET /me + token
+lb -> s1, s2, s3
+s1, s2, s3 -> db
+```
+
+Of course, real applications need continuity, for **logins** or **shopping carts**. So we build **state on top of HTTP** with **cookies**, **sessions** or **tokens**, and we keep that state somewhere shared, such as a database or Redis, never in one server’s memory. We will build exactly that in the authentication chapter.
+
+### Idea two: the client–server model
+
+In every HTTP exchange there is a **client** and a **server**. The client, a **web browser**, a **mobile app**, or **another backend**, **initiates** the communication by sending a request. It is responsible for providing everything the server needs: the **URL** of the resource, the **headers**, and the **body**.
+
+The server **hosts resources** (web pages, API endpoints, files) and **waits** for incoming requests. When one arrives, it **processes** it and sends back a **response**: an HTML page, JSON, an image, an error.
+
+Remember this rule: **in HTTP, communication is always initiated by the client.** The server only ever responds. When you need the server to speak first, such as for a chat message or a live price, you reach for something built on top of HTTP: polling, server-sent events or WebSockets.
+
+## HTTP, HTTPS and the Connection Underneath
+
+Throughout this chapter you can treat **HTTP and HTTPS as interchangeable**. HTTPS is HTTP sent through an encrypted **TLS** tunnel; the messages, methods and headers are identical. We will look at TLS itself at the end.
+
+Before a client can send a request, the client and server need a **connection** to send it over. HTTP does **not** strictly require that connection to be TCP. It requires a **reliable** transport: one that does not silently lose, reorder or corrupt messages. Of the two classic internet transports, **TCP** is reliable and **UDP** is not, so HTTP/1.1 and HTTP/2 run on TCP. HTTP/3 runs on **QUIC**, which builds its own reliability on top of UDP.
+
+## Going deeper: The Layers of the Network
+
+When people talk about sending data over a network, they often refer to the **OSI model**, a stack of layers, each built on the one below. As backend engineers we mostly work at the top, **layer 7, the application layer**, where HTTP lives. The **TCP handshake** and **IP routing** live lower down. They are good to know, and they explain the round trips you just saw, but if we explore them fully it becomes a rabbit hole. So we will stay at layer 7, with a glance beneath it.
+
+```stack title="Where HTTP lives" flow="Sending|Receiving"
+L7 | Application | HTTP, DNS, SMTP: where backend engineers work {accent}
+L6–5 | Presentation, session | encoding, encryption (TLS is often drawn here)
+L4 | Transport | TCP: reliable and ordered · UDP: fast, no guarantees
+L3 | Network | IP addresses, routing between networks
+L2–1 | Link, physical | Ethernet, Wi-Fi, fibre, radio
+```
+
+When your server writes a response, it travels **down** this stack on your machine, across the wire as electrical or optical signals, and back **up** the stack on the client. Each layer only talks to the layer directly above and below it, which is why you can swap Wi-Fi for fibre without touching your HTTP code.
+
+## How HTTP Grew Up
+
+Each version of HTTP is an answer to the waterfall above: how do we stop paying for connections?
+
+- **HTTP/1.0** (1996): **every request opened a new connection** and closed it afterwards. A page with 30 images paid for 30 TCP handshakes.
+- **HTTP/1.1** (1997, still everywhere): **persistent connections** by default, so many requests can reuse one TCP connection, one after another. It also added the mandatory `Host` header (so one IP address can serve many sites), **chunked transfer encoding**, and much better **caching**. Browsers work around its one-at-a-time limit by opening **up to six connections per host**.
+- **HTTP/2** (2015): **multiplexing**. Many requests and responses travel **at the same time over one connection**, cut into small binary **frames**, with **header compression (HPACK)**. It also introduced *server push*, which turned out to be hard to use well; browsers have since removed it.
+- **HTTP/3** (2022): the same ideas over **QUIC** instead of TCP. QUIC runs over UDP, builds TLS 1.3 into its own handshake (one round trip instead of two), and keeps each stream independent.
+
+```timeline title="Fetching three files over each version (80 ms round trip, no TLS for clarity)" unit="ms"
+HTTP/1.0 (new connection each time) | 0-80 tcp "connect", 80-160 wait "a.css", 160-240 tcp "connect", 240-320 wait "b.js", 320-400 tcp "connect", 400-480 wait "c.png"
+HTTP/1.1 (one connection, in turn) | 0-80 tcp "connect", 80-160 wait "a.css", 160-240 wait "b.js", 240-320 wait "c.png"
+HTTP/2 (one connection, together) | 0-80 tcp "connect", 80-165 wait "all three"
+```
+
+Why did we need HTTP/3 if HTTP/2 already multiplexes? Because of **head-of-line blocking** one layer down. HTTP/2 streams are independent, but they all ride on **one TCP byte stream**, and TCP delivers bytes strictly in order. If a single packet is lost, TCP holds back *everything* behind it until the retransmission arrives, so one lost packet stalls every stream. QUIC tracks each stream separately: a lost packet stalls only the stream it belongs to. On a lossy mobile network that difference is very visible.
+
+<Compare left="HTTP/1.1 and HTTP/2" right="HTTP/3">
+<div>
+
+```stack title="HTTP/1.1 and HTTP/2 stack"
+HTTP | text or binary frames {accent}
+TLS | its own handshake
+TCP | one ordered stream {warn}
+IP | routing
+```
+
+</div>
+<div>
+
+```stack title="HTTP/3 stack"
+HTTP/3 | binary frames {accent}
+QUIC | streams + TLS 1.3 {ok}
+UDP | datagrams
+IP | routing
+```
+
+</div>
+</Compare>
+
+The good news: **your application code does not change between versions.** Your framework hands you a method, a path, headers and a body whichever version the client spoke. In practice a load balancer or CDN usually speaks HTTP/2 or HTTP/3 to the internet and plain HTTP/1.1 to your servers. All you need to remember for now is that **clients and servers establish a connection, and messages are sent and received over it**.
+
+## The Anatomy of an HTTP Message
+
+Now let’s look at the messages themselves. A **request** is what the client sends; a **response** is what comes back. HTTP/1.1 messages are plain text, so you can read them exactly as they cross the wire. Here is a client creating a note:
+
+```wire http label="POST https://api.example.com/api/v1/notes" dir="client → server" title="An HTTP/1.1 request, line by line"
+POST /api/v1/notes HTTP/1.1  # Request line: method, target, protocol version
+Host: api.example.com  # Which site: the only header HTTP/1.1 requires
+User-Agent: Mozilla/5.0 … Firefox/133.0  # What kind of client is calling
+Accept: application/json  # Formats the client can read
+Authorization: Bearer eyJhbGciOiJIUzI1NiJ9…  # Who is asking
+Content-Type: application/json  # How to read the body
+Content-Length: 49  # ^
+  # An empty line ends the headers
+{"title":"Groceries","body":"Milk, eggs, coffee"}  # The body: exactly 49 bytes
+```
+
+The first line is the **request line**: the **method** (`POST`), the **target** (`/api/v1/notes`) and the **protocol version** (`HTTP/1.1`). Every line after it, up to an **empty line**, is a **header**. The empty line is not decoration: it is how the server knows the headers are over and the **body** begins. And `Content-Length` tells it exactly how many bytes of body to read, so it knows where this message ends and the next one on the same connection starts.
+
+The response mirrors this shape:
+
+```wire http label="Response" dir="server → client" title="The response to that request"
+HTTP/1.1 201 Created  # Status line: version, status code, reason phrase
+Date: Sat, 12 Dec 2026 09:41:07 GMT  # When the response was generated
+Content-Type: application/json; charset=utf-8  # How to read the body
+Content-Length: 93  # ^
+Location: /api/v1/notes/318  # Where the new resource now lives
+Cache-Control: no-store  # Do not keep a copy of this
+  # The same empty line
+{"id":318,"title":"Groceries","body":"Milk, eggs, coffee","createdAt":"2026-12-12T09:41:07Z"}  # 93 bytes of JSON
+```
+
+It starts with the **status line**: the version, the **status code** (`201`) and a human-readable **reason phrase** (`Created`). Then headers, an empty line, and the body.
+
+Every line in HTTP/1.1 ends with **CRLF**, two bytes: carriage return and line feed (`\r\n`). In HTTP/2 and HTTP/3 the same information travels as binary frames, and the request line becomes **pseudo-headers** such as `:method`, `:path` and `:authority`, but the meaning is identical. That is why everything you learn on HTTP/1.1 carries over.
+
+## See It on the Wire with curl
+
+You don’t need special tools to read real messages. `curl -v` prints both sides of the conversation:
+
+```text title="curl -v https://httpbin.org/get  (trimmed)" frame="terminal"
+* Connected to httpbin.org (port 443)
+* ALPN: curl offers h2,http/1.1
+* SSL connection using TLSv1.2 / ECDHE-RSA-AES128-GCM-SHA256
+* Server certificate: subject: CN=httpbin.org
+* using HTTP/2
+> GET /get HTTP/2
+> Host: httpbin.org
+> User-Agent: curl/8.7.1
+> Accept: */*
+>
+< HTTP/2 200
+< date: Sat, 12 Dec 2026 09:41:07 GMT
+< content-type: application/json
+< content-length: 254
+< access-control-allow-origin: *
+<
+{
+  "args": {},
+  "headers": { "Accept": "*/*", "Host": "httpbin.org", "User-Agent": "curl/8.7.1" },
+  "url": "https://httpbin.org/get"
+}
+```
+
+Lines starting with `*` are curl telling you what it is doing (connecting, negotiating TLS and choosing HTTP/2 through **ALPN**). Lines with `>` are the request it sent, `<` the response it received. Notice that the HTTP/2 headers arrive in lowercase: HTTP/2 requires it, and header names are case-insensitive anyway. Your exact output will differ: version numbers, TLS details and dates change, but the shape never does.
+
+Three more flags you will use constantly: `-i` prints the response headers with the body, `-I` sends a `HEAD` request (headers only), and `-H 'Name: value'` adds a request header.
+
+## Headers
+
+Headers make up a major part of both requests and responses, so they deserve attention. At a high level, headers are **key–value pairs** of **metadata**: information *about* the message, rather than the message itself. Header names are **case-insensitive**: `Content-Type` and `content-type` are the same header.
+
+The next question is **why we need them**. Why not send these values in the URL, or in the body? Why a separate section just for metadata?
+
+Think about sending a **parcel**. Where do you write the recipient’s **address**, **phone number** and **postcode**? Inside the box, or on the outside? On the outside, of course, because everyone who carries the parcel needs that information to move it along. If you put it inside, every courier would have to **open the box** to read the address. HTTP is the same: proxies, load balancers, CDNs and caches all read headers to route, cache and protect your messages, **without parsing the body**. A CDN can decide whether to serve a cached copy by reading `Cache-Control` alone; a load balancer can route by `Host` alone.
+
+## The Four Kinds of Headers
+
+There are hundreds of headers. A useful way to sort the common ones is by what they describe:
+
+| Kind | Describes | Common examples |
+| --- | --- | --- |
+| **Request** | the client and what it wants | `Host`, `User-Agent`, `Authorization`, `Accept`, `Cookie`, `If-None-Match` |
+| **General** | the message as a whole, in either direction | `Date`, `Cache-Control`, `Connection` |
+| **Representation** | the body: its format, size and encoding | `Content-Type`, `Content-Length`, `Content-Encoding`, `ETag`, `Last-Modified` |
+| **Response and security** | the server’s answer and its rules | `Location`, `Set-Cookie`, `Strict-Transport-Security`, `Content-Security-Policy` |
+
+The current HTTP specification (RFC 9110) no longer uses the term "general headers", but the grouping is still a handy way to remember what each header is for.
+
+### Request headers
+
+**Request headers** tell the server about the client and its request. `User-Agent` identifies the kind of client: a browser, Postman, another server, a mobile app. `Authorization` carries credentials, such as a **bearer token**. `Accept` says which formats the client can read: JSON, HTML, XML. `Cookie` sends back cookies the server set earlier.
+
+### General headers
+
+**General headers** describe the message itself: the `Date` it was generated, **caching** directives in `Cache-Control`, and `Connection` information, meaning whether to **keep the connection open** or **close** it.
+
+### Representation headers
+
+**Representation headers** describe the body. `Content-Type` gives the media type, such as `application/json`. `Content-Length` gives the size in **bytes**. `Content-Encoding` names a compression such as `gzip` or `br`. `ETag` is an identifier for this exact version of the resource, used for **caching**. Without them, the receiver would have to guess how to read the bytes.
+
+### Security headers
+
+**Security headers** let the server tell the browser how to protect the user:
+
+- **Strict-Transport-Security (HSTS)** tells the browser to use **only HTTPS** for this site from now on, preventing **downgrade** attacks. Browsers ignore it if it arrives over plain HTTP.
+- **Content-Security-Policy (CSP)** restricts where scripts, styles and images may load from, which blunts **cross-site scripting (XSS)**. Its `frame-ancestors` directive controls who may embed your page in an iframe.
+- **X-Frame-Options** is the older way to block iframe embedding, mitigating **clickjacking**. CSP’s `frame-ancestors` supersedes it, but many sites still send both.
+- **X-Content-Type-Options: nosniff** stops the browser from **guessing** a MIME type different from the one you declared.
+- **Set-Cookie** with **HttpOnly** (JavaScript cannot read it), **Secure** (only sent over HTTPS) and **SameSite** (limits cross-site sending) is how you keep session cookies safe.
+
+We return to all of these in the security chapter.
+
+## Extensibility and the Remote Control
+
+Two ideas come out of all this. The first is **extensibility**. Headers can be **added without changing the protocol**, so HTTP has adapted to thirty years of new needs: security policies, tracing (`traceparent`), rate-limit hints (`RateLimit`), idempotency keys. You can define your own headers for your application. (The old habit of prefixing custom headers with `X-` is officially discouraged since 2012; plain descriptive names are fine.)
+
+The second idea is the **remote control**. Headers let the client steer the server’s response, and the server steer the client’s behaviour:
+
+- With **content negotiation**, the client asks for a format through `Accept`, and the server answers in it.
+- With **caching**, the server uses `Cache-Control` to say how long the client may keep a response.
+- With **authentication**, the client identifies itself through `Authorization`, which decides what it is allowed to see.
+- With **conditional requests**, `If-None-Match` turns a full download into a tiny "nothing changed" reply.
+
+We will see each of these in action in this chapter.
+
+## HTTP Methods
+
+The next part of a message is the **method**. Methods represent the **different kinds of actions** a client can ask the server to perform. Instead of every request doing the same thing, the method declares the **intent**. Keep that word in mind: **intent**. It gives each kind of action a clear, shared **meaning**, which every proxy, cache, browser and developer relies on.
+
+| Method | Intent | Request body? | Typical success |
+| --- | --- | --- | --- |
+| GET | Fetch a resource. Must **not change** anything. | No | `200 OK` |
+| HEAD | Like GET, but headers only. | No | `200 OK` |
+| POST | Create a resource, or trigger a process. | Yes | `201 Created` |
+| PUT | **Replace** a resource completely with what you send. | Yes | `200 OK` or `204 No Content` |
+| PATCH | **Modify part** of a resource. | Yes | `200 OK` |
+| DELETE | Remove a resource. | Usually no | `204 No Content` |
+| OPTIONS | Ask what the server allows (used by CORS). | No | `204 No Content` |
+
+The difference between **PUT** and **PATCH** trips people up. Say this is the stored product:
+
+```json title="Stored resource: /products/7"
+{ "id": 7, "name": "Desk lamp", "price": 49, "stock": 120 }
+```
+
+<Compare left="PUT /products/7" right="PATCH /products/7">
+<div>
+
+```json
+{ "name": "Desk lamp", "price": 45 }
+```
+
+Result: `{ "id": 7, "name": "Desk lamp", "price": 45 }`. The body **became** the resource, so `stock` is **gone**.
+
+</div>
+<div>
+
+```json
+{ "price": 45 }
+```
+
+Result: `{ "id": 7, "name": "Desk lamp", "price": 45, "stock": 120 }`. Only the fields you sent changed.
+
+</div>
+</Compare>
+
+PUT is a **complete replacement**; PATCH is a **partial update**. Developers often use PUT when they mean PATCH, and silently wipe fields the client didn’t send. My rule of thumb: **use PATCH for edits, unless you really want "replace the whole thing" semantics.** (The simple PATCH format above, where you send only the changed fields, is standardised as *JSON Merge Patch*.)
+
+## Idempotency
+
+One idea comes up constantly with HTTP methods: **idempotency**. A method is idempotent if **sending the same request many times leaves the server in the same state as sending it once**.
+
+- **GET** is idempotent. However many times you fetch something, nothing on the server changes.
+- **PUT** is idempotent. Replacing a resource with the same content twice gives the same result as doing it once.
+- **DELETE** is idempotent. The first call deletes the resource; later calls find it already gone. The **state** is the same either way.
+- **POST** is **not** idempotent. Submit "create a note" twice and you get **two** notes.
+
+Notice the definition is about the **server’s state**, not the **response**. A first `DELETE /notes/318` may return `204 No Content`, and the retry `404 Not Found`. Different responses, same state: the note is gone. That is still idempotent.
+
+Why does this matter so much? Because **networks fail in the worst possible place**: after the server did the work, but before the client got the answer. The client cannot tell "my request never arrived" from "my request worked but the reply was lost". For an idempotent method, the fix is easy: retry. For POST, a blind retry can create a second order or charge a card twice. The standard solution is an **idempotency key**: the client generates a unique ID for the operation and sends it with every attempt, and the server remembers which keys it has already processed.
+
+```sequence title="An idempotency key makes a POST safe to retry"
+C: Mobile app [mobile]
+A: Payments API [server]
+D: Database [db]
+C -> A: POST /payments
+    Idempotency-Key: 9f1c2a77-0b3e-…
+    {"amount": 4900, "currency": "eur"}
+A -> D: save payment + key
+A -x C: 201 Created: lost in transit {err}
+note over C: Timed out. Retry, same key
+C -> A: POST /payments
+    Idempotency-Key: 9f1c2a77-0b3e-… (same key)
+A -> D: look up key
+D --> A: seen: payment 5521
+A --> C: 201 Created, charged once {ok}
+```
+
+Payment providers such as Stripe work exactly like this, and you will build one in the webhooks chapter.
+
+<Callout kind="interview" title="Interview question">
+
+"Is PATCH idempotent?" Not necessarily. `{ "price": 45 }` is idempotent: apply it twice and the price is still 45. But a PATCH like `{ "op": "increment", "field": "stock", "by": 1 }` is not: apply it twice and stock goes up by two. The method doesn’t guarantee it; your design decides.
+
+</Callout>
+
+## Going deeper: Safe Methods
+
+Alongside idempotency, the HTTP specification defines **safe** methods: methods that are **read-only**. **GET**, **HEAD** and **OPTIONS** are safe. Every safe method is idempotent, but not every idempotent method is safe: PUT and DELETE are idempotent yet obviously change things.
+
+Browsers, caches and crawlers rely on this. They assume they can fetch any GET link without consequences: browsers **prefetch** links, crawlers follow every one, and caches replay them. That is why a "delete" or "unsubscribe" action must never be a plain GET link. A search-engine crawler or a link-preview bot could follow it and delete your data.
+
+| Method | Safe? | Idempotent? | Has a body? |
+| --- | --- | --- | --- |
+| GET | Yes | Yes | No |
+| HEAD | Yes | Yes | No |
+| OPTIONS | Yes | Yes | No |
+| PUT | No | Yes | Yes |
+| DELETE | No | Yes | Usually no |
+| POST | No | No | Yes |
+| PATCH | No | Not guaranteed | Yes |
+
+## Origins and the Same-Origin Policy
+
+There is one more method, **OPTIONS**, with a very interesting job in the **CORS flow**. You rarely call it yourself, but you will see it constantly in your browser’s Network tab, as **preflight requests**. To understand it, we need one definition first.
+
+An **origin** is the combination of **scheme**, **host** and **port** of a URL. Two URLs have the same origin only if all three match:
+
+| Page loaded from | Request to | Same origin? | Why |
+| --- | --- | --- | --- |
+| `https://app.example.com` | `https://app.example.com/api/notes` | Yes | Scheme, host and port all match |
+| `https://app.example.com` | `https://api.example.com/notes` | **No** | Different host (subdomains count) |
+| `https://app.example.com` | `http://app.example.com/notes` | **No** | Different scheme |
+| `http://localhost:5173` | `http://localhost:3000/notes` | **No** | Different port |
+
+By default, browsers enforce the **same-origin policy**: JavaScript on one origin **may not read responses** from another origin. Without it, any website you visit could call `fetch('https://your-bank.com/api/balance')`, and since your browser automatically attaches your bank cookies, read your balance. The same-origin policy is what stops that.
+
+But legitimate apps need cross-origin calls all the time: your frontend at `app.example.com` calling your API at `api.example.com`. **CORS** (Cross-Origin Resource Sharing) is the mechanism that lets a **server declare which other origins may read its responses**, and how.
+
+<Callout kind="warning" title="What CORS does not do">
+
+CORS is enforced **by browsers, for the user’s protection**. It is not a firewall for your server.
+
+- `curl`, Postman, mobile apps and other servers **ignore CORS completely**. Anyone can call your API from outside a browser.
+- For a **simple request**, the browser **sends it** and your server **runs it**; CORS only decides whether the page’s JavaScript may **read the response**. If your `POST /transfer` accepts a simple request, CORS will not stop it from executing.
+
+So CORS never replaces authentication, authorisation or CSRF protection. It only relaxes the same-origin policy, safely.
+
+</Callout>
+
+There are two flows for a cross-origin request: the **simple request** and the **preflighted request**.
+
+## The Simple Request
+
+Imagine our frontend lives at `app.example.com` and our API at `api.example.com`, and the frontend makes a GET request.
+
+1. The browser sends the request and **automatically adds an `Origin` header** saying which origin the page came from. JavaScript cannot fake or remove it.
+2. The server handles the request as usual. If its **CORS policy** allows that origin, it adds **`Access-Control-Allow-Origin`** to the response.
+3. The browser compares. If the header’s value is the page’s exact origin (`https://app.example.com`) or `*` (any origin), it hands the response to the JavaScript that asked for it.
+4. If the header is **missing** or names a different origin, the browser **hides the response**. Your code sees a generic network error, and the console shows a **CORS error**.
+
+```sequence title="A simple cross-origin request: the browser decides who may read the answer"
+B: Browser [browser] (app.example.com)
+A: API [server] (api.example.com)
+B -> A: GET /notes
+    Origin: https://app.example.com
+note over A: Runs the handler either way
+alt the origin is allowed
+A --> B: 200 OK {ok}
+    Access-Control-Allow-Origin: https://app.example.com
+note over B: JavaScript receives the response {ok}
+else the origin is not allowed
+A --> B: 200 OK
+    (no Access-Control-Allow-Origin)
+note over B: Blocked: JavaScript sees a network error {err}
+end
+```
+
+Look at the second branch closely: the server **returned 200**. The request reached it and ran. Only the **reading** was blocked. That is the single most misunderstood fact about CORS.
+
+A request counts as **simple** only if **all** of these hold:
+
+- The method is **GET**, **HEAD** or **POST**.
+- It sends only **CORS-safelisted headers**: `Accept`, `Accept-Language`, `Content-Language`, and `Content-Type` (plus a few rarely used ones).
+- If there is a `Content-Type`, it is one of `application/x-www-form-urlencoded`, `multipart/form-data` or `text/plain`.
+
+These are exactly the requests an HTML `<form>` could always send, long before CORS existed. Allowing them did not create any new danger.
+
+## The Preflighted Request
+
+If **any** of those conditions fails, the browser cannot just send the request: it might do something a plain form never could. So it **asks permission first**. Common triggers:
+
+1. The method is **PUT**, **PATCH** or **DELETE**.
+2. The request carries a **non-safelisted header**, such as `Authorization` or any custom header.
+3. The `Content-Type` is something else, for example **`application/json`**.
+
+Since almost every API sends JSON, **most of your frontend’s requests are preflighted**. This is the `fetch` call that triggers the flow below:
+
+```js title="app.example.com: src/api.js"
+const res = await fetch('https://api.example.com/items/9', {
+  method: 'PUT',                                     // not a simple method
+  headers: {
+    'Content-Type': 'application/json',              // not a simple content type
+    Authorization: `Bearer ${token}`,                // not a safelisted header
+  },
+  body: JSON.stringify({ name: 'Desk lamp', price: 45 }),
+});
+```
+
+Before sending it, the browser sends an **OPTIONS** request to the same URL. It carries no body, just questions: "I am `https://app.example.com`. May I send a **PUT** (`Access-Control-Request-Method`) with the headers **authorization** and **content-type** (`Access-Control-Request-Headers`)?"
+
+```sequence title="A preflighted request: permission first, then the real request"
+autonumber
+B: Browser [browser] (app.example.com)
+A: API [server] (api.example.com)
+B -> A: OPTIONS /items/9
+    Origin: https://app.example.com
+    Access-Control-Request-Method: PUT
+    Access-Control-Request-Headers: authorization, content-type
+A --> B: 204 No Content {ok}
+    Access-Control-Allow-Origin: https://app.example.com
+    Access-Control-Allow-Methods: GET, PUT, DELETE
+    Access-Control-Allow-Headers: authorization, content-type
+    Access-Control-Max-Age: 7200
+note over B: Origin, method, headers: all allowed. Remember for 2 h
+B -> A: PUT /items/9
+    Origin: https://app.example.com
+    Authorization: Bearer eyJhbGciOiJIUzI1NiJ9…
+    Content-Type: application/json
+A --> B: 200 OK {ok}
+    Access-Control-Allow-Origin: https://app.example.com
+```
+
+The server answers with a success status (usually **204 No Content**, sometimes 200) and four headers:
+
+- **Access-Control-Allow-Origin**: "Yes, I accept requests from `https://app.example.com`."
+- **Access-Control-Allow-Methods**: "On this URL, I allow GET, PUT and DELETE."
+- **Access-Control-Allow-Headers**: "I accept `authorization` and `content-type`."
+- **Access-Control-Max-Age**: "You may remember this answer for 7,200 seconds, so you don’t have to ask again." Without it, browsers re-ask after **5 seconds**. Browsers also **cap** it: Chrome at **2 hours**, Firefox at **24 hours**, so a larger value buys nothing.
+
+If any answer doesn’t match, the browser **never sends the PUT**. Unlike the simple case, a failed preflight means your handler never runs. If everything matches, the browser sends the real request, and the response still needs its own `Access-Control-Allow-Origin`.
+
+### Cookies and credentials
+
+By default, cross-origin `fetch` does **not** send cookies. To send them, the client must opt in with `credentials: 'include'`, and the server must opt in too, with stricter rules:
+
+- It must send **`Access-Control-Allow-Credentials: true`**.
+- `Access-Control-Allow-Origin` must name the **exact origin**. The wildcard `*` is refused for credentialed requests.
+- Since your response now differs depending on the `Origin`, add **`Vary: Origin`**, so a CDN or proxy never serves one origin’s response to another.
+
+## Handling CORS on the Server
+
+You almost never write CORS logic by hand; every framework has a well-tested middleware. Here is the same policy in three stacks: one allowed origin, cookies allowed, a 2-hour preflight cache.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js (Express)"
+import express from 'express';
+import cors from 'cors';
+
+const app = express();
+
+app.use(cors({
+  origin: ['https://app.example.com'],          // exact origins: '*' is refused with credentials
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: true,                            // Access-Control-Allow-Credentials: true
+  maxAge: 7200,                                 // seconds; Chrome caps preflight caching at 2 h
+}));                                            // also answers every OPTIONS preflight with 204
+app.use(express.json());
+
+app.put('/items/:id', (req, res) => {
+  res.json({ id: Number(req.params.id), ...req.body });
+});
+
+app.listen(3000);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI)"
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://app.example.com"],   # exact origins: "*" is refused with credentials
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "Authorization"],
+    allow_credentials=True,                      # Access-Control-Allow-Credentials: true
+    max_age=7200,                                # seconds; Chrome caps preflight caching at 2 h
+)                                                # also answers OPTIONS preflights itself
+
+
+@app.put("/items/{item_id}")
+async def replace_item(item_id: int, item: dict):
+    return {"id": item_id, **item}
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (net/http, Go 1.22+)"
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+var allowedOrigins = map[string]bool{"https://app.example.com": true}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Add("Vary", "Origin") // the response depends on Origin: tell caches
+		origin := r.Header.Get("Origin")
+		if allowedOrigins[origin] {
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Access-Control-Allow-Credentials", "true")
+		}
+		// A preflight is an OPTIONS request carrying Access-Control-Request-Method.
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			if allowedOrigins[origin] {
+				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
+				h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+				h.Set("Access-Control-Max-Age", "7200")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var item map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		item["id"] = r.PathValue("id")
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(item)
+	})
+	http.ListenAndServe(":3000", withCORS(mux))
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="In production">
+
+- Never reflect any incoming `Origin` back with credentials allowed: that switches the same-origin policy off for every website on the internet. Keep an explicit allow-list.
+- If your frontend and API can share one origin (for example `example.com` and `example.com/api` behind the same load balancer or CDN), you need **no CORS at all**, and you save a preflight round trip on every write.
+- A CORS error in the console often hides a different failure. If your server crashes and returns a 500 page without CORS headers, the browser reports a CORS error. Check the Network tab for the real status code first.
+
+</Callout>
+
+## Watching CORS Happen
+
+Now let’s watch it in a real demo. One rule first: we won’t look at the server’s code. It doesn’t matter what language the server is written in; I will just tell you what I change on it. The tool I am using is **Burp Suite**, an intercepting proxy that security testers use; here it simply shows every HTTP message as it passes. The frontend runs at `localhost:5173` and the API at `localhost:3000`.
+
+### The simple request
+
+I fire the simple request, and the response renders. In the request, two headers matter: **Origin**, `http://localhost:5173`, and **Host**, `localhost:3000`. The **ports differ**, so this is **cross-origin**. In the response, **Access-Control-Allow-Origin** contains `http://localhost:5173`, so the browser lets the response through.
+
+Now I change the server so it **no longer sends Access-Control-Allow-Origin**, disable the browser cache, and fire again. In Burp, the request went out and the server answered **200** with the full body. But the browser **blocked** it: the console shows a CORS error, and the page shows nothing. That is the simple flow, and proof that the server still ran the request.
+
+### The preflighted request
+
+I restore the header and fire the preflighted request. Two requests appear: first **OPTIONS**, then the original.
+
+Why was it preflighted? Look at the original request: its method is **PUT**, it carries an **Authorization** header, and its **Content-Type** is `application/json`. Any one of those would have been enough.
+
+The preflight was an **OPTIONS** request with **no body**, and the server answered **204 No Content**: **Access-Control-Allow-Origin** with the frontend’s origin, **Access-Control-Allow-Methods** listing GET, POST, PUT and DELETE, and **Access-Control-Allow-Headers** listing Content-Type and Authorization, matching exactly what the browser asked about. I set **Max-Age to 0** for this demo, so a preflight fires every time; with a real value you wouldn’t see the OPTIONS request again for a while. Since the preflight succeeded, the browser sent the real **PUT**, and the server responded with a body.
+
+## Status Codes
+
+Next, the **status code**: the `201` on the first line of the response. Status codes communicate the **result of a request in a standard way**, so the client knows what happened **without inspecting the body**. Without them, every client would have to guess: "If it worked I’d expect this shape; if it failed, that shape; if the server crashed, maybe nothing."
+
+They tell the client whether a request **succeeded**, **failed**, or **needs further action**, and they let it react precisely. A **401** means "log in again". A **400** means "fix the form and resubmit". A **503** means "wait and retry". And they are **standard**: Python, Go, Rust, JavaScript and every proxy in between speak the same language.
+
+Status codes are **three-digit numbers**, and the **first digit** tells you the family:
+
+```stack title="Read the first digit"
+1xx | Informational | wait, more is coming · 100, 101, 103 {info}
+2xx | Success | it worked · 200, 201, 204 {ok}
+3xx | Redirection | look elsewhere, or use your copy · 301, 304, 308 {muted}
+4xx | Client error | the request is wrong: don’t retry it as is · 400, 401, 404 {warn}
+5xx | Server error | we failed: a later retry may work · 500, 502, 503 {err}
+```
+
+That last distinction matters more than any single code: **4xx says "your fault, retrying the same request won’t help"; 5xx says "our fault, retrying later might".** Clients, retry libraries and load balancers make decisions on exactly that.
+
+## The Codes You Will Actually Use
+
+### 1xx: informational
+
+**100 Continue** answers a client that sent `Expect: 100-continue` before uploading a large body: "the headers look fine, go ahead". **101 Switching Protocols** is the server agreeing to change protocol, most often to **upgrade an HTTP/1.1 connection to a WebSocket**. **103 Early Hints** lets a server tell the browser which CSS and fonts to start loading while it is still building the page. You rarely send these yourself.
+
+### 2xx: success
+
+- **200 OK**: the request succeeded, and the body contains the result.
+- **201 Created**: a new resource was created, typically by a POST. Include a **`Location`** header with its URL.
+- **204 No Content**: success, with nothing to send back: a DELETE, a preflight, or an update where the client doesn’t need the result.
+
+### 3xx: redirection
+
+- **301 Moved Permanently**: the resource has a new URL for good. Rename `/user` to `/person`, and `/user` returns 301 with `Location: /person` so old clients keep working. Browsers and search engines remember it.
+- **302 Found**: a **temporary** redirect; keep using the original URL in future. Good for a short campaign page.
+- **307 Temporary Redirect** and **308 Permanent Redirect**: the same as 302 and 301, with one guarantee: the client must **repeat the same method and body**. For historical reasons, clients turn a POST into a GET when following a 301 or 302. **To redirect a POST or PUT, use 307 or 308.**
+- **304 Not Modified**: "your cached copy is still good". The response to a **conditional request**, and it never has a body. We will see it in the caching section.
+
+### 4xx: client errors
+
+As a backend engineer you will send these most, because they describe something the **client** got wrong.
+
+- **400 Bad Request**: the request is **malformed**: broken JSON, a missing required field, a string where a number belongs.
+- **401 Unauthorized**: despite the name, this means **unauthenticated**: no credentials, or invalid or **expired** ones, such as an expired JWT. Strictly, a 401 should include a `WWW-Authenticate` header saying how to authenticate.
+- **403 Forbidden**: the server knows **who** you are, and the answer is still **no**. User A trying to delete user B’s note.
+- **404 Not Found**: there is nothing at this URL. Also a deliberate choice when you don’t want to **reveal that a resource exists** to someone who may not see it: answering 403 to `/admin/users/42` confirms that user 42 exists.
+- **405 Method Not Allowed**: the URL exists but doesn’t support this method, such as a DELETE on a read-only resource. Include an `Allow` header listing the methods that work.
+- **409 Conflict**: the request conflicts with the **current state**. Folder names must be unique, and a POST tries to create one that already exists.
+- **422 Unprocessable Content**: the JSON is well-formed but **fails validation** ("email is not a valid address"). Many frameworks, FastAPI and Rails among them, use 422 for validation errors and keep 400 for requests they could not parse at all.
+- **429 Too Many Requests**: the client hit a **rate limit**. Include `Retry-After` so it knows when to try again.
+
+### 5xx: server errors
+
+- **500 Internal Server Error**: something **unexpected** broke: an unhandled exception, a bug. Return a generic message; **never leak stack traces or SQL errors** to the client, for security reasons. Log the details on your side instead.
+- **501 Not Implemented**: the server does not support the functionality needed, typically a method it does not recognise at all. Rarely used by applications.
+- **502 Bad Gateway**: a **proxy or load balancer** (Nginx, an AWS load balancer) got an **invalid response** from the server behind it, often because that server crashed or closed the connection. You rarely send it; your infrastructure does.
+- **503 Service Unavailable**: temporarily unable to serve: overloaded, or down for **maintenance**. Add `Retry-After` if you know when.
+- **504 Gateway Timeout**: like 502, but the upstream server **didn’t answer in time**. If your handler takes 70 seconds and the load balancer gives up after 60, the client gets a 504.
+
+Most 4xx decisions follow the same order of checks, so it helps to see them as one flow:
+
+```flow title="Picking the right 4xx: one common order of checks"
+in: Request arrives [gateway]
+authn: Valid credentials? [decision]
+authz: Allowed to do this? [decision]
+exists: Resource exists? [decision]
+valid: Body parses and validates? [decision]
+fits: Fits the current state? [decision]
+ok: Do the work, send 2xx {ok}
+e401: 401 Unauthorized {err}
+e403: 403 Forbidden {err}
+e404: 404 Not Found {warn}
+e400: 400 or 422 {warn}
+e409: 409 Conflict {warn}
+in -> authn {main}
+authn -> authz: yes {main}
+authz -> exists: yes {main}
+exists -> valid: yes {main}
+valid -> fits: yes {main}
+fits -> ok: yes {main}
+authn -> e401: no
+authz -> e403: no
+exists -> e404: no
+valid -> e400: no
+fits -> e409: no
+```
+
+Real APIs vary the order (many check existence before permission, or answer 404 instead of 403 to hide resources), but the questions are always these.
+
+That covers the codes you need for about **95% of use cases**. In my demo I fired one request for each: **200** OK; **201** ("resource created successfully"); **400** ("bad request: missing required data"); **401** (no token, or an expired one); **403** ("you do not have access"); **404** ("the requested resource could not be found"); **409** ("resource already exists", the duplicate folder); **500**, which just says "internal server error" without revealing details; and **503**, "service unavailable, please try again later". Each was preceded by an **OPTIONS** preflight, because the demo frontend was cross-origin.
+
+<MCQ q="A client must re-send a `POST /checkout` to a new URL for the next ten minutes, and it must stay a POST with the same body. Which status should the old URL return?" options={["301 Moved Permanently", "302 Found", "307 Temporary Redirect", "308 Permanent Redirect"]} answer={2}>
+
+It is temporary, which rules out 301 and 308, and it must keep the method and body. Clients may turn a POST into a GET when following a 302; a 307 forbids that.
+
+</MCQ>
+
+## HTTP Caching
+
+**HTTP caching** means **storing a response and reusing it** instead of asking the server again. Done well, it is the cheapest performance win there is: a response that is never requested costs zero milliseconds and zero servers. Caches live in the **browser**, in **CDNs**, and in **proxies**; all of them are steered by the same headers.
+
+Caching rests on two ideas:
+
+- **Freshness.** For a while after a response arrives, the cache may reuse it **without asking the server at all**. The server sets that period with `Cache-Control: max-age=<seconds>`.
+- **Validation.** Once the copy is **stale**, the cache doesn’t throw it away. It asks the server, cheaply, "is my copy still good?" by sending the copy’s **ETag** in `If-None-Match` (or its date in `If-Modified-Since`). If nothing changed, the server replies **304 Not Modified** with no body, and the cache reuses what it has.
+
+An **ETag** is an opaque identifier for one exact version of a resource, often a hash of the body, written in quotes: `ETag: "v7"`. A `W/` prefix (`W/"v7"`) marks a **weak** ETag: equivalent content, not necessarily byte-identical.
+
+```sequence title="Freshness first, then validation with an ETag"
+B: Browser [browser]
+C: Browser cache [cache]
+A: API [server]
+B -> A: GET /articles/42
+A --> B: 200 OK {ok}
+    Cache-Control: max-age=60
+    ETag: "v7"
+    (body: 14 KB)
+B -> C: store, fresh for 60 s
+... 30 seconds later ...
+B -> C: GET /articles/42
+C --> B: fresh copy, no request sent {ok}
+... 2 minutes later: the copy is stale ...
+B -> A: GET /articles/42
+    If-None-Match: "v7"
+A --> B: 304 Not Modified {info}
+    ETag: "v7"
+    (no body)
+note over B: Reuses the stored body, fresh for another 60 s
+... the article is edited on the server ...
+B -> A: GET /articles/42
+    If-None-Match: "v7"
+A --> B: 200 OK {ok}
+    ETag: "v8"
+    (new body: 15 KB)
+```
+
+The `Cache-Control` directives you will actually use:
+
+| Directive | Meaning |
+| --- | --- |
+| `max-age=60` | Fresh for 60 seconds; reuse it without asking. |
+| `no-cache` | You **may store** it, but must **revalidate before every use**. (The name misleads everyone.) |
+| `no-store` | **Never store** it anywhere: use for personal or sensitive data. |
+| `private` | Only the user’s browser may store it, not shared caches such as CDNs. |
+| `public` | Shared caches may store it, even for requests that carried `Authorization`. |
+| `s-maxage=300` | A separate freshness period for shared caches (CDNs) only. |
+| `immutable` | Will never change during its freshness period: no need to revalidate even on reload. Perfect for `app.3f9a1c.js`. |
+| `stale-while-revalidate=30` | After it goes stale, you may serve it for 30 more seconds while refreshing in the background. |
+
+If a request carries both `If-None-Match` and `If-Modified-Since`, the server must use the ETag and **ignore the date**: ETags are more precise.
+
+Here is the mechanism by hand, so you can see every step. (Most frameworks do this for you: Express, for example, sends a weak ETag on every `res.send` and answers matching requests with 304 automatically.)
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="routes/articles.js (Express)"
+import crypto from 'node:crypto';
+
+app.get('/articles/:id', async (req, res) => {
+  const article = await db.articles.findById(req.params.id);   // your data layer
+  if (!article) return res.sendStatus(404);
+
+  const body = JSON.stringify(article);
+  const etag = `"${crypto.createHash('sha1').update(body).digest('base64url')}"`;
+  res.set({ ETag: etag, 'Cache-Control': 'private, max-age=60' });
+
+  // A real check also handles lists of ETags and W/ prefixes; Express's req.fresh does.
+  if (req.get('If-None-Match') === etag) return res.status(304).end();
+
+  res.type('application/json').send(body);
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="routes/articles.py (FastAPI)"
+import hashlib
+import json
+
+from fastapi import HTTPException, Request, Response
+
+
+@app.get("/articles/{article_id}")
+async def get_article(article_id: int, request: Request):
+    article = await db.get_article(article_id)                  # your data layer
+    if article is None:
+        raise HTTPException(status_code=404)
+
+    body = json.dumps(article, separators=(",", ":"))
+    etag = '"' + hashlib.sha1(body.encode()).hexdigest() + '"'
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=60"}
+
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)       # no body
+
+    return Response(content=body, media_type="application/json", headers=headers)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="articles.go (net/http)"
+mux.HandleFunc("GET /articles/{id}", func(w http.ResponseWriter, r *http.Request) {
+	article, err := store.Article(r.Context(), r.PathValue("id")) // your data layer
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	body, _ := json.Marshal(article)
+	sum := sha1.Sum(body)
+	etag := `"` + hex.EncodeToString(sum[:]) + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=60")
+
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified) // no body
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(body)
+})
+```
+
+</Tab>
+</Tabs>
+
+You can test any of them from a terminal:
+
+```sh
+curl -i http://localhost:3000/articles/42                          # 200, note the ETag
+curl -i http://localhost:3000/articles/42 -H 'If-None-Match: "<etag from above>"'   # 304
+```
+
+In my demo, the response carried `Cache-Control: max-age=10`, an `ETag` of `"3141"` and a `Last-Modified` date. The next request sent `If-None-Match: "3141"` and `If-Modified-Since`, and got a **304**. Then I updated the resource; the server now held version `"2943"`. The next GET still sent `"3141"`, so the server replied **200** with the new body and the new ETag. One more GET with `"2943"`, and we were back to **304**.
+
+Notice that hashing the body, as in the code above, still makes the server **load the article and serialise it** on every request: you save bandwidth, not database work. To save the work too, derive the ETag from something cheap, such as a `version` or `updated_at` column. And in production the hard part is **invalidation**: forget to change an ETag when the data changes and clients keep a stale copy. For data that changes often in single-page apps, client-side libraries such as **TanStack Query** (React Query) give the client fine control over when to refetch, and many teams prefer that. For static assets, the winning pattern is simple: put a content hash in the file name and serve it with `max-age=31536000, immutable`.
+
+<MCQ q="A response carries `Cache-Control: no-cache`. What may the browser do?" options={["Nothing: it must never store the response", "Store it, but check with the server before each reuse", "Reuse it freely for the rest of the session", "Store it only if the server is unreachable"]} answer={1}>
+
+`no-cache` means "store, but revalidate every time". The directive that forbids storing is `no-store`.
+
+</MCQ>
+
+## Content Negotiation
+
+**Content negotiation** is how client and server **agree on the best version** of a resource. The client states its preferences in headers; the server picks the best match it can produce. There are three common kinds:
+
+- **Media type**, with `Accept`: `application/json`, `application/xml`, `text/html`.
+- **Language**, with `Accept-Language`: English, Spanish.
+- **Encoding**, with `Accept-Encoding`: `gzip`, `br`, `zstd`.
+
+Preferences can be ranked with **quality values**, `q`, from 0 to 1:
+
+```wire http label="Request" dir="client → server" title="A request that states its preferences"
+GET /api/v1/products/7 HTTP/1.1
+Host: api.example.com
+Accept: application/json, application/xml;q=0.5  # JSON preferred, XML acceptable
+Accept-Language: es-ES, es;q=0.9, en;q=0.7  # Spanish (Spain), any Spanish, then English
+Accept-Encoding: gzip, br, zstd  # Compression the client can undo
+```
+
+The server answers with what it chose, and with **`Vary`**, which names the request headers that influenced the choice:
+
+```wire http label="Response" dir="server → client" title="The response says what was chosen, and what it depended on"
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Language: es  # Chosen from Accept-Language
+Content-Encoding: br  # Chosen from Accept-Encoding
+Vary: Accept, Accept-Language, Accept-Encoding  # Caches: key this response on these headers too
+```
+
+`Vary` is easy to forget and painful to miss. Without it, a CDN could cache the Spanish response and serve it to everyone. If the server can’t produce anything acceptable, it may answer **406 Not Acceptable**, though most APIs simply fall back to their default format.
+
+In the demo, the default request asked for **English**, **JSON** and **gzip**. The request showed `Accept-Language: en`, `Accept: application/json`, and `Accept-Encoding` listing what the browser supports: **gzip, deflate, br and zstd**. The server responded with JSON in English. I switched the language to **Spanish**: only `Accept-Language` changed, and the answer came back in Spanish. Then I switched the format to **XML**, and that is exactly what came back.
+
+## Compression
+
+**HTTP compression** is encoding negotiation in practice. For this demo I replaced the JSON response with a very large one: **11,000 entries**. With compression on, the response said `Content-Encoding: gzip` and **3.8 MB** crossed the network. With compression disabled on the server, the same request transferred **26 MB**.
+
+```chart bar unit="MB" title="The same 11,000-entry JSON response"
+Uncompressed: 26 {err}
+gzip: 3.8 {ok}
+```
+
+Same data, **seven times smaller**. JSON compresses well because it repeats the same keys over and over. The browser decompresses it automatically, and your JavaScript sees the original text. A few rules of thumb:
+
+- Compress **text**: JSON, HTML, CSS, JavaScript, SVG. Don’t re-compress **JPEG, PNG, MP4 or ZIP** files: they are compressed already, and you only burn CPU.
+- **Brotli** (`br`) and **Zstandard** (`zstd`) usually beat gzip on size; all modern browsers support them.
+- Very small responses (a few hundred bytes) aren’t worth compressing.
+- In production, compression is often done by the **reverse proxy or CDN** in front of your app, so check before adding it twice.
+
+Don’t confuse `Content-Encoding` with `Transfer-Encoding`. **Content-Encoding** is a property of the **data** (this body is gzip-compressed JSON). **Transfer-Encoding** describes how bytes travel over **one connection** (this body arrives in chunks). We will meet `Transfer-Encoding` in a moment.
+
+## Persistent Connections
+
+You rarely configure this directly, but you should know it exists, because it explains a classic production bug. Opening TCP and TLS connections is **slow and expensive**, as the waterfall at the start of this chapter showed. So since **HTTP/1.1**, connections are **persistent by default**: after a response, the connection stays open for the next request.
+
+- In HTTP/1.1 you don’t need to do anything; connections are reused unless one side sends **`Connection: close`**. That header forces the old HTTP/1.0 behaviour of closing after the response.
+- **`Keep-Alive: timeout=5, max=1000`** can hint how long an idle connection stays open and how many requests it may carry.
+- In HTTP/2 and HTTP/3, connection-level headers like `Connection` and `Keep-Alive` are **not allowed**: one long-lived, multiplexed connection is simply how they work.
+
+<Callout kind="production" title="The keep-alive timeout bug">
+
+Your app server closes idle connections after its **keep-alive timeout**: in Node.js the default is **5 seconds**. A load balancer in front of it keeps its own idle connections to your servers, often for **60 seconds**. If the load balancer reuses a connection at the very moment your server closes it, the request fails and the client gets a random **502 Bad Gateway**. The fix: set your server’s keep-alive timeout **longer** than the load balancer’s idle timeout (for example 65 seconds against 60).
+
+</Callout>
+
+## Large Requests and Responses
+
+One last practical topic: how a server accepts **large requests**, such as images, videos or audio files, and how it sends **large responses**.
+
+### Sending a file: multipart
+
+To send files from a browser, we use a **`multipart/form-data`** body. The name comes from the body being made of several **parts**: each form field and each file is its own part, with its own small headers. The parts are separated by a **boundary**, a random string the client picks so that it never appears inside the data.
+
+```wire label="POST /api/v1/avatars" dir="client → server" title="A multipart/form-data upload: one body, several parts"
+POST /api/v1/avatars HTTP/1.1  # One request
+Host: api.example.com
+Content-Type: multipart/form-data; boundary=x7Kq2  # The boundary, declared up front
+Content-Length: 48213
+  # Empty line: the body starts
+--x7Kq2  # Each part begins with `--` and the boundary
+Content-Disposition: form-data; name="userId"  # A plain form field
+  # Empty line: the part's content starts
+42
+--x7Kq2  # The next part
+Content-Disposition: form-data; name="avatar"; filename="me.png"  # A file part, with a file name
+Content-Type: image/png  # ^
+  # Empty line
+‰PNG… 47,912 bytes of raw binary …  # The file's bytes, unchanged
+--x7Kq2--  # A trailing `--` closes the body
+```
+
+Notice that the file travels as **raw binary**, not base64 text: putting a file inside JSON as base64 makes it about **33% bigger**. That is the rule: **whenever you upload files, use multipart, not JSON.**
+
+On the client, build a `FormData` and pass it as the body. **Do not set `Content-Type` yourself**: the browser has to add the boundary to it, and if you set the header by hand, the boundary is missing and the server cannot split the parts.
+
+```js title="Uploading from the browser"
+const form = new FormData();
+form.append('userId', '42');
+form.append('avatar', fileInput.files[0]);    // a File from <input type="file">
+
+await fetch('/api/v1/avatars', { method: 'POST', body: form });
+// No Content-Type header: the browser sets "multipart/form-data; boundary=…" for you.
+```
+
+For really large files (videos, backups), production systems usually skip the API server entirely: the server hands out a short-lived **pre-signed URL**, and the client uploads straight to object storage. We will build that in the object storage chapters.
+
+### Sending a large response: chunks and ranges
+
+The opposite direction has three tools, for three different situations.
+
+**1. You don’t know the size up front.** A report generated row by row, an export, a log tail: you can’t send `Content-Length` before you are done. In HTTP/1.1 the server uses **chunked transfer encoding** instead. Each chunk is preceded by its size in hexadecimal, and a zero-size chunk marks the end. (HTTP/2 and HTTP/3 don’t need this: their frames already carry lengths.)
+
+```wire label="Response" dir="server → client" title="A chunked response: the body arrives in pieces"
+HTTP/1.1 200 OK
+Content-Type: text/plain; charset=utf-8
+Transfer-Encoding: chunked  # Instead of Content-Length
+  # Empty line: the body starts
+14  # Size of the next chunk in hex: 0x14 = 20 bytes
+Generating report...
+11  # 0x11 = 17 bytes, sent seconds later
+done. 1,204 rows.
+0  # A zero-size chunk: the body is complete
+```
+
+Most frameworks do this automatically when you write to a response stream instead of returning a finished body.
+
+**2. The download may be interrupted, or the client only needs part of it.** For files with a known size, the server advertises `Accept-Ranges: bytes`, and the client can ask for any **byte range**. The server answers **206 Partial Content**. This is how downloads resume after a dropped connection, and how a video player jumps to minute 40 without downloading minutes 1 to 39.
+
+```sequence title="Resuming a download with a range request"
+C: Client [browser]
+S: File server [storage]
+C -> S: GET /videos/intro.mp4
+S --> C: 200 OK {ok}
+    Accept-Ranges: bytes
+    Content-Length: 52428800
+S -x C: connection drops after 31 MB {err}
+C -> S: GET /videos/intro.mp4
+    Range: bytes=32505856-
+S --> C: 206 Partial Content {ok}
+    Content-Range: bytes 32505856-52428799/52428800
+    Content-Length: 19922944
+```
+
+**3. The data is a stream of events, not a file.** Notifications, progress updates, or tokens from an LLM arriving one by one: for these, the server sends **`Content-Type: text/event-stream`** (**server-sent events**) and keeps the connection open, writing small `data:` messages as things happen. In my demo I streamed a large text file this way, and the client appended each piece as it arrived. It works, but it is the right tool for **events**; for plain large files, chunked transfer or ranges are simpler.
+
+## SSL, TLS and HTTPS
+
+Finally, the security layer underneath. You rarely work with it directly, but you should know what it does for you.
+
+- **SSL** (Secure Sockets Layer) was the original protocol for encrypting web traffic, created at Netscape in the 1990s. Every version of it is **broken and retired**. People still say "SSL certificate" out of habit.
+- **TLS** (Transport Layer Security) is its successor. It gives every connection three guarantees: **confidentiality** (nobody in between can read it), **integrity** (nobody can change it unnoticed) and **authentication** (you are really talking to `api.example.com`). The current version is **TLS 1.3**; versions 1.0 and 1.1 were formally deprecated in 2021.
+- **HTTPS** is simply HTTP sent through a TLS connection. Same messages, encrypted.
+
+The **authentication** part is what certificates are for. The server presents a certificate saying "this key belongs to `api.example.com`", signed by a **certificate authority** that your operating system or browser already trusts. The client checks the signature chain and the name; if anything is off, you get the full-page browser warning.
+
+```sequence title="What TLS 1.3 sets up in one round trip"
+C: Client [browser]
+S: Server [server] (api.example.com)
+C -> S: ClientHello
+    versions: TLS 1.3
+    cipher suites: TLS_AES_128_GCM_SHA256, …
+    key share: the client's half of a fresh key exchange
+    server name: api.example.com
+S --> C: ServerHello + the server's key share
+    (from here on, everything is encrypted)
+    Certificate: api.example.com, signed by a trusted CA
+    CertificateVerify: proof the server owns that certificate
+    Finished
+note over C: Checks the certificate chain and the host name {info}
+C => S: Finished + GET /orders
+S => C: 200 OK {ok}
+```
+
+Because both sides send their half of the key exchange in the very first messages, TLS 1.3 needs only **one round trip** before data can flow (TLS 1.2 needed two). In practice, your load balancer or CDN usually **terminates** TLS and talks to your servers over a private network; services like Let’s Encrypt issue certificates for free and renew them automatically.
+
+That much is more than enough to work at the application level.
+
+<Ornament />
+
+## Looking Back
+
+We covered a lot. I hope you rewatch, or reread, some sections until you have internalised them. There is more to read about HTTP, TLS and TCP if you want. But to build backend systems, if you can **visualise the whole flow** of everything in this chapter, you will understand what you need to and **debug most things**, because you know what happens behind the scenes.
+
+<KeyPoints title="Remember">
+
+- A cold HTTPS request pays for **DNS, TCP and TLS** before the first byte of HTTP; **reusing connections** saves most of it.
+- HTTP is **stateless** and **client–server**: every request is self-contained, and the client always starts.
+- Messages are a **start line**, **headers**, an **empty line** and a **body**. Headers are the **parcel label**, readable by everything along the way.
+- Methods express **intent**. GET, PUT and DELETE are **idempotent**; POST needs an **idempotency key** to be safe to retry.
+- **CORS** protects users, not servers: simple requests still run, preflights ask first, and credentials need an exact origin.
+- **4xx** means "fix the request"; **5xx** means "try again later". Use 401 vs 403, 400 vs 422, 307 vs 302 on purpose.
+- **Caching** is freshness (`max-age`) plus validation (`ETag`, `304`); `no-cache` still stores, `no-store` doesn’t.
+- **Multipart** for uploads, **chunked** encoding for unknown sizes, **ranges** for resumable downloads, **TLS 1.3** underneath it all.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Round trip (RTT) | The time for a packet to reach the other side and for the reply to come back. |
+| Stateless | The server keeps no memory between requests; each request is self-contained. |
+| TCP / UDP | Transport protocols: TCP is reliable, ordered and connection-based; UDP sends independent datagrams. |
+| QUIC | A reliable, encrypted transport built on UDP; the base of HTTP/3. |
+| Multiplexing | Many requests and responses in flight at once over one connection. |
+| Head-of-line blocking | One lost or slow item holding up everything queued behind it. |
+| Header | A case-insensitive name–value pair of metadata on a request or response. |
+| Idempotent | Repeating the request leaves the server in the same state as doing it once. |
+| Safe method | A read-only method: GET, HEAD, OPTIONS. |
+| Idempotency key | A client-generated ID that lets a server recognise and ignore a repeated operation. |
+| Origin | The scheme, host and port a page was loaded from. |
+| CORS | The browser mechanism that lets a server allow other origins to read its responses. |
+| Preflight | The OPTIONS request a browser sends to ask permission before a non-simple cross-origin request. |
+| ETag | An identifier for one specific version of a resource, used to validate cached copies. |
+| Conditional request | A request with `If-None-Match` or `If-Modified-Since`, answered with 304 if nothing changed. |
+| Content negotiation | Client and server agreeing on format, language and encoding through headers. |
+| Vary | A response header listing which request headers changed the response; caches use it as part of the key. |
+| Multipart | A request body split into parts separated by a boundary; used for file uploads. |
+| Chunked transfer | Sending an HTTP/1.1 body as size-prefixed chunks when the total size isn’t known in advance. |
+| TLS | The encryption protocol behind HTTPS; the successor to SSL. |
+
+## Check Your Understanding
+
+<MCQ q="A page on `https://app.example.com` sends `POST https://api.example.com/notes` with `Content-Type: text/plain`. The API has no CORS configuration at all. What happens?" options={["The browser refuses to send the request", "The browser sends an OPTIONS preflight, which fails, so nothing is sent", "The API receives and processes the request; the browser hides the response from the page", "The API answers 403 because the origin is not allowed"]} answer={2}>
+
+This is a **simple request** (POST with a safelisted content type), so no preflight happens. The request reaches the server and runs; only the page’s ability to read the response is blocked. That is why CORS is not a security boundary for your server.
+
+</MCQ>
+
+<MCQ q="A client sends `DELETE /notes/318` and gets `204`. Its retry gets `404`. Was DELETE idempotent here?" options={["No: the two responses differ", "Yes: the server ended in the same state after one call or two", "Only if the client sent an idempotency key", "No: DELETE is only idempotent when it returns 204 both times"]} answer={1}>
+
+Idempotency is about the **effect on the server**, not the response. After one DELETE or ten, note 318 is gone.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Where does the time go on a cold HTTPS request, and why does reusing connections help so much?">
+
+DNS, then a TCP handshake (one round trip), then a TLS 1.3 handshake (another round trip), then the request itself (a third round trip plus server time). A reused connection skips DNS, TCP and TLS entirely, often more than half of the total.
+
+</Question>
+
+<Question q="What does &quot;stateless&quot; mean, and what two benefits does it bring?">
+
+The server keeps no memory of past requests, so each request carries everything needed. Benefits: simplicity (no session storage in the server) and scalability (any server can handle any request, and a crash loses no session).
+
+</Question>
+
+<Question q="What does HTTP require of its underlying transport?">
+
+That it is reliable: it must not silently lose, reorder or corrupt messages. It need not be TCP; HTTP/3 uses QUIC over UDP.
+
+</Question>
+
+<Question q="HTTP/2 already multiplexes. Why was HTTP/3 needed?">
+
+HTTP/2 streams share one TCP connection, and TCP delivers bytes strictly in order, so one lost packet stalls every stream (head-of-line blocking at the transport layer). QUIC handles streams independently, and it also folds the TLS handshake into its own, saving a round trip.
+
+</Question>
+
+<Question q="How does the server know where the headers end and how long the body is?">
+
+An empty line (CRLF) ends the headers. `Content-Length` gives the body’s size in bytes, or, with `Transfer-Encoding: chunked`, each chunk announces its own size and a zero-size chunk ends the body.
+
+</Question>
+
+<Question q="What is the difference between PUT and PATCH, and which should you prefer for edits?">
+
+PUT replaces the whole resource with the body, so fields you leave out are removed. PATCH changes only the fields you send. Prefer PATCH for edits.
+
+</Question>
+
+<Question q="What makes a cross-origin request preflighted?">
+
+Any of: a method other than GET, HEAD or POST; a header outside the safelist, such as `Authorization`; or a `Content-Type` other than form-urlencoded, multipart/form-data or text/plain, such as `application/json`.
+
+</Question>
+
+<Question q="What three things must a server do to accept cross-origin requests with cookies?">
+
+Send `Access-Control-Allow-Credentials: true`; name the exact origin in `Access-Control-Allow-Origin` (no `*`); and send `Vary: Origin` so caches don’t mix responses for different origins. The client must also use `credentials: 'include'`.
+
+</Question>
+
+<Question q="When should you return 401 versus 403? 400 versus 422? 5xx versus 4xx?">
+
+401: not authenticated (missing, expired or invalid credentials). 403: authenticated but not allowed. 400: the request could not be parsed. 422: it parsed but failed validation. 4xx: the client must change the request; 5xx: the server failed, and a later retry may work.
+
+</Question>
+
+<Question q="Walk through how max-age, ETag and If-None-Match produce a 304.">
+
+The first response carries `Cache-Control: max-age=60` and an ETag. For 60 seconds the browser reuses its copy without asking. After that, it sends `If-None-Match` with the ETag; if the resource hasn’t changed, the server replies 304 with no body and the browser keeps using its copy.
+
+</Question>
+
+<Question q="Why should a server that negotiates content send a Vary header?">
+
+So that caches store separate copies per value of the headers that influenced the response, such as `Accept-Language`. Otherwise a CDN might serve the Spanish version to everyone.
+
+</Question>
+
+<Question q="Why upload files with multipart instead of base64 inside JSON, and what is the boundary for?">
+
+Multipart sends the file’s raw bytes; base64 makes it about a third bigger and costs CPU to encode and decode. The boundary is the delimiter that separates the parts of the body.
+
+</Question>
+
+<Question q="How does a download resume after the connection drops?">
+
+The server advertises `Accept-Ranges: bytes`. The client asks for the missing part with `Range: bytes=<offset>-`, and the server answers 206 Partial Content with a `Content-Range` header.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110): the specification for methods, status codes and headers. Surprisingly readable.
+- [RFC 9111: HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111): freshness, validation and every `Cache-Control` directive.
+- [MDN: Cross-Origin Resource Sharing](https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS): the clearest guide to CORS, with every header.
+- [MDN: HTTP caching](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching): practical caching patterns for real sites.
+- [High Performance Browser Networking](https://hpbn.co/), by Ilya Grigorik: free online; the best explanation of TCP, TLS and HTTP/2 performance.
+
+</Reading>
+
+## Chapter Summary
+
+| Topic | In short |
+| --- | --- |
+| The journey | DNS, TCP (1 RTT), TLS 1.3 (1 RTT), then HTTP. Reuse connections. |
+| Big ideas | Stateless, self-contained requests; client–server, always client-initiated. |
+| Transport | Needs reliability; TCP for HTTP/1.1 and 2; QUIC over UDP for HTTP/3. |
+| Versions | 1.0 new connection each time → 1.1 persistent → 2 multiplexed → 3 QUIC without TCP head-of-line blocking. |
+| Messages | Start line, headers, empty line, body. Read them with `curl -v`. |
+| Headers | Request, general, representation, security; extensible; a remote control. |
+| Methods | GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS; safe vs idempotent; idempotency keys for POST. |
+| CORS | Origins; simple requests still run; preflight with OPTIONS; Max-Age capped by browsers; credentials need an exact origin. |
+| Status codes | 2xx success, 3xx redirect (307/308 keep the method), 4xx fix the request, 5xx retry later. |
+| Caching | `max-age` for freshness; ETag + `If-None-Match` → 304; `no-cache` ≠ `no-store`. |
+| Negotiation | `Accept`, `Accept-Language`, `Accept-Encoding` with q-values; always send `Vary`. |
+| Compression | gzip shrank 26 MB to 3.8 MB; br and zstd do better; skip already-compressed files. |
+| Connections | Persistent by default since 1.1; set keep-alive longer than the load balancer’s idle timeout. |
+| Large data | Multipart for uploads; chunked when the size is unknown; ranges and 206 to resume; SSE for events. |
+| Security | SSL is retired; TLS 1.3 needs one round trip; HTTPS is HTTP over TLS. |

@@ -1,0 +1,486 @@
+---
+title: "Distributed Cache (Memcached / Redis Cluster)"
+kind: case
+number: 21
+level: medium
+module: cases-medium
+summary: "Spread a RAM cache over a hundred nodes: size it from the hot set, route keys with consistent hashing or hash slots, and survive node loss, hot keys and stampedes without serving wrong data."
+---
+
+A distributed cache is a hash table that does not fit on one machine. Each node is simple: keys and values in RAM, a TTL, an eviction policy. The design problem is everything between the nodes: which node owns a key, how little moves when a node joins or dies, what happens to the database when a slice of the cache disappears, and how to keep the cache from serving stale data forever. Memcached and Redis Cluster answer these questions differently, and an interviewer wants to hear you compare them.
+
+<Outcomes>
+
+- Size a cache cluster from the hot data set and the request rate, and say which of the two sets the node count.
+- Explain why `hash(key) mod N` fails and how consistent hashing with virtual nodes moves only about 1/N of keys.
+- Compare client-side routing, proxies and Redis Cluster's 16,384 hash slots.
+- Keep the database safe from node loss, hot keys and cache stampedes.
+- Explain the stale-set race in cache-aside and the tools that bound it.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- `GET`, `SET` and `DEL` on string keys, with an optional TTL per key.
+- Batch reads (`MGET`) and atomic counters.
+- Add or remove nodes without reshuffling the whole cache.
+- Evict the least useful keys when memory is full.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Well under a millisecond per operation inside one data centre.
+- Millions of operations per second, growing linearly with nodes.
+- Losing a node loses only its slice of keys, and **never correctness**: the database stays the source of truth.
+
+</div>
+</Columns>
+
+Out of scope: durability (a cache may lose anything at any time), cross-region replication, and rich data structures such as Redis sorted sets, which matter in the [leaderboard](/system-design/cases/leaderboard/) case but not here.
+
+## 2. Estimates
+
+Two assumptions drive everything: a **hot working set of 10 TB** (about 10 billion objects of 1 KB) and **5 million operations per second** at peak, 90% of them reads.
+
+```text title="Back of the envelope (assumptions, not measurements)"
+Memory     128 GB servers, ~100 GB usable after metadata and fragmentation
+           10 TB ÷ 100 GB                              = 100 primary nodes
+           one replica each                            = 200 nodes in total
+Throughput 5 M ops/s ÷ 100 primaries                   = 50,000 ops/s per node
+           assume one node sustains ~100,000 simple ops/s (measure yours)
+Network    50,000 ops/s × 1 KB                         = 50 MB/s ≈ 400 Mbit/s per node
+Misses     4.5 M reads/s × (1 − hit ratio) reach the database:
+           95% hits → 225,000 /s     99% hits → 45,000 /s
+Node loss  1 of 100 nodes gone → 1% of reads miss      = +45,000 DB reads/s
+```
+
+Three conclusions shape the design:
+
+1. **Memory sets the node count, not CPU.** Throughput alone would need half as many nodes. Small values make it worse: every item carries tens of bytes of metadata, so a billion 20-byte values cost far more than 20 GB.
+2. **The hit ratio is the product.** The database never sees the cache's traffic, only its misses, and those scale with `1 − hit ratio`:
+
+```chart bar scale=log unit="reads/s" title="Database reads per second at 4.5 M cache reads per second"
+90% hit ratio: 450000
+95% hit ratio: 225000
+99% hit ratio: 45000 {accent}
+99.9% hit ratio: 4500
+```
+
+3. **Losing a node must cost about 1% of keys, not all of them.** With 99% hits, one dead node doubles the database's load. With naive modulo routing, it would invalidate almost every key at once (section 6).
+
+## 3. API
+
+Caches speak a compact binary-safe protocol, not HTTP. Here is a Redis `SET` with a 300-second TTL, byte for byte, in RESP (the Redis serialization protocol). Every line ends in CRLF:
+
+```wire label="SET user:42 … EX 300" dir="app → cache node" title="A write in RESP: lengths first, then bytes"
+*5  # An array of 5 bulk strings: the command and its arguments
+$3  # Each string is its length in bytes, then the bytes
+SET  # ^
+$7  # The key: 7 bytes
+user:42  # ^
+$27  # The value: 27 bytes, opaque to the cache
+{"name":"Ada","plan":"pro"}  # ^
+$2  # Expire after 300 seconds
+EX  # ^
+$3  # ^
+300  # ^
+```
+
+The node answers `+OK`. Length prefixes mean the server never scans for delimiters inside a value, so values can hold any bytes. In Redis Cluster, a node that does not own the key answers with a redirect instead:
+
+```wire label="GET user:42, sent to the wrong node" dir="cache node → app" title="Redis Cluster redirects; the client updates its map"
+-MOVED 15880 10.0.1.13:6379  # Error reply: slot 15880 now lives on this node
+```
+
+| Command | Purpose | Reply | Common errors |
+| --- | --- | --- | --- |
+| `GET key` | Read | The value, or nil on a miss | `-MOVED`, `-ASK` while slots move |
+| `SET key value EX ttl` | Write with a TTL | `+OK` | `-OOM` when full under `noeviction` |
+| `SET key value NX EX ttl` | Write only if absent (coalescing, locks) | `+OK`, or nil if the key exists | |
+| `DEL key …` | Invalidate | Number of keys removed | |
+| `MGET k1 k2 …` | Batch read | Array of values and nils | `-CROSSSLOT` if keys are in different slots |
+| `INCRBY key n` | Atomic counter | The new integer | `-ERR` if the value is not an integer |
+
+Memcached's text protocol has the same core (`get`, `set key flags exptime bytes`, `delete`) plus `gets`/`cas` for compare-and-set.
+
+## 4. Data model
+
+Each node is a hash table whose entries are also linked into an eviction list. A simplified version of what a memcached-style node keeps per item:
+
+```c title="One cached item (simplified)"
+struct item {
+  struct item *lru_prev, *lru_next;  // position in the eviction list
+  struct item *hash_next;            // next item in the same hash bucket
+  uint32_t     expires_at;           // absolute time; 0 means no TTL
+  uint32_t     value_len;
+  uint8_t      key_len;
+  uint64_t     cas;                  // version number for compare-and-set
+  char         data[];               // key bytes, then value bytes
+};
+```
+
+Above the nodes sits one small piece of shared state, the **cluster map**: which node owns which part of the key space. Every client caches it and refreshes it when the cluster changes.
+
+```json title="Cluster map with three primaries (Redis Cluster style)"
+{
+  "epoch": 42,
+  "slots": [
+    [0,     5460,  "10.0.1.11:6379", "replica 10.0.2.11:6379"],
+    [5461,  10922, "10.0.1.12:6379", "replica 10.0.2.12:6379"],
+    [10923, 16383, "10.0.1.13:6379", "replica 10.0.2.13:6379"]
+  ]
+}
+```
+
+The access pattern is always "one key, find its owner", so partitioning by a **hash of the key** fits perfectly: it spreads keys evenly and the owner is computed, never looked up. The price is that range queries across keys are impossible, which a cache does not need.
+
+## 5. Architecture
+
+```arch title="Smart clients route keys; the database only sees misses"
+direction down
+app: App servers × N [server] (client library + map)
+cfg: Cluster config [service] (who owns what)
+c1: Shard 1 [cache] (primary + replica)
+c2: Shard 2 [cache] (primary + replica)
+c3: Shard 100 [cache] (primary + replica)
+db: Database [db] (source of truth)
+cfg ~> app: map updates
+app -> c1, c2, c3: GET / SET
+app -> db: on a miss
+```
+
+There is no proxy hop by default: the client library hashes the key and talks to the owner directly, which keeps latency at one network round trip. The cluster config (Redis Cluster nodes gossip it among themselves; Memcached clients are simply given the server list) changes only when nodes join, leave or fail. Press Play to watch a hit, then a node failure:
+
+<Viz kind="flow" spec={{"nodes":[["app","App server + client lib",90,190,"svc"],["ring","Hash ring / slot map",300,60,"lb"],["n1","Cache node A",520,70,"cache"],["n2","Cache node B",520,190,"cache"],["n3","Cache node C",520,310,"cache"],["db","Database",740,190,"db"]],"scenarios":[{"name":"Hit","steps":[["app","ring","hash(\"user:42\")","The client computes the owner locally; no proxy hop."],["app","n2","GET user:42",""],["n2","app","value","Hit in under 1 ms.","ok"]]},{"name":"Node fails","steps":[["!","n2","down","Node B crashes."],["app","n2","GET user:42","","err"],["app","ring","remove B","Only keys on B move to their next owner on the ring (about 1/N of keys)."],["app","n3","GET user:42","Miss on the new owner."],["app","db","load from DB","Read-through refills C; other nodes are unaffected."],["app","n3","SET user:42","","ok"]]}]}} />
+
+### Cache-aside, step by step
+
+The application, not the cache, talks to the database. This pattern is called **cache-aside**:
+
+```sequence title="Read through the cache on a miss; delete on a write"
+A: App server [server]
+C: Cache node [cache]
+D: Database [db]
+A -> C: GET user:42
+alt hit (about 99% of reads)
+C --> A: value {ok}
+else miss
+C --> A: (nil)
+A -> D: SELECT … WHERE id = 42
+D --> A: row
+A ~> C: SET user:42 … EX 300±30
+end
+== later, a write ==
+A -> D: UPDATE users … WHERE id = 42
+D --> A: 1 row
+A -> C: DEL user:42
+```
+
+Two choices in this diagram matter. The TTL is **jittered** (300 ± 30 seconds), so keys written together do not all expire in the same second. And a write **deletes** the key rather than updating it: two concurrent writers that each `SET` their own value can leave the older one in the cache, while a delete simply makes the next reader fetch the truth.
+
+## 6. Routing keys to nodes
+
+This is the heart of the design. Three approaches, in the order people usually discover them:
+
+<Compare left="hash(key) mod N" right="Consistent hashing">
+<div>
+
+Node index is the hash modulo the node count.
+
+- Trivial to compute, perfectly even.
+- **Adding or removing a node remaps almost everything.** A key stays put only if `h mod N` equals `h mod (N+1)`, which is about 1 key in `N+1`. Going from 10 to 11 nodes moves about 91% of keys.
+- Each node change is a cold cache and a flood of database reads.
+
+</div>
+<div>
+
+Nodes and keys are hashed onto the same circle; a key belongs to the **first node clockwise** from it.
+
+- Adding a node takes keys only from its neighbours: about `1/N` of keys move.
+- With one point per node the arcs are very uneven, so each node is placed at **many points** (virtual nodes).
+- Used by Memcached client libraries (the ketama scheme) and many proxies.
+
+</div>
+</Compare>
+
+Redis Cluster takes a third route: **16,384 fixed hash slots**. A key's slot is `CRC16(key) mod 16384`, and each primary owns a set of slots. Adding a node means migrating some slots to it, one at a time, while clients follow `MOVED` and `ASK` redirects. Fixed slots make the map small and explicit, and they allow **hash tags**: only the part of the key inside braces is hashed, so `{user:42}:cart` and `{user:42}:profile` land in the same slot (15880) and can be read with one `MGET`. Overuse them and one slot becomes a hot spot.
+
+The ring is short enough to write in an interview. Each node gets 100 points; a lookup is a binary search for the first point at or after the key's hash:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="ring.mjs"
+import { createHash } from 'node:crypto';
+
+// 32-bit position on the ring: first 4 bytes of MD5, big-endian
+const h32 = (s) => createHash('md5').update(s).digest().readUInt32BE(0);
+
+export class Ring {
+  constructor(nodes = [], vnodes = 100) {
+    this.vnodes = vnodes;
+    this.points = [];                     // sorted [position, node] pairs
+    for (const n of nodes) this.add(n);
+  }
+  add(node) {
+    for (let i = 0; i < this.vnodes; i++) this.points.push([h32(`${node}#${i}`), node]);
+    this.points.sort((a, b) => a[0] - b[0]);
+  }
+  remove(node) {
+    this.points = this.points.filter(([, n]) => n !== node);
+  }
+  owner(key) {                            // first point clockwise from hash(key)
+    const h = h32(key), p = this.points;
+    let lo = 0, hi = p.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (p[mid][0] < h) lo = mid + 1; else hi = mid; }
+    return p[lo % p.length][1];           // past the last point, wrap to the first
+  }
+}
+
+// How many of 100,000 keys move when a fourth node joins?
+const keys = Array.from({ length: 100_000 }, (_, i) => `user:${i}`);
+const ring = new Ring(['A', 'B', 'C']);
+const before = keys.map((k) => ring.owner(k));
+ring.add('D');
+const ringMoved = keys.filter((k, i) => ring.owner(k) !== before[i]).length;
+const modMoved = keys.filter((k) => h32(k) % 3 !== h32(k) % 4).length;
+console.log({ ringMoved, modMoved }); // { ringMoved: 24281, modMoved: 74701 }
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="ring.py"
+import bisect
+import hashlib
+
+def h32(s: str) -> int:
+    """32-bit position on the ring: first 4 bytes of MD5, big-endian."""
+    return int.from_bytes(hashlib.md5(s.encode()).digest()[:4], "big")
+
+class Ring:
+    def __init__(self, nodes=(), vnodes=100):
+        self.vnodes = vnodes
+        self.points = []                  # sorted (position, node) pairs
+        for n in nodes:
+            self.add(n)
+
+    def add(self, node):
+        for i in range(self.vnodes):
+            bisect.insort(self.points, (h32(f"{node}#{i}"), node))
+
+    def remove(self, node):
+        self.points = [p for p in self.points if p[1] != node]
+
+    def owner(self, key):                 # first point clockwise from hash(key)
+        i = bisect.bisect_left(self.points, (h32(key), ""))
+        return self.points[i % len(self.points)][1]   # wrap to the first point
+
+keys = [f"user:{i}" for i in range(100_000)]
+ring = Ring(["A", "B", "C"])
+before = [ring.owner(k) for k in keys]
+ring.add("D")
+ring_moved = sum(ring.owner(k) != b for k, b in zip(keys, before))
+mod_moved = sum(h32(k) % 3 != h32(k) % 4 for k in keys)
+print(ring_moved, mod_moved)  # 24281 74701
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="ring.go"
+package cache
+
+import (
+	"crypto/md5"
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"sort"
+)
+
+type point struct {
+	pos  uint32
+	node string
+}
+
+type Ring struct {
+	vnodes int
+	points []point // sorted by pos
+}
+
+// h32 is the 32-bit ring position: first 4 bytes of MD5, big-endian.
+func h32(s string) uint32 {
+	sum := md5.Sum([]byte(s))
+	return binary.BigEndian.Uint32(sum[:4])
+}
+
+func NewRing(vnodes int, nodes ...string) *Ring {
+	r := &Ring{vnodes: vnodes}
+	for _, n := range nodes {
+		r.Add(n)
+	}
+	return r
+}
+
+func (r *Ring) Add(node string) {
+	for i := 0; i < r.vnodes; i++ {
+		r.points = append(r.points, point{h32(fmt.Sprintf("%s#%d", node, i)), node})
+	}
+	sort.Slice(r.points, func(i, j int) bool { return r.points[i].pos < r.points[j].pos })
+}
+
+func (r *Ring) Remove(node string) {
+	r.points = slices.DeleteFunc(r.points, func(p point) bool { return p.node == node })
+}
+
+// Owner returns the node of the first point clockwise from hash(key).
+func (r *Ring) Owner(key string) string {
+	h := h32(key)
+	i := sort.Search(len(r.points), func(i int) bool { return r.points[i].pos >= h })
+	return r.points[i%len(r.points)].node // past the last point, wrap to the first
+}
+```
+
+</Tab>
+</Tabs>
+
+Adding node D moved 24,281 of 100,000 keys (about the ideal 25%), all of them to D. Modulo moved 74,701. Virtual nodes are what make the ring fair. With four nodes, the share of the ring owned by the busiest node in this same setup was:
+
+```chart bar unit="% of keys" title="Busiest of 4 nodes, by virtual nodes per node (ideal: 25%)"
+1 point per node: 55.5 {err}
+10 points: 40.0 {warn}
+100 points: 25.6 {accent}
+1,000 points: 26.1
+```
+
+A hundred points per node is enough; beyond that the gain is noise. Virtual nodes have a second benefit: when a node dies, its many small arcs are inherited by many different neighbours, so its load spreads across the cluster instead of doubling one node.
+
+## 7. Deep dives
+
+### Hot keys
+
+Hashing spreads keys, not requests. A single celebrity profile read 200,000 times a second lands on one node however many nodes there are. Three fixes, cheapest first:
+
+- **A small in-process cache** in each app server with a TTL of a few seconds. This absorbs most of the load and costs some staleness.
+- **Key replication:** write the value under `key#0` … `key#7` and have readers pick one at random, spreading it over up to eight nodes.
+- **Read from replicas** for that key, accepting replication lag.
+
+### Stampedes
+
+When a popular key expires, every request that misses at that moment goes to the database at once. Defences:
+
+- **Request coalescing** (single-flight): one request per key per app server fetches; the rest wait for its result. Across servers, the first misser takes a short `SET lock:key 1 NX EX 5` and others briefly serve stale data or retry.
+- **Leases.** Facebook's memcache paper describes the cache handing a lease token to the first misser; only the holder may fill the key, and others wait briefly. The same token rejects late, stale fills.
+- **Early refresh:** recompute a hot key shortly before it expires, with a probability that rises as expiry approaches, so exactly one request tends to do it.
+
+### Eviction and memory
+
+With `maxmemory` set, Redis evicts according to a policy; `allkeys-lru` or `allkeys-lfu` suit a pure cache. Its LRU is approximated by sampling a few keys and evicting the oldest of the sample, which avoids keeping a full linked list. Memcached allocates memory in slab classes by item size and runs an LRU per class. Either way, **watch the eviction rate**: if it climbs, the hot set no longer fits and the hit ratio is about to fall.
+
+### Replication and failover
+
+Redis Cluster replicates asynchronously. When a primary dies, its replica is promoted, and any writes the replica had not yet received are lost. For a cache that is acceptable: a lost write is a future miss, not wrong data. It would not be acceptable for a primary database, which is why the database stays the source of truth.
+
+### The stale-set race
+
+Cache-aside has a known race. Reader R misses and reads version 1 from the database. Writer W updates the row to version 2 and deletes the key. R, which was slow, now sets version 1. The cache holds stale data until the TTL. Bound it with:
+
+- **A TTL on every key**, which caps how long any mistake lives.
+- **Leases or versions:** the fill succeeds only if nothing invalidated the key since the miss (a lease token, or `SET` guarded by a version compare).
+- **Change-data-capture invalidation:** a consumer of the database's change log deletes keys after commit, so invalidation cannot be forgotten by application code.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A cache node dies | About 1/N of reads miss; the database takes a burst | Promote a replica; size the database for one node's misses; virtual nodes spread the load |
+| Clients hold a stale cluster map | Requests reach the wrong node | `MOVED`/`ASK` redirects and a config epoch; refresh the map on redirect |
+| One hot key | One node's CPU or network saturates | In-process cache, key replication, reads from replicas |
+| Popular key expires | Stampede on the database | Coalescing, leases, early refresh, jittered TTLs |
+| Memory full | Evictions climb, hit ratio drops | `allkeys-lru` or `allkeys-lfu`, alert on evictions, add nodes |
+| Whole cluster restarts cold | Database overwhelmed | Warm up gradually, rate-limit misses per key, shift traffic in slowly |
+| Cache and database disagree | Stale reads | Delete on write, TTL on every key, leases or CDC invalidation |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start with the numbers: "10 TB hot set on 100 GB nodes is 100 primaries; memory, not CPU, sets the count." Then routing: explain why modulo remaps almost everything, draw the ring with virtual nodes, and mention that Redis Cluster uses 16,384 hash slots instead. Spend the rest on failure: what one dead node does to the database, hot keys, stampedes, and the stale-set race. Saying "the cache may lose data but must never be the reason we serve wrong data" shows you know what a cache is for.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="A cluster of 10 cache nodes routes with hash(key) mod N. You add an 11th node. Roughly what fraction of keys now map to a different node?" options={["About 9% (1/11)", "About 50%", "About 91% (10/11)", "None, until their TTLs expire"]} answer={2}>
+
+A key keeps its node only when `h mod 10` equals `h mod 11`, which holds for about 1 key in 11. So roughly 91% of keys move and the cache is effectively cold. Consistent hashing would move only about 1/11 of keys, all of them to the new node.
+
+</MCQ>
+
+<MCQ q="Reader R misses and reads version 1 from the database. Writer W then updates the row to version 2 and deletes the cache key. R finally sets version 1 in the cache. What limits how long readers see version 1?" options={["Nothing: it stays until evicted", "The TTL on R's SET, or a lease that rejects R's late fill", "Asynchronous replication to the replica", "The LRU policy"]} answer={1}>
+
+This is the stale-set race of cache-aside. Without protection the stale value lives until it expires, so every key needs a TTL as an upper bound. Leases (or a version check on fill) close the race: W's delete invalidates R's lease, so R's late `SET` is refused.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Size the cluster: 10 TB hot set, 128 GB servers, 5 M ops/s.">
+
+About 100 GB per server is usable after metadata and fragmentation, so 10 TB needs 100 primaries, 200 nodes with one replica each. 5 M ops/s over 100 primaries is 50,000 ops/s per node, comfortably within one node's capacity, so memory sets the count.
+
+</Question>
+
+<Question q="Why do consistent hashing rings use virtual nodes?">
+
+With one point per node, arc lengths are random and very uneven: in the experiment above the busiest of four nodes owned 55% of keys. Many points per node average this out (about 25% each with 100 points), and when a node dies its many small arcs are spread across many neighbours instead of all falling on one.
+
+</Question>
+
+<Question q="Why is the jump from a 95% to a 99% hit ratio a big deal for the database?">
+
+The database sees only misses. At 4.5 M reads per second, 5% misses is 225,000 database reads per second and 1% is 45,000: five times less load from a four-point improvement.
+
+</Question>
+
+<Question q="What is a Redis Cluster hash tag, and what is the risk?">
+
+Only the part of the key inside braces is hashed, so `{user:42}:cart` and `{user:42}:profile` share a slot and can be used together in one `MGET` or transaction. The risk is concentration: put too many keys under one tag and one slot, and one node, becomes hot.
+
+</Question>
+
+<Question q="Why delete the cache key on a write instead of setting the new value?">
+
+Two concurrent writers that each set their own value can finish in the opposite order from their database commits, leaving the older value cached. A delete is idempotent and order-independent: the next reader loads whatever the database holds.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Memory usually sets the node count; size from the hot set first, then check throughput.
+- The database sees only misses, so the hit ratio is the number to protect.
+- Modulo routing remaps almost every key; consistent hashing moves about 1/N, and virtual nodes keep it fair.
+- Redis Cluster uses 16,384 hash slots with `MOVED`/`ASK` redirects; hash tags co-locate related keys.
+- Hot keys and stampedes are request problems, not data problems: local caches, key replication, coalescing and leases.
+- The cache may lose data; it must never be the reason you serve wrong data. TTL every key and delete on write.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Karger et al., Consistent Hashing and Random Trees (STOC 1997)](https://dl.acm.org/doi/10.1145/258533.258660): the paper that introduced consistent hashing for web caches.
+- [Redis Cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/): hash slots, `CRC16`, hash tags, `MOVED` and `ASK`, and failover.
+- [Nishtala et al., Scaling Memcache at Facebook (NSDI 2013)](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala): leases, stale sets, thundering herds and regional pools.
+- [Redis: key eviction](https://redis.io/docs/latest/develop/reference/eviction/): `maxmemory` policies and the approximated LRU.
+
+</Reading>

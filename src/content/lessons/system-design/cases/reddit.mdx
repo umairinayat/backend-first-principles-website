@@ -1,0 +1,489 @@
+---
+title: "Reddit (Forums, Votes, Comments)"
+kind: case
+number: 16
+level: medium
+module: cases-medium
+summary: "Communities, posts, nested comment threads and votes that drive ranking: estimates, API, schema, Reddit's public hot formula, Wilson-score comment sorting, vote batching, sorted-set listings and comment trees."
+---
+
+Reddit is a forum where the crowd edits the front page. Every page is a ranked list, and the ranking changes as millions of people vote. That gives the case its two problems: a write path where votes pile onto a handful of viral posts, and a read path that must serve ranked listings and comment trees thousands of times a second without computing anything expensive. Reddit published its ranking code when it open-sourced the site, so this is one case where we can use the real formula.
+
+<Outcomes>
+
+- Derive vote, comment and page-view rates from daily active users.
+- Explain Reddit's original hot formula and why its scores never need recomputing as posts age.
+- Sort comments by the lower bound of the Wilson score interval, and say why that beats ratios.
+- Absorb vote bursts on viral posts with queues, batching and idempotent votes.
+- Store comment trees so a thread or a subtree is one range scan, and serve listings from sorted sets.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Create communities (subreddits), posts and nested comments.
+- Vote up or down on posts and comments; change or remove a vote.
+- Listings per community: **hot**, **new**, **top** (by day, week, all time).
+- A front page built from the user's subscriptions.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Listings and threads load fast under very high read load.
+- Vote counts may lag a few seconds; a user's own vote shows at once.
+- One vote per user per post or comment.
+- Threads with tens of thousands of comments still render.
+
+</div>
+</Columns>
+
+Out of scope: chat, moderation tooling beyond removal, ads, search (see [Twitter search](/system-design/cases/twitter-search/) for the indexing side), and media hosting (images go to object storage behind a CDN, as in the other cases).
+
+## 2. Estimates
+
+Assumptions, not Reddit's real figures:
+
+```text title="Back of the envelope"
+Assume    70 M daily active users; 100 M votes, 10 M comments, 1 M posts a day
+          10 B page views a month
+
+Votes     100 M ÷ 86,400 s                ≈ 1,200 /s, bursty on a few posts
+Comments  10 M ÷ 86,400 s                 ≈ 120 /s
+Posts     1 M ÷ 86,400 s                  ≈ 12 /s
+Reads     10 B ÷ 2.6 M s                  ≈ 3,900 page views /s (peak ×3 ≈ 12,000 /s)
+Votes DB  100 M × 30 bytes                ≈ 3 GB a day ≈ 1 TB a year
+Listings  100 k active communities × 1,000 IDs × 16 bytes ≈ 1.6 GB, before Redis overhead
+```
+
+What follows from them:
+
+1. **Reads dominate, and every read is a ranked list.** Listings must be precomputed (sorted sets keyed by community) and post objects cached, so a page view is two cache lookups.
+2. **Votes are many, small and concentrated.** 1,200 a second is easy in total, but a post on the front page may take hundreds a second. Updating one row per vote would serialise on that row, so votes are queued and applied in batches.
+3. **Listings are small.** Keeping the top thousand posts per community in memory costs a few gigabytes. Anything beyond page forty can come from the database.
+
+## 3. API
+
+A vote is a `PUT`: it *sets* your vote on a thing to `1`, `0` or `-1`. Sending it twice changes nothing, so retries are safe, and it cannot be used to vote twice.
+
+```wire http label="PUT https://api.example.com/v1/things/t3_9xk2/vote" dir="client → server" title="Setting a vote"
+PUT /v1/things/t3_9xk2/vote HTTP/1.1  # The vote is a property of (user, thing)
+Host: api.example.com  # ^
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # The user: one vote per user per thing
+Content-Type: application/json  # How to read the body
+Content-Length: 9  # ^
+  # Empty line: headers end
+{"dir":1}  # 1 up, 0 none, -1 down: 9 bytes
+```
+
+```wire http label="Response" dir="server → client" title="202 Accepted: recorded, scores update within seconds"
+HTTP/1.1 202 Accepted  # Queued; the client already shows the arrow
+Content-Length: 0  # No body needed
+```
+
+Listings return post summaries and an `after` cursor, the last ID on the page (Reddit's public API paginates the same way):
+
+```wire http label="GET https://api.example.com/v1/r/golang/hot?limit=2" dir="server → client" title="A hot listing page"
+HTTP/1.1 200 OK  # One page of a ranked listing
+Content-Type: application/json  # How to read the body
+Cache-Control: public, max-age=30  # Same for every logged-out reader: the CDN may keep it
+Content-Length: 190  # ^
+  # Empty line: headers end
+{"items":[  # Already hydrated
+ {"id":"t3_9xk2","title":"Go 1.24 is released","score":1873,"comments":412},  # ^
+ {"id":"t3_9xq7","title":"Show r/golang: a tiny Raft","score":322,"comments":58}],  # ^
+ "after":"t3_9xq7"}  # Continue after this post; 190 bytes in all
+```
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/r/{sub}/posts` | Create a post | `201` | `400`, `403` banned, `429` |
+| `PUT /v1/things/{id}/vote` | Set a vote on a post or comment | `202` | `400`, `403` archived, `404` |
+| `POST /v1/posts/{id}/comments` | Comment (with `parentId` to reply) | `201` | `403` locked, `404` |
+| `GET /v1/r/{sub}/{sort}?after=&t=` | Listing: `hot`, `new`, `top` | `200` | `404` |
+| `GET /v1/posts/{id}/comments?sort=best&limit=` | Comment tree | `200` | `404` |
+| `GET /v1/front?after=` | Front page from subscriptions | `200` | `401` |
+
+## 4. Data model
+
+```sql title="schema.sql"
+CREATE TABLE posts (
+  id            bigint PRIMARY KEY,
+  subreddit_id  bigint NOT NULL,
+  author_id     bigint NOT NULL,
+  title         text   NOT NULL,
+  body          text,
+  url           text,
+  ups           int    NOT NULL DEFAULT 0,     -- maintained by vote workers in batches
+  downs         int    NOT NULL DEFAULT 0,
+  comment_count int    NOT NULL DEFAULT 0,
+  created_at    timestamptz NOT NULL,
+  removed_at    timestamptz
+);
+CREATE INDEX posts_new ON posts (subreddit_id, created_at DESC);   -- "new", and listing rebuilds
+
+CREATE TABLE comments (
+  id         bigint PRIMARY KEY,
+  post_id    bigint NOT NULL,
+  parent_id  bigint,                          -- NULL for a top-level comment
+  path       text   NOT NULL,                 -- materialised path: '00a1.00f3.0b2c'
+  author_id  bigint NOT NULL,
+  body       text   NOT NULL,
+  ups        int    NOT NULL DEFAULT 0,
+  downs      int    NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL
+);
+-- A whole thread, or one subtree (path LIKE '00a1.00f3.%'), is a single range scan.
+CREATE INDEX comments_tree ON comments (post_id, path);
+
+CREATE TABLE votes (
+  user_id   bigint,
+  thing_id  bigint,                           -- a post or a comment
+  dir       smallint NOT NULL CHECK (dir IN (-1, 0, 1)),
+  voted_at  timestamptz NOT NULL,
+  PRIMARY KEY (user_id, thing_id)             -- one vote per user per thing, by construction
+);
+```
+
+```text title="Listings (Redis sorted sets)"
+ZADD   hot:r/golang 14737.1554347 t3_9xk2     vote worker, after a score change
+ZREMRANGEBYRANK hot:r/golang 0 -1001          keep only the top 1,000
+ZRANGE hot:r/golang 0 24 REV                  first page, highest score first
+```
+
+Why these shapes:
+
+- **The vote's primary key is the rule.** `(user_id, thing_id)` makes double voting impossible, and an upsert that returns the old direction tells the worker the exact change to apply (switching from down to up is +1 up and −1 down).
+- **Counts live on the post, updated in batches.** Reading a score never means counting votes.
+- **Comment paths sort in thread order.** Each comment's path is its parent's path plus its own fixed-width ID, so sorting by path walks the tree depth first, and any subtree is a prefix.
+- **Sorted sets are the listings.** A score per post, ordered, with rank-range reads: exactly what a ranked, paginated listing needs. They are a cache: every listing can be rebuilt from `posts`.
+
+## 5. Architecture
+
+```arch title="Reddit: listings from sorted sets, votes through a queue"
+direction down
+user: Browser or app [browser]
+cdn: CDN [cdn] (logged-out pages)
+api: API × N [server] (stateless)
+rank: Listings [cache] (Redis sorted sets)
+objs: Object cache [cache] (posts, comments)
+q: Vote queue [stream] (keyed by thing)
+w: Vote workers [worker] (batch, rescore)
+db: Posts, comments, votes [db] (sharded)
+user -> cdn {main}
+cdn -> api {main}
+api -> rank: ZRANGE … REV {main}
+api -> objs: multi-get
+api ~> q: vote
+q ~> w
+w -> db: upsert votes, counts
+w -> rank: ZADD
+api -> db: on a miss
+```
+
+Logged-out readers, who see the same pages as each other, are served largely by the CDN with a short TTL. For everyone else a listing is two lookups: IDs from a sorted set, then objects from the cache. Votes take a different road: the API enqueues them, keyed by the thing being voted on, so all votes for one post land on one worker, which applies them in batches and updates the post's score in the database and in every listing that contains it.
+
+<Viz kind="flow" spec={{"nodes":[["u","User",70,190,"client"],["api","API",260,190,"svc"],["q","Vote queue",450,70,"queue"],["w","Vote workers",650,70,"svc"],["db","Posts / votes DB",650,300,"db"],["rank","Ranked lists (Redis)",450,300,"cache"]],"scenarios":[{"name":"Vote","steps":[["u","api","upvote post 9",""],["api","q","enqueue vote","Votes are written asynchronously; the UI updates optimistically.","async"],["q","w","consume (batched)","Workers dedupe per user and batch updates to hot posts."],["w","db","upsert vote, update score",""],["w","rank","ZADD hot score","Recompute the hot score: log10(votes) plus a time term, so new posts can compete.","ok"]]},{"name":"Load hot page","steps":[["u","api","GET /r/golang/hot",""],["api","rank","ZREVRANGE 0 24","Ranked IDs are precomputed, so the read is cheap."],["api","db","fetch posts (cached)",""],["api","u","page","","ok"]]}]}} />
+
+### A vote, step by step
+
+```sequence title="A vote on a busy post: accepted at once, applied in a batch"
+U: User [browser]
+A: API [server]
+W: Vote worker [worker]
+D: Stores [db] (DB + Redis)
+U -> A: PUT …/t3_9xk2/vote
+A ~> W: enqueue by post ID
+A --> U: 202 Accepted {ok}
+note over U: Arrow drawn now
+note over W: 1 s batch: 480 votes
+W -> D: upsert 480 votes
+D --> W: net +412 up, −9 down
+W -> D: UPDATE posts (1 row)
+W -> D: ZADD hot:r/golang
+```
+
+480 votes became one row update and one sorted-set update. The user saw their vote immediately because the client draws it optimistically; the score everyone else sees catches up within a second or two.
+
+## 6. Ranking: hot posts and best comments
+
+This is the heart of the case.
+
+### The hot formula
+
+Reddit's open-source code ranks posts with this function (in `r2/lib/db/_sorts.pyx`):
+
+```text title="hot(ups, downs, created)"
+s       = ups − downs
+order   = log10(max(|s|, 1))
+sign    = 1 if s > 0, −1 if s < 0, 0 otherwise
+seconds = created (Unix seconds) − 1134028003
+hot     = round(sign × order + seconds / 45000, 7)
+```
+
+Three properties make it work:
+
+- **Logarithmic votes.** The first 10 net votes count as much as the next 90, and as the next 900. Early votes matter most, so new posts can climb.
+- **The time term is the creation time, not the age.** A newer post simply starts higher. Every 45,000 seconds (12.5 hours) of newness is worth one order of magnitude of votes. Because the score depends only on votes and a fixed timestamp, **it changes only when a vote arrives**: there is no background job re-ranking millions of posts as the clock moves.
+- **The sign.** A post with more downvotes than upvotes gets a negative vote term and sinks below every newer post.
+
+How hard it is for an older post to stay ahead:
+
+```chart bar scale=log unit="net votes" title="Net votes an older post needs to tie a brand-new post with 1 vote"
+6 hours old: 3
+12.5 hours old: 10
+24 hours old: 83
+48 hours old: 6918
+72 hours old: 575440 {accent}
+```
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="ranking.js"
+const EPOCH = 1134028003;          // 2005-12-08 07:46:43 UTC, the constant in Reddit's code
+
+// Reddit's original "hot" formula, ported. createdAt is in Unix seconds.
+export function hot(ups, downs, createdAt) {
+  const s = ups - downs;
+  const order = Math.log10(Math.max(Math.abs(s), 1));
+  const sign = s > 0 ? 1 : s < 0 ? -1 : 0;
+  const seconds = createdAt - EPOCH;
+  return Math.round((sign * order + seconds / 45000) * 1e7) / 1e7;
+}
+
+// Lower bound of the Wilson score interval: Reddit's "best" comment sort.
+export function confidence(ups, downs, z = 1.281551565545) {   // z for 80% confidence
+  const n = ups + downs;
+  if (n === 0) return 0;
+  const p = ups / n;
+  const left = p + (z * z) / (2 * n);
+  const right = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
+  return (left - right) / (1 + (z * z) / n);
+}
+
+const t0 = Date.UTC(2026, 11, 12, 9, 0, 0) / 1000;    // 2026-12-12 09:00 UTC
+hot(1000, 50, t0);                // 14737.1554347
+hot(10, 0, t0 + 12.5 * 3600);     // 14736.1777111: 12.5 h newer, but 95× fewer votes
+confidence(1, 0);                 // 0.378
+confidence(9, 1);                 // 0.718
+confidence(90, 10);               // 0.855
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="ranking.py"
+from datetime import datetime, timedelta, timezone
+from math import log10, sqrt
+
+EPOCH = 1134028003   # 2005-12-08 07:46:43 UTC, the constant in Reddit's code
+
+def hot(ups: int, downs: int, created: datetime) -> float:
+    """Reddit's original "hot" formula."""
+    s = ups - downs
+    order = log10(max(abs(s), 1))
+    sign = 1 if s > 0 else -1 if s < 0 else 0
+    seconds = created.timestamp() - EPOCH
+    return round(sign * order + seconds / 45000, 7)
+
+def confidence(ups: int, downs: int, z: float = 1.281551565545) -> float:
+    """Lower bound of the Wilson score interval (z for 80% confidence)."""
+    n = ups + downs
+    if n == 0:
+        return 0.0
+    p = ups / n
+    left = p + z * z / (2 * n)
+    right = z * sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return (left - right) / (1 + z * z / n)
+
+t0 = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+hot(1000, 50, t0)                          # 14737.1554347
+hot(10, 0, t0 + timedelta(hours=12.5))     # 14736.1777111
+round(confidence(1, 0), 3)                 # 0.378
+round(confidence(9, 1), 3)                 # 0.718
+round(confidence(90, 10), 3)               # 0.855
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="ranking.go"
+package ranking
+
+import (
+	"math"
+	"time"
+)
+
+const epoch = 1134028003 // 2005-12-08 07:46:43 UTC, the constant in Reddit's code
+
+// Hot is Reddit's original "hot" formula, ported.
+// Hot(1000, 50, 2026-12-12 09:00 UTC) == 14737.1554347
+func Hot(ups, downs int64, created time.Time) float64 {
+	s := ups - downs
+	order := math.Log10(math.Max(math.Abs(float64(s)), 1))
+	var sign float64
+	switch {
+	case s > 0:
+		sign = 1
+	case s < 0:
+		sign = -1
+	}
+	seconds := float64(created.Unix() - epoch)
+	return math.Round((sign*order+seconds/45000)*1e7) / 1e7
+}
+
+// Confidence is the lower bound of the Wilson score interval: the "best" comment sort.
+// Confidence(9, 1) ≈ 0.718, Confidence(90, 10) ≈ 0.855.
+func Confidence(ups, downs int64) float64 {
+	const z = 1.281551565545 // 80% confidence
+	n := float64(ups + downs)
+	if n == 0 {
+		return 0
+	}
+	p := float64(ups) / n
+	left := p + z*z/(2*n)
+	right := z * math.Sqrt(p*(1-p)/n+z*z/(4*n*n))
+	return (left - right) / (1 + z*z/n)
+}
+```
+
+</Tab>
+</Tabs>
+
+### Best comments
+
+Hot ranking suits posts, where newness matters. Comments in a thread are better sorted by quality alone, and the obvious measures fail. **Net score** favours whatever was posted first and seen most. **The ratio of upvotes** puts a comment with one upvote and no downvotes (100%) above one with 90 up and 10 down (90%). The lower bound of the Wilson score interval asks instead: given these votes, what upvote ratio are we fairly confident the comment *at least* has? One vote gives little confidence (0.378); 9 of 10 gives 0.718; 90 of 100 gives 0.855. Reddit's "best" sort uses exactly this, with 80% confidence, in the same source file.
+
+<Compare left="Rank on read" right="Rank on write (what we built)">
+<div>
+
+Compute scores when a listing is requested: `ORDER BY hot(ups, downs, created_at)` over a community's posts.
+
+- Always exact, nothing to keep in sync.
+- Every page view sorts many rows; impossible at 12,000 views a second without heavy caching.
+- Works for small communities and for "new".
+
+</div>
+<div>
+
+Recompute one post's score when its votes change, and update its position in a sorted set.
+
+- A page view is a rank-range read: `ZRANGE … REV`.
+- Possible only because the hot score changes **only** on votes; a score that decayed with age would need constant recomputation.
+- Sorted sets must be rebuilt if lost, and kept trimmed.
+
+</div>
+</Compare>
+
+## 7. Deep dives
+
+### Votes on a viral post
+
+The vote queue is partitioned by thing ID, so every vote for `t3_9xk2` reaches the same worker in order. The worker collects votes for about a second, upserts them into `votes` (which returns each user's previous direction), sums the net change, and applies it with one `UPDATE` and one `ZADD`. Hundreds of votes a second on one post become one write a second. Deduplication is free: the primary key admits one vote per user, and repeating a vote changes nothing. Votes also feed abuse detection: brigades and bot rings show up as unusual patterns, and suspicious votes can be discounted before they count.
+
+### Comment trees
+
+Store each comment's materialised path. Loading a thread is one range scan on `(post_id, path)`, returned in depth-first order; the server then sorts siblings by `confidence` and cuts the tree to a budget, for example 200 comments and depth 8, with "load more" links whose request is a subtree prefix scan. A big thread is read far more than it is written, so cache the rendered first page of each hot thread for a few seconds.
+
+### Top, new, and the front page
+
+"New" is the `posts_new` index. "Top of the day" and "top of the week" are sorted sets scored by net votes, one per window, from which expired posts are trimmed. The front page merges the hot lists of the user's subscriptions: fetch the top 50 IDs from each and merge by score. That merge is valid because hot scores are on the same scale in every community. Large communities would dominate, so a common refinement caps how many posts any one community contributes per page.
+
+### Pagination on a moving list
+
+The `after` cursor is a post ID: the next page starts after that post's current rank. Because scores change between requests, a reader can occasionally see a post twice or miss one that jumped. For a feed of entertainment that is acceptable; the alternative (snapshotting the listing per reader) costs far more than it is worth.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A post goes viral | Hundreds of votes a second on one row | Queue keyed by post; batch per second; one update per batch |
+| Vote queue lags | Scores and rankings stale | Optimistic UI for the voter; autoscale workers; alert on lag |
+| Redis listing node lost | Empty or partial listings | Rebuild from `posts` (recent posts, recompute hot); replicas |
+| A 50,000-comment megathread | Slow tree load | Depth and count budget, "load more" subtrees, short-lived cache |
+| Vote brigade or bot ring | Manipulated rankings | Rate limits, anomaly detection, discounting suspicious votes |
+| A removed post still in a listing | Users see removed content | Filter on hydration; `ZREM` from every listing on removal |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the paths: "Reads are ranked listings, so they come from sorted sets and an object cache; votes are idempotent `PUT`s that go through a queue keyed by post and are applied in batches." Then write the hot formula and explain why the creation-time term means scores change only on votes, which is what makes precomputed listings possible. Mention Wilson-score sorting for comments and the materialised path for trees. Interviewers listen for the viral-post write problem and for idempotent votes.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="Post A is 25 hours old with a net score of 1,000. Post B was just posted with a net score of 10. Using the original hot formula, which ranks higher?" options={["A, by a wide margin", "B, by a wide margin", "They tie: 25 hours is worth two orders of magnitude of votes", "It depends on how many downvotes each has"]} answer={2}>
+
+A's vote term is log10(1000) = 3. B's is log10(10) = 1, but B was created 90,000 seconds later, worth 90,000 ÷ 45,000 = 2 more. Both come to the same score. Downvotes only matter through the net score, which is given.
+
+</MCQ>
+
+<MCQ q="Why do hot scores not need recomputing as posts get older?" options={["Redis expires old posts automatically", "The time term uses the creation time, so a score only changes when votes change", "Workers recompute every score once a minute", "Posts older than a day are deleted"]} answer={1}>
+
+The formula adds `created / 45000`, a constant per post, rather than subtracting an age that grows every second. Relative order between two posts changes only when one of them gets votes, so the listing is updated by vote workers and never by a clock.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="How does the design make double voting impossible?">
+
+The vote is a `PUT` that sets the direction, and `votes` has the primary key `(user_id, thing_id)`. A second vote overwrites the first; the worker uses the previous direction returned by the upsert to apply the correct change to the counts.
+
+</Question>
+
+<Question q="Why put votes on a queue instead of updating the post row directly?">
+
+A viral post can receive hundreds of votes a second, and each direct update would lock the same row. Queuing by post lets one worker batch them into a single update per second, and it keeps the vote request fast even when the database is busy.
+
+</Question>
+
+<Question q="Why is the ratio of upvotes a poor way to sort comments?">
+
+It ignores how many votes there are: one upvote and no downvotes scores 100% and beats 90 up and 10 down. The Wilson lower bound accounts for sample size, so a comment needs many votes before it is trusted to be good.
+
+</Question>
+
+<Question q="How is a subtree loaded when a reader clicks &quot;load more replies&quot;?">
+
+With a prefix range scan on the materialised path: all comments in the thread whose path starts with the parent comment's path, in depth-first order, sorted among siblings and cut to a budget.
+
+</Question>
+
+<Question q="Most traffic is from logged-out readers. What does that let you do?">
+
+Serve their listing pages from the CDN with a short TTL (tens of seconds), because every logged-out reader sees the same page. That removes most read traffic before it reaches the API.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Precompute listings in sorted sets; a page view is a rank-range read plus an object-cache multi-get.
+- Reddit's hot score: log10 of the net score plus creation time ÷ 45,000. It changes only on votes.
+- Every 12.5 hours of age costs a post a factor of 10 in votes.
+- Votes are idempotent `PUT`s keyed by (user, thing), queued by post and applied in batches.
+- Sort comments by the Wilson lower bound; store trees as materialised paths.
+- Listings are caches: rebuildable from the posts table.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Reddit's archived source: `_sorts.pyx`](https://github.com/reddit-archive/reddit/blob/master/r2/r2/lib/db/_sorts.pyx): the hot, controversy and confidence functions.
+- [Evan Miller: How Not To Sort By Average Rating](https://www.evanmiller.org/how-not-to-sort-by-average-rating.html): the Wilson score lower bound, explained.
+- [Redis sorted sets](https://redis.io/docs/latest/develop/data-types/sorted-sets/): `ZADD`, `ZRANGE … REV` and rank-range reads.
+- [Hot partitions and key salting](/system-design/databases-at-scale/#hot-partitions-and-key-salting), in this course.
+
+</Reading>

@@ -1,0 +1,568 @@
+---
+title: "Walk the Path of a"
+subtitle: "True Backend Engineer"
+navTitle: "Walk the Path of a Backend Engineer"
+kind: chapter
+number: 1
+module: foundations
+summary: "In which I tell you what this series is, how I want you to study it, what lies beneath the tools you use every day (from the network card to your handler), what “production-grade” really means, and where the road leads if you are willing to walk all of it."
+epigraph:
+  quote: "This journey is about the story and the philosophy."
+  cite: "what I wrote on the board on day one"
+legacyId: 1
+---
+
+<Callout kind="note" title="A note before you read">
+
+I wrote this book the way I would teach you in a room: talking to you directly, telling you what I think and why. The ordinary sections follow my lecture closely.
+
+Sections whose headings begin with **Going Deeper**, and the shaded **notes**, go beyond the lecture. They unpack terms I only mention in passing and point ahead to later chapters. Read them when you want more; skip them on a first pass if you prefer.
+
+</Callout>
+
+<Outcomes>
+
+- Describe the three stages of this course, and explain why principles come before code.
+- Tell a language, a runtime, a framework and a library apart, and say what each one hides from you.
+- Trace the layers a request climbs, from the network card to your handler.
+- Recognise the same five ideas in a web server written in Node.js, Python or Go.
+- Explain what a driver, a connection pool and a migration are for.
+- Say what "production-grade" means as a checklist, and how a system usually grows from one server to many.
+
+</Outcomes>
+
+## Before We Begin
+
+Before we get to the meat of it, I want you to know exactly what to expect from me and how to learn from what I am about to teach. Let’s get our expectations clear.
+
+I am telling you this first because I have seen what happens without it. A student who does not know the shape of the road judges every step on its own. "Where is the code?" they ask. "When do we build something?" But a student who has seen the map understands why each step comes where it does, and can be patient with a lesson whose payoff arrives three chapters later. So this first chapter is the map. Walk it with me.
+
+## A Story, Not a Manual
+
+This is not a reference manual, and it is not a framework tutorial. What I want to tell you is a **story**: the story of backend engineering. Specifically, I want to tell you four things.
+
+1. **The philosophies behind backend engineering**: why things are designed the way they are.
+2. **The big questions** that backend engineering exists to answer.
+3. **The inner workings**: what is actually happening beneath the surface.
+4. **The collaborations between different components and machines**: how the separate parts of a system, often running on separate computers, work together.
+
+I am going to narrate, and my narration has two jobs. The first is to help you *see the big picture of a production-grade backend*, not a toy example but the kind of system that runs real products for real people. The second is to help you *appreciate the concepts that are abstracted away* by the things you use every day: your **languages**, your **runtimes**, your **frameworks** and your **libraries**.
+
+If you remember only one thing from this chapter, let it be the phrase I wrote on the board: **story and philosophy**. That is what this first stage is.
+
+<Callout kind="note" title="Note — what I mean by “abstracted”">
+
+To *abstract* something is to hide its details behind a simpler surface. Think of a car’s steering wheel: you turn it without thinking about the rack, the pinion or the tie rods. Software is built from layer upon layer of steering wheels like that. They let you move fast. But the day something breaks, or the day you have to make a careful design decision, you need to know what the wheel is connected to. My job is to lift the cover and show you the machinery, so that your tools stop being magic and start being understandable.
+
+</Callout>
+
+## Going deeper: The Layers Beneath Your Code
+
+I just named four kinds of tools that hide things from you. Let me slow down on each one, because this whole book is, in a way, me peeling these layers back one at a time.
+
+| Layer | What it is | Examples | What it hides from you |
+| --- | --- | --- | --- |
+| Language | The grammar you write instructions in | JavaScript, TypeScript, Go, Python, Java | Machine instructions, memory layout, how values become bytes |
+| Runtime | The program that runs your code and gives it an environment | Node.js (V8 plus an event loop), the Go runtime (scheduler, garbage collector), CPython | Threads, scheduling, memory management, system calls |
+| Framework | A structure that calls *your* code at the right moment | Express, Fastify, NestJS; FastAPI, Django; Gin, Echo; Spring | Parsing HTTP, routing, middleware chains, error responses |
+| Library | A toolbox of functions that *you* call | A database driver, a JSON parser, a password hasher | Network protocols, encoding rules, cryptography |
+
+Here is the rule of thumb I give every student: **you call a library, but a framework calls you.** With a library, you stay in charge and reach for a tool when you need it. With a framework, you fill in the blanks of a structure somebody else designed. Neither is better. They simply hide different things.
+
+Picture a request reaching your backend. Bytes arrive at the machine’s network card. The operating system assembles them into a connection. The runtime hands that connection to your program. The framework parses it into a request object, decides which of your functions should handle it, and runs your middleware first. Your handler calls a library to talk to the database, and that library speaks the database’s own protocol over yet another connection. Then the answer travels all the way back.
+
+```stack title="The layers a request climbs before your handler runs" flow="Response|Request"
+You | Your handler | the only layer most beginners ever see {accent}
+Framework | Express, FastAPI, Gin | parses HTTP, routes, runs middleware
+Runtime | Node.js, CPython, Go | event loop or scheduler, memory, GC
+Kernel | Operating system | TCP connections, sockets, files
+NIC | Network card | packets arrive off the wire
+```
+
+The request climbs up the right-hand side; the response goes back down the left. Most beginners only ever see the top row. By the end of this book, I want you to see every one of them, and the second journey your handler starts when it calls the database.
+
+<Callout kind="interview" title="Interview question">
+
+"What is the difference between a library and a framework?" The short answer is **inversion of control**. Your code calls a library (`bcrypt.hash(password)`); a framework calls your code (Express calls your route handler when a matching request arrives). A good follow-up to have ready: a framework can be swapped only by rewriting the code around it, which is why choosing one is a bigger decision than choosing a library.
+
+</Callout>
+
+<MCQ q="Which of these is a framework rather than a library?" options={["pgx, the Go driver for PostgreSQL", "Express, the Node.js web framework", "bcrypt, a password-hashing package", "A JSON parser"]} answer={1}>
+
+Express owns the request loop: it receives the request, decides which of your functions to run, and calls it. The other three are toolboxes that your own code calls when it needs them.
+
+</MCQ>
+
+## Seeing Past the Tools
+
+I think of this first stage as **the first step towards becoming a backend engineer with language-agnostic skills**. By that I mean skills that go *beyond frameworks*, beyond whichever library you happen to work with every day.
+
+Here is the order I believe in. First, the foundations have to be clear. Once they are, you start to notice **the common patterns behind every backend application**: the same shapes appearing again and again, no matter the language. You understand the philosophies. You see **how the dots connect together**. And *that* is the best time to talk about implementation: to see how all these principles come together into a complete backend application, and how they look and behave in real code.
+
+So yes, I am deliberately making you wait for code. Code makes the most sense to someone who already knows what it is trying to do.
+
+<Callout kind="note" title="Note — “language-agnostic”">
+
+A skill is *language-agnostic* when it does not depend on the language you write. How to design a sensible API, how a transaction protects your data, why a cache can hand you stale results: all of that carries over whether you write JavaScript, Go, Python or Java. The syntax changes; the reasoning does not. And frameworks rise and fall within a few years, while the principles underneath them barely move.
+
+</Callout>
+
+## Going deeper: One Pattern, Three Languages
+
+Let me show you what I mean by a "common pattern." Here is about the smallest server I can write: it answers a request for a list of users. Pick a tab; your choice is remembered across the whole site.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="server.js (Express 5)"
+import express from 'express';
+
+const app = express();
+
+app.get('/users', (req, res) => {
+  res.json([{ id: 1, name: 'Ayesha' }]);
+});
+
+app.listen(8080);
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="main.py (FastAPI)"
+from fastapi import FastAPI
+
+app = FastAPI()
+
+
+@app.get("/users")
+async def list_users():
+    return [{"id": 1, "name": "Ayesha"}]
+
+# Run it with:  uvicorn main:app --port 8080
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="main.go (net/http, Go 1.22+)"
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+func listUsers(w http.ResponseWriter, r *http.Request) {
+	users := []map[string]any{{"id": 1, "name": "Ayesha"}}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(users)
+}
+
+func main() {
+	http.HandleFunc("GET /users", listUsers)
+	http.ListenAndServe(":8080", nil)
+}
+```
+
+</Tab>
+</Tabs>
+
+They look different, don’t they? But look closer and you will find the same five ideas in all three. A server **listens on a port**. A **route** pairs an HTTP method and a path with a **handler**. The handler receives a **request** and writes a **response**. The data is **serialised** into JSON before it leaves. Once you understand those ideas, you can read any of these programs, and you can pick up a fourth language’s version in an afternoon. Every one of those ideas gets its own chapter later.
+
+And from the outside, nobody can tell which one you wrote. Here is the Go server answering:
+
+```text title="curl -i http://localhost:8080/users  (the Go server)" frame="terminal"
+$ curl -i http://localhost:8080/users
+HTTP/1.1 200 OK
+Content-Type: application/json
+Date: Sat, 12 Dec 2026 09:41:07 GMT
+Content-Length: 27
+
+[{"id":1,"name":"Ayesha"}]
+```
+
+Run the Express version and you get the same status line and the same JSON, plus a few headers Express adds on its own (`X-Powered-By: Express` and an `ETag`); Uvicorn adds `server: uvicorn`. The 27 bytes are the 26 bytes of JSON plus the newline Go’s encoder writes at the end. The client only ever sees **HTTP**, which is exactly why the next chapters start there.
+
+<Callout kind="try" title="Try it yourself">
+
+Pick the language you know least, install it, and run its tab above. Then call it with `curl -i` and compare the headers with the output here. Ten minutes of this teaches you more about "language-agnostic" than anything I can write.
+
+</Callout>
+
+<Ornament />
+
+## The Three Stages of Our Journey
+
+Now let me lay out the whole journey I have planned for you. There are three stages, and I want you to write their names down.
+
+| Stage | Name | What we do |
+| --- | --- | --- |
+| 1 | Story and philosophy | This book. The concepts, philosophies and inner workings common to every backend, independent of language. |
+| 2 | Implementation | A separate series. We take each principle into a specific language and its ecosystem and explore it in real code. |
+| 3 | Production level projects | Everything comes together in complete, end-to-end projects built to industry standards and best practices. |
+
+If the order feels familiar, it should. It is how expertise is built in almost any craft: first understanding, then technique, then real work. A medical student learns anatomy before surgical skills, and practises those skills long before operating on a patient. I am asking you to do the same with backend engineering.
+
+## Stage Two: From Principles to Practice
+
+The second stage is **implementation**, and this is the point where we finally have to choose a language, an ecosystem. Until then, the language does not matter. From there on, it does.
+
+I plan to do this stage **twice**: once in **Node.js** and once in **Go**. Why those two? Honestly, because they are the two languages I have *first-hand experience* in, the two I work with every day. I would rather teach you what I actually practise than something I have only read about.
+
+That stage will be **its own series**, separate from this one. In it, I will pick up each principle from this book and go deep on it in that language and its surrounding ecosystem. So *most chapters here will have a matching implementation lesson there*. Think of them as two books meant to be read side by side: one explains the idea, the other shows it in code.
+
+Let me give you a concrete example. One of the principles we will cover here is **databases**: **drivers**, **migrations**, and all the surrounding concepts a backend engineer deals with day to day. In the Node.js series and the Go series, each will have an implementation of that topic. We will go deep into **PostgreSQL** with the JavaScript driver **postgres.js** on one side and the Go driver **pgx** on the other, and cover every single concept around them.
+
+## Going deeper: Node.js and Go
+
+I like this pair for a reason beyond my own habits. Both are popular for backend work, yet they solve the same problems in very different ways, which makes seeing one principle in both especially instructive.
+
+|   | Node.js | Go |
+| --- | --- | --- |
+| What it is | A JavaScript runtime built on Chrome’s V8 engine, released in 2009 | A compiled language created at Google, announced in 2009 |
+| Typing | Dynamic (JavaScript); static types optional through TypeScript | Static types checked by the compiler |
+| How code runs | V8 interprets your code first, then compiles the hot parts to machine code just in time | Compiled ahead of time into one native binary |
+| Many requests at once | One JavaScript thread, an event loop and non-blocking I/O | Goroutines: lightweight threads the runtime schedules across all CPU cores |
+| Ecosystem | npm, the largest package registry; Express, Fastify, NestJS | A strong standard library; Gin, Echo, chi |
+| Same language as the frontend? | Yes, JavaScript or TypeScript on both sides | No |
+
+Keep an eye on the concurrency row. When we get to [concurrency](/backend/concurrency/) and [scaling](/backend/scaling-part-1/), I will show you *why* an event loop and goroutines can both juggle thousands of requests, and where each one struggles. That is exactly what I mean by language-agnostic: you learn the problem first, then you see two different answers to it.
+
+## Going deeper: Databases, Drivers and Migrations
+
+In that example I threw three terms at you in one breath. Let me unpack them.
+
+### PostgreSQL
+
+**PostgreSQL**, usually just "Postgres," is a free, open-source **relational database**. Your data lives in tables of rows and columns, tables relate to each other through keys, and you ask questions in **SQL**. It grew out of a project at the University of California, Berkeley in the 1980s, and today it is one of the most widely used databases in the world, trusted for its reliability and its strictness with data.
+
+### Drivers
+
+Your program cannot just "open" a database the way it opens a file. The database is a separate program, often on a separate machine, and it speaks its own network protocol. A **driver** is the library that speaks that protocol for you: it opens connections, sends your queries, and turns the replies into values your language understands. **postgres.js** does that in JavaScript; **pgx** does it in Go. Good drivers also keep a **connection pool**, a handful of open connections they reuse, because opening a fresh one for every request is slow.
+
+Here is what one line of your code turns into. This is PostgreSQL’s real **extended query protocol**, the messages that drivers such as pgx and postgres.js exchange with the server on port 5432 when you run a parameterised query:
+
+```sequence title="What a driver does when your handler runs one query"
+H: Your handler [code]
+P: Driver + pool [code] (pgx, postgres.js)
+D: PostgreSQL [db] (port 5432)
+H -> P: query(sql, [42])
+note over P: Borrows an open connection
+P -> D: Parse, Bind, Describe, Execute, Sync
+    Parse: SELECT name FROM users WHERE id = $1
+    Bind: $1 = 42
+D --> P: ParseComplete, BindComplete {ok}
+    RowDescription: name text
+    DataRow: Ayesha
+    CommandComplete: SELECT 1
+    ReadyForQuery: idle
+P --> H: [{ name: 'Ayesha' }]
+note over P: Returns the connection to the pool
+```
+
+Notice two things. The SQL text and the value `42` travel in **separate messages** (`Parse` and `Bind`), which is why parameterised queries are immune to SQL injection. And the connection is **borrowed and returned**, never opened and closed per query. We will meet both again in the [databases](/backend/databases-postgres/) and [security](/backend/security/) chapters.
+
+### Migrations
+
+Over its life, your database’s structure will change: a new table here, an extra column there. A **migration** is one such change, written as a versioned file and applied in order, so that every copy of the database (your laptop, your teammate’s, staging, production) ends up the same shape in the same way. A migration usually has two halves, one to apply the change and one to undo it:
+
+```sql title="A migration and its reverse"
+-- 0002_add_phone_to_users.up.sql
+ALTER TABLE users ADD COLUMN phone TEXT;
+
+-- 0002_add_phone_to_users.down.sql
+ALTER TABLE users DROP COLUMN phone;
+```
+
+The migration tool records which versions it has already applied in a table of its own inside the database, so running it twice is harmless: it only applies what is new. Without migrations, database changes get made by hand, remembered by nobody, and can never be repeated reliably. That is exactly the kind of fragility a production system cannot afford.
+
+<Callout kind="production" title="In production">
+
+Never edit a migration that has already run in production. Other databases (staging, your teammates’ laptops) have recorded it as applied and will never run your edited version, so the copies quietly drift apart. Write a new migration instead. And remember that a `down` migration which drops a column also drops its data: in production, "undo" usually means a new forward migration.
+
+</Callout>
+
+## Stage Three: Where Everything Comes Together
+
+The third stage is where everything comes together: all the concepts, all the language-specific deep dives, all the philosophies.
+
+This is where we build **production-grade projects from end to end**, with all the **industry standards and best practices** applied. I plan to build quite a few of them, and you can follow along if you want; that choice is yours. On the board I simply write: **production level projects**.
+
+## Going deeper: What "Production-Grade" Means
+
+I keep saying "production," so let me pin it down. Production is the environment where real users depend on your software. Something that works on your laptop is a prototype. A production-grade system is one you can trust with other people’s data, money and time. That means it handles far more than the happy path. Here is the checklist I carry in my head, and almost every line of it has its own chapter later in this book.
+
+| Quality | The question it asks | Where I cover it |
+| --- | --- | --- |
+| Correct input handling | Is every request checked before it is trusted? | [Validations and transformations](/backend/validation-and-transformation/) |
+| Security | Who is this, what may they do, and what attacks are we exposed to? | [Authentication and authorization](/backend/authentication-and-authorization/); [Backend security](/backend/security/) |
+| Error handling | When something fails, does the system fail safely and clearly? | [Error handling and fault tolerance](/backend/error-handling/) |
+| Configuration | Can the same code run in development, staging and production? | [Configuration management](/backend/configuration/); [The Twelve-Factor App](/backend/twelve-factor-app/) |
+| Observability | Can we see what it is doing, and get alerted when it misbehaves? | [Logging, monitoring and observability](/backend/observability/) |
+| Performance | Does it stay fast as load grows? | [Caching](/backend/caching/); [Scaling and performance](/backend/scaling-part-1/); [Concurrency](/backend/concurrency/) |
+| Safe change | Can we deploy without dropping requests or losing work? | [Graceful shutdown](/backend/graceful-shutdown/); [DevOps](/backend/devops/) |
+| Confidence | Do we know it works before users find out it doesn’t? | [Testing](/backend/testing/) |
+| Clear contracts | Do clients know exactly how to talk to it? | [REST API design](/backend/rest-api-design/); [OpenAPI](/backend/openapi/) |
+
+<Ornament />
+
+## My Promise to You
+
+So what is waiting at the end? Here is my promise, and it comes with conditions. *If you decide to take this journey*, *if you internalise everything*, and *if you follow along with all the projects*, then you should be able to **safely call yourself a backend engineer**.
+
+And I mean more than a title. I mean you will be able to go out there and **build real systems**:
+
+- **Systems that scale**: systems that start from **zero users** and grow to **a million users**.
+- **Systems that people can maintain over a long period of time**: systems that stay workable, understandable and changeable long after the day you wrote them.
+
+Notice the word I chose: *internalise*. Watching every lesson is not the condition. Absorbing the ideas until they become your own way of thinking is. And notice the two qualities I named, scale and maintainability. Both are about a system’s whole life, not just its launch day.
+
+With those expectations set, let’s start.
+
+## Going deeper: From Zero to a Million Users
+
+What actually changes as a system grows? Every product takes its own path, but most pass through stages like these. Each stage exists to fix the bottleneck of the one before it.
+
+| Stage | Rough scale | What the system looks like |
+| --- | --- | --- |
+| 1 | First users | One server runs the application and the database together. Simple, cheap, and perfectly fine. |
+| 2 | Hundreds to thousands | The database moves to its own machine so the two stop fighting over memory and CPU. Backups get serious. |
+| 3 | Tens of thousands | A cache keeps hot data in memory; slow jobs (emails, image processing) move to background queues. |
+| 4 | Hundreds of thousands | Several identical servers sit behind a load balancer. Files move to object storage. Read replicas share the database load. |
+| 5 | A million and beyond | Careful monitoring, autoscaling, search engines for heavy queries, and patient work on the slowest parts. |
+
+Here is roughly what stage four looks like once it is drawn out. Every box on it is a chapter of this book:
+
+```arch title="Stage four: a common shape for a few hundred thousand users"
+direction down
+users: Users [browser] (web and mobile apps)
+cdn: CDN [cdn] (static files, images)
+lb: Load balancer [lb] (TLS, health checks)
+app: App servers [server] (identical, stateless copies)
+s3: Object storage [storage] (uploads)
+cache: Redis [cache] (sessions, hot data)
+db: Postgres primary [db] (every write)
+replica: Read replica [db] (heavy reads)
+queue: Job queue [queue]
+worker: Workers [worker] (emails, thumbnails)
+users -> cdn: files
+users => lb: API calls
+cdn -> s3: on a miss
+lb -> app {main}
+app -> cache
+app -> db: writes {main}
+app -> replica: reads
+db ~> replica: replication
+app ~> queue: enqueue
+queue -> worker
+worker -> s3
+```
+
+Don’t memorise the numbers; they vary enormously. Memorise the habit: **measure, find the bottleneck, fix that bottleneck, repeat.** The chapters on [caching](/backend/caching/), [task queues](/backend/task-queues/), [search](/backend/full-text-search/), [object storage](/backend/object-storage-part-1/) and [scaling](/backend/scaling-part-2/) each teach you one of those moves.
+
+```state title="The habit behind every stage"
+m: Measure
+f: Find the bottleneck
+x: Fix that one thing
+m -> f
+f -> x
+x -> m: repeat
+```
+
+## Going deeper: Built to Be Maintained
+
+Here is something nobody told me early enough: most of a successful system’s life is spent being *changed*, not being written. People who never met you will fix its bugs, add its features and keep it running for years. A maintainable system is one they can understand and change without fear. These habits make that possible:
+
+- **Clear structure**: requests flow through predictable layers (routes, handlers, services, data access), so everyone knows where a piece of logic belongs.
+- **Consistent conventions**: the same naming, error formats and patterns everywhere, so learning one part teaches you the rest.
+- **Tests**: a safety net that tells you the moment a change breaks something.
+- **Documentation and contracts**: API specifications and written decisions that outlive anyone’s memory.
+- **Observability**: logs and metrics that explain what the system did, so you diagnose instead of guess.
+- **Automation**: builds, tests and deployments that run the same way every time, with no secret steps only one person knows.
+
+## Going deeper: The Map of This Book
+
+Here is the whole road ahead: thirty chapters, grouped into the same seven modules you see in the sidebar.
+
+```stack title="The road ahead: thirty chapters in seven modules"
+1–4 | Foundations | what a backend is, how to study it {accent}
+5–10 | HTTP and the request lifecycle | from bytes on the wire to a handler
+11–15 | API design and data | REST, Postgres, caching, queues, search
+16–19 | Production readiness | errors, config, observability, shutdown
+20–23 | Security, scale, concurrency | defending and growing a system
+24–26 | Files and testing | object storage, tests you can trust
+27–30 | Contracts and delivery | twelve factors, OpenAPI, webhooks, DevOps
+```
+
+| Module | Chapters |
+| --- | --- |
+| Foundations | 1 Walk the path · 2 [What is a backend?](/backend/what-is-a-backend/) · 3 [Why first principles?](/backend/why-first-principles/) · 4 [The roadmap](/backend/roadmap/) |
+| HTTP and the request lifecycle | 5 [HTTP](/backend/http/) · 6 [Routing](/backend/routing/) · 7 [Serialization](/backend/serialization/) · 8 [Authentication and authorization](/backend/authentication-and-authorization/) · 9 [Validation and transformation](/backend/validation-and-transformation/) · 10 [Controllers, services, repositories, middleware and context](/backend/controllers-services-repositories/) |
+| API design and data | 11 [REST API design](/backend/rest-api-design/) · 12 [Databases with Postgres](/backend/databases-postgres/) · 13 [Caching](/backend/caching/) · 14 [Task queues](/backend/task-queues/) · 15 [Full-text search](/backend/full-text-search/) |
+| Production readiness | 16 [Error handling](/backend/error-handling/) · 17 [Configuration](/backend/configuration/) · 18 [Observability](/backend/observability/) · 19 [Graceful shutdown](/backend/graceful-shutdown/) |
+| Security, scale and concurrency | 20 [Security](/backend/security/) · 21 [Scaling, part one](/backend/scaling-part-1/) · 22 [Scaling, part two](/backend/scaling-part-2/) · 23 [Concurrency](/backend/concurrency/) |
+| Files and testing | 24 [Object storage, part one](/backend/object-storage-part-1/) · 25 [Object storage, part two](/backend/object-storage-part-2/) · 26 [Testing](/backend/testing/) |
+| Contracts and delivery | 27 [The Twelve-Factor App](/backend/twelve-factor-app/) · 28 [OpenAPI](/backend/openapi/) · 29 [Webhooks](/backend/webhooks/) · 30 [DevOps](/backend/devops/) · [Epilogue](/backend/epilogue/) |
+
+## Going deeper: How to Study With Me
+
+I asked you to *internalise* this material. Here is how I would do that if I were in your seat:
+
+1. **Explain it back.** After each chapter, explain its main idea in a few sentences without looking. Wherever you get stuck is where to reread.
+2. **Always ask "why?"** For every rule I give you, ask what problem it solves and what would break without it. The philosophy lives in that answer.
+3. **Connect it to tools you know.** When I explain a concept, go and find where your favourite framework hides it.
+4. **Draw the request.** Sketch the path of one request through the system: client, network, server, database and back. Update the sketch as you learn. The [next chapter](/backend/what-is-a-backend/) draws the first version with you.
+5. **Build something small.** A tiny server in any language gives every later idea somewhere to land.
+6. **Be patient with theory.** Some chapters will feel far from code. They are laying the ground the later chapters stand on.
+
+## Looking Back
+
+Short as this opening is, it carries everything I believe about teaching this subject.
+
+<KeyPoints title="Remember">
+
+- **Orientation first.** I set expectations before teaching anything, so every later lesson has a place on the map.
+- **Principles before code.** I hold back implementation until the foundations and patterns are clear, because that is the best time to see principles turn into code.
+- **You call a library; a framework calls you.** Languages, runtimes, frameworks and libraries each hide a different layer, all the way down to the network card.
+- **One pattern, any language.** Listen on a port, route method and path to a handler, read a request, serialise a response.
+- **Drivers speak the database’s protocol** and pool connections; **migrations** change the schema in versioned, repeatable steps.
+- **Teaching from practice.** I implement in Node.js and Go because those are the languages I use every day.
+- **Production as the standard.** The destination is not a demo. It is real systems that scale from zero to a million users and stay maintainable for years: measure, find the bottleneck, fix it, repeat.
+
+</KeyPoints>
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Backend | The part of a system that runs on servers: it receives requests, applies business rules, stores and retrieves data, and sends responses. |
+| Abstraction | A simpler surface that hides complicated details underneath. |
+| Language-agnostic | Not tied to any one programming language. |
+| Runtime | The program that executes your code and gives it access to the machine (for example Node.js). |
+| Framework | A structure that calls your code at the right moments (for example Express or Gin). |
+| Library | A collection of functions your code calls when it needs them. |
+| Inversion of control | The framework, not your code, decides when your functions run. |
+| Handler | The function that receives one request and produces its response. |
+| Ecosystem | A language with its tools, package registry, libraries and community. |
+| PostgreSQL | A popular open-source relational database. |
+| Driver | A library that lets a program talk to a database over its protocol. |
+| Connection pool | A set of open database connections that a program borrows and returns instead of reopening. |
+| Migration | A versioned, repeatable change to a database’s structure. |
+| Production | The live environment that real users depend on. |
+| Production-grade | Built to production standards: secure, reliable, observable, tested and maintainable. |
+| Scalability | A system’s ability to handle growing load by adding resources. |
+| Read replica | A copy of the database that follows the primary and serves read-only queries. |
+| Maintainability | How easily people can understand, fix and change a system over time. |
+
+## Check Your Understanding
+
+<MCQ q="You edit a migration that already ran in production, then deploy. What happens on the production database?" options={["The tool notices the edit and re-applies the migration", "Nothing: the version is already recorded as applied, so the edited file never runs", "The tool rolls back with the down migration, then applies the new version", "The database rejects the deploy"]} answer={1}>
+
+Migration tools track **versions**, not file contents. Some (Flyway, for example) refuse to continue when an applied file’s checksum changes, but none re-applies it for you. The edited migration is skipped, so production and every fresh database now have different schemas. Always add a new migration instead.
+
+</MCQ>
+
+<MCQ q="In the PostgreSQL protocol diagram, why is a parameterised query safe from SQL injection?" options={["The driver escapes quotes in the value before sending it", "The SQL text and the values travel in separate messages, so a value can never be read as SQL", "PostgreSQL refuses any value that contains a quote", "The connection pool filters dangerous input"]} answer={1}>
+
+`Parse` carries the SQL with a `$1` placeholder; `Bind` carries the value. The server has already parsed the statement before it ever sees the value, so the value is only ever data.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="What two words describe this first stage, and what four things did I promise it would tell you?">
+
+"Story and philosophy." The philosophies behind backend engineering, its big questions, its inner workings, and the collaborations between components and machines.
+
+</Question>
+
+<Question q="Name the four kinds of tools I said hide concepts from you.">
+
+Languages, runtimes, frameworks and libraries.
+
+</Question>
+
+<Question q="List the layers a request climbs from the wire to your handler, and what each does.">
+
+The network card receives packets; the operating system’s kernel assembles them into a TCP connection; the runtime (Node.js, CPython, the Go runtime) hands the connection to your program; the framework parses HTTP, routes the request and runs middleware; finally your handler runs.
+
+</Question>
+
+<Question q="What five ideas appear in the Express, FastAPI and Go servers alike?">
+
+Listening on a port; a route pairing a method and path with a handler; the handler receiving a request; the handler writing a response; serialising the data to JSON.
+
+</Question>
+
+<Question q="Why do I put implementation *after* the foundations instead of before?">
+
+Because once the foundations are clear and you can see the common patterns, that is the best time to see principles turn into real code.
+
+</Question>
+
+<Question q="Which two languages will the implementation stage use, and why those two?">
+
+Node.js and Go, because they are the languages I have first-hand experience in and use every day.
+
+</Question>
+
+<Question q="In my database example, which driver goes with Node.js and which with Go?">
+
+postgres.js with Node.js and pgx with Go, both talking to PostgreSQL.
+
+</Question>
+
+<Question q="What does a connection pool save, and why does it matter for a backend?">
+
+The cost of opening a new database connection (a TCP handshake, often TLS, and authentication) for every query. A backend may handle thousands of requests a second, so it borrows a connection for a few milliseconds and returns it instead.
+
+</Question>
+
+<Question q="What three conditions did I attach to my promise that you can call yourself a backend engineer?">
+
+That you take the journey, internalise everything, and follow along with all the projects.
+
+</Question>
+
+<Question q="What two qualities must the systems you build have?">
+
+They must scale (from zero users to a million) and be maintainable over a long period of time.
+
+</Question>
+
+<Question q="What is the one habit behind every stage of growth from zero to a million users?">
+
+Measure, find the bottleneck, fix that bottleneck, repeat.
+
+</Question>
+
+</Quiz>
+
+## Further Reading
+
+<Reading>
+
+- [Go: Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements): the official post on the method-and-path patterns (`"GET /users"`) used above.
+- [Node.js: The Event Loop, Timers and process.nextTick()](https://nodejs.org/en/learn/asynchronous-work/event-loop-timers-and-nexttick): how Node.js runs many requests on one thread.
+- [FastAPI documentation](https://fastapi.tiangolo.com/): the tutorial is one of the best-written in any framework.
+- [PostgreSQL: Frontend/Backend Protocol](https://www.postgresql.org/docs/current/protocol.html): the messages a driver exchanges with the server, including the extended query flow.
+- [The Twelve-Factor App](https://12factor.net/): a short, influential list of what makes a service easy to deploy and maintain. We give it a full chapter later.
+
+</Reading>
+
+## Chapter Summary
+
+| Point | In short |
+| --- | --- |
+| Why this chapter | To set expectations and explain how to learn before any technical content. |
+| This book | The story and philosophy of backend engineering: philosophies, big questions, inner workings, and collaboration between components and machines. |
+| Why it matters | It shows the big picture of a production-grade backend and the concepts hidden by languages, runtimes, frameworks and libraries. |
+| The layers | Network card → kernel → runtime → framework → your handler; you call a library, a framework calls you. |
+| One pattern | Port, route, handler, request, response, JSON: identical ideas in Express, FastAPI and Go. |
+| Kind of skill | Language-agnostic: beyond frameworks and libraries, built on common patterns. |
+| Stage 2 | Implementation series in Node.js and Go; most chapters get a matching lesson (for example, Postgres with postgres.js and pgx). |
+| Data basics | Drivers speak the database protocol and pool connections; migrations are versioned, never edited after they run. |
+| Stage 3 | Several production-grade, end-to-end projects built to industry standards; following along is your choice. |
+| Growth | One server → separate database → cache and queues → load-balanced copies, replicas, object storage → monitoring and autoscaling. |
+| The promise | Take the whole journey and you can call yourself a backend engineer who builds systems that scale from zero to a million users and stay maintainable for years. |

@@ -1,0 +1,941 @@
+---
+title: "Networking and Protocols"
+kind: concepts
+number: 8
+module: building-blocks
+summary: "The layers, handshakes and protocols every request rides on: headers and MTUs, TCP and UDP, TLS 1.3, HTTP/2 and HTTP/3, API styles on the wire, checksums, and batching."
+concepts:
+  - { id: "osi-model", title: "The OSI Model and Encapsulation", type: interactive }
+  - { id: "tcp-udp", title: "TCP vs UDP", type: interactive }
+  - { id: "handshakes", title: "TCP and TLS Handshakes", type: flow }
+  - { id: "http-versions", title: "HTTP/1.1 vs HTTP/2 vs HTTP/3", type: interactive }
+  - { id: "api-styles", title: "REST vs GraphQL vs gRPC", type: flow }
+  - { id: "checksums", title: "Checksums and Data Integrity", type: interactive }
+  - { id: "latency-throughput", title: "Latency vs Throughput: Batching", type: interactive }
+---
+
+<Outcomes>
+
+- Say what each layer adds to a packet, and why a 50-byte message costs 142 bytes on the wire.
+- Explain how TCP numbers, acknowledges and retransmits bytes, and why closed connections linger in TIME_WAIT.
+- Read a TLS 1.3 handshake field by field, and count the round trips before the first response byte.
+- Describe HTTP/2 frames and streams, and how a client discovers HTTP/3.
+- Show what REST, GraphQL and gRPC look like on the wire, and set a deadline on a gRPC call.
+- Choose between a CRC, a hash and an HMAC, and say where an integrity check must live.
+- Build a batcher that flushes at N items or T milliseconds, and predict what it does to latency and throughput.
+
+</Outcomes>
+
+## The OSI Model and Encapsulation
+
+<Lead>Network communication is organised in layers. On the way down, each layer wraps the data from the layer above in its own header; on the way up, each layer unwraps it. Step a request through all seven layers and watch the packet grow.</Lead>
+
+<Viz kind="osi" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Layer 7 Application (HTTP, DNS), 6 Presentation (encoding, TLS), 5 Session.
+- Layer 4 Transport (TCP/UDP): ports, ordering, retransmission.
+- Layer 3 Network (IP): addresses and routing between networks.
+- Layer 2 Data link (Ethernet, Wi-Fi): frames between neighbouring devices (MAC addresses).
+- Layer 1 Physical: bits as electrical, optical or radio signals.
+- The practical TCP/IP model merges these into four layers: application, transport, internet, link.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>A shared vocabulary: "L4 load balancer", "L7 firewall".</Pro>
+  <Con>Real protocols blur the boundaries (TLS, QUIC).</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+A device can only act on the headers it unwraps. A switch reads Ethernet addresses, a router reads the IP header, an L4 load balancer reads IP and port numbers, and only something that terminates TLS can read a URL. A few header sizes set real limits:
+
+| Layer | Header | Limit it sets |
+| --- | --- | --- |
+| Ethernet (L2) | 14 bytes, plus a 4-byte CRC at the end | 1,500 bytes of payload per frame (the MTU) |
+| IPv4 (L3) | 20 bytes (IPv6: 40) | Addresses, TTL, fragmentation |
+| TCP (L4) | 20 bytes, 32 with the usual timestamps option | Payload per segment (MSS): 1,500 − 20 − 20 = 1,460 bytes |
+| UDP (L4) | 8 bytes | At most 65,507 bytes per datagram over IPv4 |
+| TLS 1.3 record | 5-byte header, plus a 16-byte tag and a 1-byte type | At most 16 KB of plaintext per record |
+
+```packet title="The IPv4 header (20 bytes without options)"
+0-3: Version
+4-7: IHL
+8-13: DSCP
+14-15: ECN
+16-31: Total length
+32-47: Identification
+48-50: Flags
+51-63: Fragment offset
+64-71: TTL {warn}
+72-79: Protocol
+80-95: Header checksum
+96-127: Source address {accent}
+128-159: Destination address {accent}
+```
+
+The Protocol field says what comes next (6 is TCP, 17 is UDP). TTL drops by one at every router, and a packet that reaches zero is discarded, which is how routing loops end and how `traceroute` works.
+
+### Worked example: what small messages cost
+
+```text title="One 50-byte JSON message, over TLS 1.3, TCP, IPv4 and Ethernet"
+TLS record   5 header + 50 data + 1 type + 16 tag    =  72 bytes
+TCP          header with timestamps                  + 32
+IPv4         header                                  + 20
+Ethernet     header + CRC                            + 18
+Frame                                                = 142 bytes for 50 bytes of data: 35% useful
+
+A full segment: 1,448 data bytes in a 1,518-byte frame ≈ 95% useful
+```
+
+This is why chatty protocols that send many tiny messages waste bandwidth and CPU, and why batching (the last section) pays off.
+
+<Callout kind="production" title="MTU black holes">
+
+Tunnels shrink the MTU: VXLAN overlays in Kubernetes add 50 bytes, WireGuard's default interface MTU is 1,420. Path MTU discovery finds the smaller size through ICMP "fragmentation needed" (IPv6: "packet too big") messages. If a firewall drops those, the handshake and small requests work, but any response bigger than the path's MTU silently disappears and the connection hangs. Allow those ICMP messages, or clamp the TCP MSS at the tunnel edge.
+
+</Callout>
+
+### Common mistakes
+
+- **Expecting an L4 load balancer to route by path or header.** It never decrypts or parses HTTP; use an L7 proxy for that.
+- **Assuming 1,500 bytes everywhere.** Overlays, VPNs and PPPoE links all have smaller MTUs.
+
+<UseWhen>When reasoning about what a component can see: an L4 balancer sees IPs and ports; an L7 proxy sees URLs and headers.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Know which layer each component works at; it explains what it can route on.
+
+</Callout>
+
+<Related>[Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/)</Related>
+
+## TCP vs UDP
+
+<Lead>TCP delivers a reliable, ordered byte stream by numbering packets, acknowledging them and retransmitting losses. UDP just sends datagrams: no handshake, no ordering, no retries. Send packets over a lossy network and compare what each application receives, and when.</Lead>
+
+<Viz kind="tcpudp" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- TCP: three-way handshake, sequence numbers, acknowledgements, retransmission timeouts, flow and congestion control.
+- Head-of-line blocking: one lost TCP segment holds back every later byte until it is retransmitted.
+- UDP: each datagram is independent; the application deals with loss and order (or does not care).
+- QUIC (HTTP/3) builds reliable, multiplexed streams on top of UDP.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>TCP: correctness for free. UDP: lowest latency, no connection state.</Pro>
+  <Con>TCP: latency under loss, handshake cost. UDP: you must handle loss yourself.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+- **TCP numbers bytes, not packets.** Each side picks a random initial sequence number; every byte after it has a number. An ACK carries the number of the next byte expected, so one ACK confirms everything before it. SACK blocks report data received beyond a gap.
+- **Loss is detected two ways.** Three duplicate ACKs trigger a fast retransmit after about one round trip. Otherwise a retransmission timer fires: RFC 6298 recommends at least 1 second, and Linux uses 200 ms as its minimum.
+- **Flow control** stops a fast sender from overrunning a slow receiver: each ACK advertises how many more bytes the receiver can buffer. Congestion control, which protects the network instead, is covered in the advanced networking chapter.
+- **Closing takes four messages,** a FIN and an ACK in each direction. The side that closes first then waits in **TIME_WAIT** for twice the maximum segment lifetime (60 seconds on Linux), so a stray packet from the old connection cannot be mistaken for part of a new one with the same addresses and ports.
+- **UDP** adds only ports, a length and a checksum to IP: 8 bytes, no connection, no state. Whatever reliability you need (DNS retries, QUIC's streams) is built by the application.
+
+```state title="Closing a TCP connection: who waits, and who leaks"
+est: ESTABLISHED
+fw: FIN_WAIT_1, then FIN_WAIT_2 (our FIN sent)
+tw: TIME_WAIT (60 s on Linux) {warn}
+cw: CLOSE_WAIT (until the app closes) {err}
+la: LAST_ACK
+closed: CLOSED {ok}
+est -> fw: we close first
+fw -> tw: their FIN arrives
+tw -> closed: 2 × MSL later
+est -> cw: they close first
+cw -> la: our app calls close()
+la -> closed: last ACK
+```
+
+Two states cause real incidents. Thousands of sockets in **CLOSE_WAIT** mean your code never closes connections the peer has finished with: a leak. Thousands in **TIME_WAIT** on a client mean it opens and closes connections faster than it should.
+
+### Worked example: running out of ports
+
+A service calls one backend at a single IP and port, opening a new connection per request and closing it first:
+
+```text title="TIME_WAIT arithmetic"
+New connections            500 per second, each closed by the client
+Each waits in TIME_WAIT    60 s
+Sockets in TIME_WAIT       500 × 60 = 30,000
+Ephemeral ports available  32768–60999 (Linux default) = 28,232
+Result                     connect() fails: EADDRNOTAVAIL, "Cannot assign requested address"
+```
+
+Every outgoing connection to the same destination needs a distinct local port, and ports in TIME_WAIT are still taken. The real fix is connection reuse (a pool or keep-alive), which removes the churn entirely. To look at a live host:
+
+```sh frame="terminal"
+ss -s                                    # totals per state, including timewait
+ss -tan state time-wait | wc -l          # TIME_WAIT sockets
+ss -tan state close-wait                 # who is leaking?
+sysctl net.ipv4.ip_local_port_range      # the ephemeral port range
+```
+
+### Common mistakes
+
+- **Old tuning guides.** `net.ipv4.tcp_tw_recycle` broke clients behind NAT and was removed in Linux 4.12. Do not copy it.
+- **Rebuilding TCP on UDP.** If you need every byte in order, use TCP or QUIC; a home-made retry layer usually lacks congestion control.
+- **Message boundaries.** TCP is a byte stream: one `write()` can arrive as two `read()`s and two as one. Frame your messages with a length or a delimiter.
+
+<UseWhen>TCP for APIs, databases and files; UDP for live video, voice, games, DNS and QUIC.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+For a video call, a late frame is useless: dropping it (UDP) beats waiting for it (TCP).
+
+</Callout>
+
+<Related>[Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/)</Related>
+
+## TCP and TLS Handshakes
+
+<Lead>Before the first byte of an HTTPS request, the client and server exchange several round trips to set up a connection and agree on encryption keys. Fewer round trips mean faster first requests, especially far from the server.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",130,190,"client"],["s","Server",650,190,"svc"]],"scenarios":[{"name":"TCP + TLS 1.2","steps":[["c","s","SYN","TCP round trip 1: the client asks to open a connection."],["s","c","SYN-ACK",""],["c","s","ACK + ClientHello","TLS starts: supported ciphers and a random value."],["s","c","ServerHello + certificate","The server proves its identity with a certificate signed by a trusted CA."],["c","s","key exchange + Finished","Round trip 3: both sides derive the same session keys."],["s","c","Finished","","ok"],["c","s","GET / (encrypted)","Only now can the request go: 3 round trips before data.","ok"]]},{"name":"TCP + TLS 1.3","steps":[["c","s","SYN","TCP handshake as before."],["s","c","SYN-ACK",""],["c","s","ACK + ClientHello + key share","TLS 1.3 sends a key share immediately (guessing the group)."],["s","c","ServerHello + key share + cert + Finished","One TLS round trip completes the handshake.","ok"],["c","s","GET / (encrypted)","2 round trips before data. Resumed sessions can even send data in the first flight (0-RTT).","ok"]]},{"name":"QUIC (HTTP/3)","steps":[["c","s","Initial: QUIC + TLS 1.3 hello","QUIC runs over UDP and combines the transport and TLS handshakes."],["s","c","handshake complete","One round trip for a new connection.","ok"],["c","s","GET / (encrypted)","Streams are independent: a lost packet only stalls its own stream. Connections survive IP changes (Wi-Fi to mobile).","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Each round trip costs the network latency: roughly 70–150 ms across an ocean.
+- Connection reuse (keep-alive, pooling) pays the handshake once.
+- CDNs terminate TLS close to users to make handshakes short.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>TLS 1.3 and QUIC cut setup latency substantially.</Pro>
+  <Con>0-RTT data can be replayed; only use it for idempotent requests.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+The TCP SYN already carries more than a request to connect: options for the maximum segment size, selective ACKs, window scaling and timestamps. TLS 1.3 then fits the whole key exchange into one round trip because the client *guesses*: its first message already contains a key share for the group the server will most likely pick.
+
+```wire title="What a TLS 1.3 ClientHello carries (RFC 8446), abridged"
+legacy_version: 0x0303  # Says TLS 1.2, to get past old middleboxes
+random: 32 bytes  # Fresh randomness for the key schedule
+cipher_suites: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, …
+extensions:
+  server_name: api.example.com  # SNI, sent in clear: picks the certificate on a shared IP
+  supported_versions: TLS 1.3, TLS 1.2  # How TLS 1.3 is really negotiated
+  supported_groups: X25519MLKEM768, x25519, secp256r1
+  key_share: X25519MLKEM768, x25519  # Public keys, sent now to save a round trip
+  signature_algorithms: ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, …
+  alpn: h2, http/1.1  # The HTTP version is agreed inside the handshake
+```
+
+The server answers with its own key share, so both sides can derive keys at once and the rest of its flight is already encrypted: the certificate chain, a signature over the handshake proving it holds the private key (CertificateVerify), and Finished. The client checks that the chain leads to a trusted root and that the name it asked for is in the certificate. A wrong guess of group costs one extra round trip (HelloRetryRequest). A session ticket sent at the end lets the next connection skip the certificate and even send 0-RTT early data.
+
+### Worked example: a real handshake, and what round trips cost
+
+`openssl s_client` shows what was negotiated. This run is real, from 12 December 2026:
+
+```wire title="openssl s_client -connect example.com:443 -servername example.com -brief"
+CONNECTION ESTABLISHED
+Protocol version: TLSv1.3  # Chosen through supported_versions
+Ciphersuite: TLS_AES_256_GCM_SHA384  # Encrypts the records from here on
+Peer certificate: CN=example.com
+Hash used: SHA256
+Signature type: ecdsa_secp256r1_sha256  # How the server signed CertificateVerify
+Verification: OK  # Chain and name checked against the local trust store
+Negotiated TLS1.3 group: X25519MLKEM768  # Hybrid key exchange: X25519 plus post-quantum ML-KEM
+```
+
+Round trips decide how long a new user waits. With a 150 ms round trip, a long intercontinental path, the arithmetic is:
+
+```chart bar unit="ms" title="Time to the first response byte at a 150 ms round trip, ignoring server time"
+TCP + TLS 1.2, new connection: 600 {err}
+TCP + TLS 1.3, new connection: 450 {warn}
+TCP + TLS 1.3 with 0-RTT: 300
+QUIC, new connection: 300
+QUIC with 0-RTT: 150 {ok}
+Reused connection: 150 {ok}
+```
+
+The last bar is the cheapest optimisation of all: keep connections open and reuse them. Every mainstream HTTP client can, if you let it:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="reuse.mjs"
+import https from 'node:https';
+
+// fetch() (undici) pools connections per origin by default, and so does the global
+// agent since Node.js 19. A dedicated agent lets you bound the pool:
+const agent = new https.Agent({ keepAlive: true, maxSockets: 50 });
+https.get('https://api.example.com/orders/42', { agent }, (res) => res.resume());
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="reuse.py"
+import requests
+
+# requests.get() builds a new Session, so a new TCP and TLS handshake, on every call.
+session = requests.Session()  # one connection pool, shared by every call below
+for order_id in order_ids:
+    session.get(f"https://api.example.com/orders/{order_id}", timeout=2)
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="reuse.go"
+// Share one Client (and its Transport) for the life of the program.
+var client = &http.Client{Timeout: 2 * time.Second}
+
+resp, err := client.Get("https://api.example.com/orders/42")
+if err != nil {
+	return err
+}
+defer resp.Body.Close()
+io.Copy(io.Discard, resp.Body) // read to EOF, or the connection cannot be reused
+```
+
+</Tab>
+</Tabs>
+
+### Common mistakes
+
+- **A missing intermediate certificate.** Browsers often fill the gap from their cache, so the site "works", while curl, Java and mobile clients fail verification. Serve the full chain.
+- **A new client per request,** which throws the pool away and pays the handshake every time.
+- **Go's idle pool is small by default:** `DefaultTransport` keeps 2 idle connections per host, so a busy client churns connections unless `MaxIdleConnsPerHost` is raised.
+
+<UseWhen>Whenever latency for new connections matters: mobile apps, global users.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Answer "why is the first request slow?" with DNS + TCP + TLS round trips.
+
+</Callout>
+
+<Related>[Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/) · [Ch. 20: Backend Security](/backend/security/)</Related>
+
+## HTTP/1.1 vs HTTP/2 vs HTTP/3
+
+<Lead>Loading a page means fetching many resources. HTTP/1.1 sends them one at a time per connection; HTTP/2 multiplexes them over one TCP connection; HTTP/3 multiplexes over QUIC. A single lost packet affects each very differently. Toggle packet loss and compare when each resource finishes.</Lead>
+
+<Viz kind="hol" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- HTTP/1.1: one request at a time per connection; browsers open \~6 connections per host to compensate.
+- HTTP/2: binary frames, many streams on one connection, header compression (HPACK), but TCP-level head-of-line blocking.
+- HTTP/3: streams over QUIC/UDP, so loss on one stream does not block others; faster handshakes.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>HTTP/2 and /3 reduce connections and latency for many small resources.</Pro>
+  <Con>HTTP/2 can be worse than several HTTP/1.1 connections on very lossy networks; HTTP/3 needs UDP to be allowed.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+**HTTP/1.1** is text. A message ends where `Content-Length` says, or at the last chunk of a chunked body, and only then can the next response on that connection start. Pipelining exists in the spec, but browsers gave up on it because too many servers and proxies mishandled it.
+
+**HTTP/2** keeps the same methods, headers and status codes and changes only the framing. After a fixed preface (`PRI * HTTP/2.0`) and a SETTINGS exchange, everything travels in binary frames with a 9-byte header:
+
+```packet title="The HTTP/2 frame header (RFC 9113): 9 bytes before every frame"
+0-23: Length {accent}
+24-31: Type
+32-39: Flags
+40-40: R
+41-71: Stream identifier {accent}
+```
+
+- A request is a HEADERS frame (and maybe DATA frames) on a new stream. Clients use odd stream numbers, so stream 1, 3, 5… run side by side, and frames from different streams interleave.
+- The request line becomes pseudo-headers: `:method`, `:scheme`, `:authority` (instead of `Host`) and `:path`.
+- Headers are compressed with **HPACK**: a static table of 61 common headers, a per-connection dynamic table, and Huffman coding. A repeated `cookie` or `authorization` header costs a byte or two after the first request.
+- Each stream and the connection as a whole have flow-control windows (65,535 bytes to start), opened with WINDOW_UPDATE frames. SETTINGS_MAX_CONCURRENT_STREAMS caps parallel streams; servers commonly allow 100 or 128.
+
+**HTTP/3** maps each request onto its own QUIC stream. HPACK assumed headers arrive in order, which QUIC no longer guarantees across streams, so HTTP/3 uses **QPACK** instead. A client cannot know in advance that a server speaks HTTP/3 over UDP. It learns from an `Alt-Svc` header on an earlier HTTP/1.1 or HTTP/2 response (or from an HTTPS record in DNS), then tries QUIC and falls back to TCP if UDP is blocked.
+
+### Worked example: discovering HTTP/3
+
+A real response from `example.com` over HTTP/1.1, captured with `curl -v` on 12 December 2026 (abridged):
+
+```wire http title="An HTTP/1.1 response that advertises HTTP/3"
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Transfer-Encoding: chunked  # HTTP/1.1 framing: the body arrives in length-prefixed chunks
+Connection: keep-alive  # The connection stays open for the next request
+Server: cloudflare
+alt-svc: h3=":443"; ma=86400  # Also reachable over HTTP/3 on UDP 443; remember for 86,400 s
+```
+
+The next time this client connects, within a day, it may try QUIC on UDP port 443 first. Nothing changes in your application code: the CDN or proxy that terminates the connection speaks HTTP/3 to the client and usually HTTP/1.1 or HTTP/2 to your servers.
+
+<Callout kind="production" title="HTTP/2 Rapid Reset (CVE-2023-44487)">
+
+In 2023 attackers found a cheap way to flood HTTP/2 servers: open a stream, cancel it at once with RST_STREAM, and repeat. Cancelled streams do not count against the concurrent-stream limit, so a single connection could start work for an unlimited number of requests. The resulting floods set records at the large CDNs. Patched servers now count resets and close connections that abuse them; make sure your proxies are on fixed versions.
+
+</Callout>
+
+### Common mistakes
+
+- **Domain sharding under HTTP/2.** Splitting assets across hostnames was an HTTP/1.1 trick; with HTTP/2 it opens extra connections and loses HPACK's shared state.
+- **Assuming HTTP/3 always works.** Some networks block or throttle UDP; a client must fall back to TCP quickly, so keep HTTP/2 enabled too.
+
+<UseWhen>Enable HTTP/2 everywhere; HTTP/3 via your CDN or proxy for mobile and lossy networks.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Name the problem precisely: application-level HOL (HTTP/1.1) vs transport-level HOL (TCP under HTTP/2).
+
+</Callout>
+
+<Related>[Ch. 5: Understanding HTTP for Backend Engineers](/backend/http/)</Related>
+
+## REST vs GraphQL vs gRPC
+
+<Lead>Three popular ways to design APIs. REST exposes resources over HTTP; GraphQL lets clients ask for exactly the fields they need in one query; gRPC calls typed remote functions over HTTP/2 with compact binary messages.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["app","Mobile app",110,190,"client"],["api","API layer",380,190,"lb"],["u","Users",660,70,"svc"],["p","Posts",660,190,"svc"],["c","Comments",660,310,"svc"]],"scenarios":[{"name":"REST","steps":[["app","api","GET /users/7","One request per resource."],["api","app","full user (40 fields)","Over-fetching: the screen needs only name and avatar."],["app","api","GET /users/7/posts","Another round trip."],["api","app","posts",""],["app","api","GET /posts/91/comments","Under-fetching forces more round trips: slow on mobile networks.","err"],["api","app","comments","","ok"]]},{"name":"GraphQL","steps":[["app","api","query { user { name, posts { … } } }","One request describes exactly the shape needed."],["api","u","resolve user","Resolvers fetch each field…","async"],["api","p","resolve posts","","async"],["api","c","resolve comments (batched)","Use DataLoader-style batching to avoid N+1 queries.","async"],["api","app","exact JSON shape","One round trip, no over-fetching. Caching and rate limiting are harder (one endpoint, variable cost).","ok"]]},{"name":"gRPC","steps":[["app","api","UserService.GetProfile(7)","A generated client calls a typed method defined in a .proto file."],["api","u","GetUser (protobuf)","Service-to-service calls are compact binary messages over HTTP/2."],["u","api","User","","ok"],["api","p","StreamPosts (server stream)","Built-in streaming in both directions.","async"],["api","app","Profile","Fast and strongly typed; browsers need gRPC-Web or a gateway.","ok"]]}]}} />
+
+|   | REST | GraphQL | gRPC |
+| --- | --- | --- | --- |
+| Transport | HTTP + JSON | HTTP + JSON (one endpoint) | HTTP/2 + Protobuf |
+| Contract | OpenAPI (optional) | Schema (required) | .proto (required) |
+| Strengths | Simple, cacheable, universal | Flexible queries, fewer round trips | Speed, types, streaming |
+| Weak spots | Over/under-fetching | Caching, query cost, complexity | Browser support, human readability |
+| Typical use | Public APIs | Product UIs with varied screens | Internal microservices |
+
+<Columns>
+<div>
+
+#### How it works
+
+- All three need versioning, auth, rate limits and good error models.
+- Many companies use REST or GraphQL at the edge and gRPC inside.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Choosing per audience gives the best of each.</Pro>
+  <Con>Running several styles means several toolchains.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+- **REST** uses HTTP as designed: the URL names a resource, the method says what to do, the status code says what happened. Caches and proxies understand all of it, so a `GET` can be served from a CDN. The cost is one request per resource.
+- **GraphQL** is one endpoint, usually `POST /graphql`, carrying a query document. The server validates it against the schema and runs one *resolver* per field, so 20 posts with their authors call the author resolver 20 times: the N+1 problem. DataLoader-style batching collects the 20 IDs requested in the same tick and loads them in one query.
+- **gRPC** turns a method call into an HTTP/2 request. The path is `/package.Service/Method`, every message is prefixed with 5 bytes (a compression flag and a 4-byte length), the deadline travels in a `grpc-timeout` header, and the result arrives in **trailers** after the body, so the HTTP status is normally 200 even for a failed call.
+
+```wire title="One unary gRPC call on HTTP/2 (format from the gRPC wire protocol spec)"
+:method: POST  # Request headers: every call is a POST
+:path: /users.v1.UserService/GetUser  # /package.Service/Method
+content-type: application/grpc
+te: trailers  # Required: the status comes at the very end
+grpc-timeout: 200m  # The caller's deadline, 200 ms, travels with the call
+00 00000003 089601  # DATA: not compressed, length 3, then protobuf for id = 150
+:status: 200  # Response headers: 200 even if the call fails
+00 00000008 0896011203416461  # DATA: id = 150, name = "Ada" in 8 bytes
+grpc-status: 0  # Trailers: 0 means OK; this is the real result
+```
+
+Protobuf is compact because field names never travel, only field numbers. `08 96 01` is field 1, a varint, value 150; `12 03 41 64 61` is field 2, three bytes, "Ada". The same object as JSON, `{"id":150,"name":"Ada"}`, takes 23 bytes.
+
+### Worked example: deadlines
+
+A deadline is the gRPC habit most worth copying. The client sets one, the server sees how much time is left, and passes the remainder on to its own calls, so work stops everywhere once nobody is waiting:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="client.mjs"
+// @grpc/grpc-js
+const deadline = new Date(Date.now() + 200); // 200 ms from now
+client.getUser({ id: 150 }, { deadline }, (err, user) => {
+  if (err?.code === grpc.status.DEADLINE_EXCEEDED) {
+    // fail fast or serve a fallback; do not retry blindly
+  }
+});
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="client.py"
+try:
+    user = stub.GetUser(users_pb2.GetUserRequest(id=150), timeout=0.2)  # seconds
+except grpc.RpcError as e:
+    if e.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+        ...  # fail fast or serve a fallback
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="client.go"
+ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+defer cancel()
+
+// Inside a server handler, pass the incoming ctx instead: its deadline carries over.
+user, err := client.GetUser(ctx, &userspb.GetUserRequest{Id: 150})
+if status.Code(err) == codes.DeadlineExceeded {
+	// fail fast or serve a fallback
+}
+```
+
+</Tab>
+</Tabs>
+
+<Callout kind="production" title="gRPC behind an L4 load balancer">
+
+HTTP/2 sends every call from a client over one long-lived connection. An L4 load balancer balances *connections*, so all of that client's calls land on one backend, and new backends get no traffic until clients reconnect. Use an L7 proxy that balances individual requests (Envoy, for example), or client-side load balancing over the list of backends.
+
+</Callout>
+
+### Common mistakes
+
+- **Unbounded GraphQL queries.** A nested query can ask for millions of objects. Limit depth and cost, and consider allowing only persisted (pre-registered) queries.
+- **Reusing protobuf field numbers.** Old clients decode the new field as the old one. Mark removed numbers `reserved`.
+- **REST without pagination.** A list endpoint that returns everything works until the table grows.
+
+<UseWhen>REST for public APIs; GraphQL for complex front ends; gRPC between services.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention the N+1 problem whenever GraphQL comes up.
+
+</Callout>
+
+<Related>[Ch. 11: Complete REST API Design](/backend/rest-api-design/) · [Ch. 28: OpenAPI](/backend/openapi/)</Related>
+
+## Checksums and Data Integrity
+
+<Lead>Bits flip on disks, in memory and on the wire. A checksum is a small fingerprint sent with data so the receiver can detect corruption. Corrupt a message and see which checksums notice.</Lead>
+
+<Viz kind="checksum" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- The sender computes a checksum (CRC32, Adler-32, a cryptographic hash) and sends it with the data.
+- The receiver recomputes it; a mismatch means the data changed.
+- Simple sums miss reordered bytes; CRCs catch common error patterns; cryptographic hashes make collisions infeasible, but only a keyed HMAC or a signature stops deliberate tampering, since anyone can recompute a plain hash.
+- Used by TCP/IP, Ethernet, ZFS, Kafka, S3 uploads, database pages and backups.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Cheap detection of silent corruption.</Pro>
+  <Con>Detects but does not repair (pair with replicas or erasure coding); non-cryptographic checksums do not stop attackers.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Three families of check, in rising order of cost and strength:
+
+- **The Internet checksum** (IPv4 header, TCP, UDP) is a 16-bit ones'-complement sum. It is cheap, but it cannot see two 16-bit words swapped, and many multi-bit errors cancel out.
+- **CRCs** treat the data as a polynomial and keep the remainder of a division. CRC-32 (Ethernet, gzip, PNG) catches every single-bit error and every burst of up to 32 bits. CRC-32C, a better polynomial, has a dedicated CPU instruction on modern x86 and ARM, and is used by iSCSI, ext4 metadata and Kafka record batches.
+- **Cryptographic hashes** (SHA-256) make it infeasible to find two inputs with the same digest. That matters when the change might be deliberate, but an attacker who can change the data can also recompute an unkeyed hash. To stop tampering, use an **HMAC** (a hash with a secret key) or a signature.
+
+Where the check runs matters as much as which one. Saltzer, Reed and Clark's *end-to-end argument* (1984) says that only the endpoints can confirm the whole path, because errors also happen *between* the checks: in a NIC, a router's memory, a buggy proxy. Stone and Partridge (SIGCOMM 2000) found about 1 in 30,000 packets in their traces failing the TCP checksum, even though every link had a CRC.
+
+```sequence title="An upload checked end to end"
+C: Client [server]
+P: Proxy [gateway]
+S: S3 [storage]
+note over C: CRC-32C of the file
+C -> P: PUT /bucket/report.csv
+    x-amz-checksum-crc32c: (base64 CRC)
+P -> S: forwards the bytes
+note over S: recomputes over what arrived
+alt checksums match
+S --> C: 200 OK {ok}
+else a byte changed anywhere on the way
+S --> C: 400 BadDigest {err}
+end
+```
+
+S3 computes a checksum on every upload from AWS's own clients (CRC-64/NVME by default) and also accepts CRC-32, CRC-32C, SHA-1, SHA-256 and others that you compute yourself.
+
+### Worked example: one changed letter
+
+Changing a single letter changes every checksum completely; that is the property you rely on. These values were computed with the code below:
+
+```text title="hello versus jello"
+CRC-32    hello  3610a686
+          jello  4cd0f5e6
+SHA-256   hello  2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+          jello  187c9bceeb919e1b3e6d20fa50ecabf7d9d50b5343e8f9a3d912abb13929102e
+```
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="sums.mjs"
+import zlib from 'node:zlib';           // zlib.crc32 needs Node.js 22.2+ or 20.15+
+import crypto from 'node:crypto';
+
+zlib.crc32('hello').toString(16);                                // '3610a686'
+crypto.createHash('sha256').update('hello').digest('hex');      // '2cf24dba…'
+crypto.createHmac('sha256', secretKey).update(body).digest('hex'); // keyed: resists tampering
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="sums.py"
+import hashlib, hmac, zlib
+
+f"{zlib.crc32(b'hello'):08x}"                          # '3610a686'
+hashlib.sha256(b"hello").hexdigest()                   # '2cf24dba…'
+hmac.new(secret_key, body, hashlib.sha256).hexdigest()  # keyed: resists tampering
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="sums.go"
+fmt.Printf("%08x\n", crc32.ChecksumIEEE([]byte("hello"))) // 3610a686
+fmt.Printf("%x\n", sha256.Sum256([]byte("hello")))        // 2cf24dba…
+
+mac := hmac.New(sha256.New, secretKey) // keyed: resists tampering
+mac.Write(body)
+sig := mac.Sum(nil)
+```
+
+</Tab>
+</Tabs>
+
+When you compare a received HMAC with the one you computed, use a constant-time comparison (`crypto.timingSafeEqual`, `hmac.compare_digest`, `hmac.Equal`); an ordinary `==` leaks through timing how many leading bytes matched.
+
+<Callout kind="production" title="An S3 ETag is not always an MD5">
+
+For a single-part upload the ETag is usually the MD5 of the object. For a multipart upload it is an MD5 of the parts' MD5s, followed by a dash and the number of parts. Code that verifies downloads by comparing the ETag with a local MD5 works in testing and fails for every large file. Store your own checksum, or use S3's checksum headers.
+
+</Callout>
+
+### Common mistakes
+
+- **Checking after the damage.** A checksum computed by the server on bytes it already received proves nothing about the transfer.
+- **Using a CRC as a security control.** Anyone can recompute it after changing the data.
+
+<UseWhen>Every storage and network layer; verify uploads end to end.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Say where the checksum is computed and checked: end-to-end beats per-hop.
+
+</Callout>
+
+<Related>[Ch. 24: Object Storage, Part One](/backend/object-storage-part-1/)</Related>
+
+## Latency vs Throughput: Batching
+
+<Lead>Latency is how long one operation takes; throughput is how many complete per second. Batching (group commit, bulk inserts, Kafka producer batches, Nagle’s algorithm) raises throughput by sharing fixed costs, at the price of waiting. Change the batch size and arrival rate.</Lead>
+
+<Viz kind="batching" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Every flush has a fixed cost (an fsync, a network round trip) plus a per-item cost.
+- Bigger batches amortise the fixed cost: throughput rises.
+- Each item waits for its batch to fill or a timer to fire: latency rises.
+- Most systems use "batch up to N items or T milliseconds, whichever comes first".
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Huge throughput gains for small items.</Pro>
+  <Con>Added latency; larger failure blast radius per batch.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Model one flush as a fixed cost *F* (an fsync, a round trip, a system call) plus a cost *c* per item. A batch of *n* items then completes n ÷ (F + n·c) items per unit of time. For small *n* the fixed cost dominates and throughput grows almost linearly with batch size; for large *n* it levels off at 1 ÷ c. Latency moves the other way: an item waits for its batch to fill or for the timer, then for the flush.
+
+```chart bar unit="writes/s" title="Model: throughput by batch size, with a 2 ms fsync and 0.02 ms per item"
+1 item per flush: 495
+10 items: 4545
+100 items: 25000
+1,000 items: 45455 {accent}
+```
+
+These are computed from the model, not measured, but real systems follow the same curve and expose the same two knobs:
+
+| System | Size knob | Time knob |
+| --- | --- | --- |
+| Kafka producer | `batch.size`, 16,384 bytes by default | `linger.ms`: 5 ms by default since Kafka 4.0, 0 before |
+| PostgreSQL group commit | `commit_siblings` (default 5 open transactions) | `commit_delay` in µs (default 0, off) |
+| TCP (Nagle's algorithm) | one full-size segment | until the previous data is acknowledged |
+
+Little's law ties it together: items in flight = arrival rate × time in the system. A batcher that holds items for 5 ms at 10,000 items per second has about 50 items waiting at any moment, which is also the natural batch size.
+
+Nagle's algorithm is batching you may not have asked for. It holds a small write while earlier data is unacknowledged, and the receiver may be holding its ACK on purpose, hoping to send it with a reply:
+
+```sequence title="Nagle meets delayed ACK: a 40 ms stall on Linux"
+C: Client [server] (Nagle on)
+S: Server [server]
+C -> S: write 1: request headers
+note over C: write 2 (body) waits for an ACK
+... server delays its ACK (40 ms minimum on Linux) ...
+S --> C: ACK
+C -> S: write 2: request body
+S --> C: response {ok}
+```
+
+Setting `TCP_NODELAY` turns Nagle off. Go does so on every TCP connection by default; for request/response protocols, so should you, and write each message in one call.
+
+### Worked example: a batcher with two triggers
+
+Flush when the batch reaches *N* items or when the oldest item has waited *T* milliseconds, whichever comes first. Under heavy load the size trigger fires and throughput is high; under light load the timer bounds the added latency.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="batcher.mjs"
+export class Batcher {
+  constructor(flush, { maxItems = 500, maxWaitMs = 5 } = {}) {
+    this.flush = flush; this.maxItems = maxItems; this.maxWaitMs = maxWaitMs;
+    this.items = []; this.timer = null;
+  }
+  add(item) {
+    this.items.push(item);
+    if (this.items.length >= this.maxItems) this.drain();
+    else this.timer ??= setTimeout(() => this.drain(), this.maxWaitMs);
+  }
+  drain() {
+    clearTimeout(this.timer); this.timer = null;
+    const batch = this.items.splice(0);
+    if (batch.length) return this.flush(batch); // e.g. one multi-row INSERT
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="batcher.py"
+import asyncio
+
+class Batcher:
+    def __init__(self, flush, max_items=500, max_wait=0.005):
+        self.flush, self.max_items, self.max_wait = flush, max_items, max_wait
+        self.items, self.timer = [], None
+
+    def add(self, item):
+        self.items.append(item)
+        if len(self.items) >= self.max_items:
+            self.drain()
+        elif self.timer is None:
+            self.timer = asyncio.get_running_loop().call_later(self.max_wait, self.drain)
+
+    def drain(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+        batch, self.items = self.items, []
+        if batch:
+            asyncio.create_task(self.flush(batch))  # flush is an async function
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="batcher.go"
+// Batch reads items from in and calls flush with up to maxItems at a time,
+// never holding an item longer than maxWait. Needs Go 1.23+ timer semantics.
+func Batch[T any](in <-chan T, maxItems int, maxWait time.Duration, flush func([]T)) {
+	buf := make([]T, 0, maxItems)
+	timer := time.NewTimer(maxWait)
+	timer.Stop()
+	send := func() {
+		timer.Stop()
+		if len(buf) > 0 {
+			flush(buf)
+			buf = make([]T, 0, maxItems)
+		}
+	}
+	for {
+		select {
+		case item, ok := <-in:
+			if !ok {
+				send()
+				return
+			}
+			if len(buf) == 0 {
+				timer.Reset(maxWait)
+			}
+			buf = append(buf, item)
+			if len(buf) >= maxItems {
+				send()
+			}
+		case <-timer.C:
+			send()
+		}
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+### Common mistakes
+
+- **Acknowledging before the flush.** If the caller is told "saved" while the item sits in memory, a crash loses the whole batch. Acknowledge after the flush, or accept the loss on purpose.
+- **Unbounded batches.** Cap by bytes as well as count, so one burst cannot exhaust memory or exceed a message size limit.
+
+<UseWhen>Database writes, log shipping, message producers, network sends.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Kafka producers expose exactly this trade-off: batch.size and linger.ms.
+
+</Callout>
+
+<Related>[Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="A service makes 500 new outgoing connections per second to one backend IP and port and closes each one itself. After a minute, `connect()` starts failing with EADDRNOTAVAIL. What is the cause, and the best fix?" options={["The backend is overloaded; add backends", "Closed sockets wait 60 s in TIME_WAIT, holding 30,000 local ports, more than the 28,232 ephemeral ports; reuse connections with a pool", "CLOSE_WAIT leak in the backend; restart it", "The SYN queue is full; enable SYN cookies"]} answer={1}>
+
+Each connection to the same destination needs its own local port, and the side that closes first keeps the port in TIME_WAIT for 60 seconds on Linux. 500 × 60 = 30,000 ports in use, more than the default range provides. Connection reuse removes the churn; widening the port range only buys time.
+
+</MCQ>
+
+<MCQ q="Your gRPC service has 10 backends behind an L4 load balancer, but one backend gets almost all the traffic from a busy client. Why?" options={["gRPC does not support load balancing", "HTTP/2 multiplexes all of that client's calls over one long-lived connection, and an L4 balancer only balances connections", "Protobuf messages are too small to balance", "The load balancer is using round robin"]} answer={1}>
+
+An L4 balancer picks a backend once, when the TCP connection opens. With HTTP/2 every later call reuses that connection. Balance per request with an L7 proxy or with client-side load balancing.
+
+</MCQ>
+
+<MCQ q="Which check stops an attacker who can modify a message in transit from changing it undetected?" options={["CRC-32 sent with the message", "SHA-256 sent with the message", "HMAC-SHA256 with a key the attacker does not have", "The TCP checksum"]} answer={2}>
+
+The attacker can recompute a CRC or a plain SHA-256 after changing the data. An HMAC needs the secret key, so a modified message fails verification. (TLS protects data in transit in exactly this way, with authenticated encryption.)
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does a 50-byte message cost 142 bytes on an Ethernet link when sent over TLS 1.3 and TCP?">
+
+TLS adds a 5-byte record header, a 1-byte content type and a 16-byte authentication tag (72 bytes). TCP with timestamps adds 32, IPv4 20, and Ethernet 18 including its CRC: 72 + 32 + 20 + 18 = 142.
+
+</Question>
+
+<Question q="What do thousands of sockets in CLOSE_WAIT on your server tell you?">
+
+The peer has closed its side, but your application never called `close()` on its socket. It is a connection leak in your code, and it ends with file-descriptor exhaustion.
+
+</Question>
+
+<Question q="How does TLS 1.3 complete the handshake in one round trip where TLS 1.2 needed two?">
+
+The client sends a key share in its first message, guessing the group the server will choose. The server replies with its own key share, so both can derive keys immediately and the rest of the server's flight is already encrypted. A wrong guess costs one extra round trip (HelloRetryRequest).
+
+</Question>
+
+<Question q="How does a browser learn that a server supports HTTP/3?">
+
+From an `Alt-Svc` header on an HTTP/1.1 or HTTP/2 response, such as `h3=":443"; ma=86400`, or from an HTTPS record in DNS. It then tries QUIC on that UDP port and falls back to TCP if it fails.
+
+</Question>
+
+<Question q="Your batcher flushes at 500 items or 5 ms. What latency does an item see at very low traffic, and at very high traffic?">
+
+At low traffic batches never fill, so every item waits close to the full 5 ms plus the flush time. At high traffic batches fill before the timer fires, so items wait less than 5 ms while throughput rises.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Each layer adds a header; a device can only act on what it unwraps. MTUs shrink inside tunnels, and dropped ICMP turns that into hangs.
+- TCP numbers bytes, acknowledges cumulatively and retransmits on duplicate ACKs or a timer. The side that closes first waits in TIME_WAIT; CLOSE_WAIT means your code leaked a socket.
+- TLS 1.3 needs one round trip because the client guesses a key share. Count round trips: reuse connections before anything else.
+- HTTP/2 is binary frames on streams with HPACK; HTTP/3 does the same on QUIC with QPACK and is discovered through Alt-Svc.
+- gRPC is HTTP/2 with length-prefixed protobuf, deadlines in a header and status in trailers. Balance it per request, not per connection.
+- A CRC catches accidents, an HMAC catches attackers, and only an end-to-end check covers the whole path.
+- Batch by size or time, whichever comes first, and never acknowledge before the flush.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [RFC 9293: Transmission Control Protocol](https://www.rfc-editor.org/rfc/rfc9293) and [RFC 768: User Datagram Protocol](https://www.rfc-editor.org/rfc/rfc768): the current TCP specification, and UDP on three pages.
+- [RFC 6298: Computing TCP's Retransmission Timer](https://www.rfc-editor.org/rfc/rfc6298): how RTO is estimated.
+- [RFC 8446: TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446): the handshake, key schedule, and the 0-RTT replay warnings.
+- [RFC 9113: HTTP/2](https://www.rfc-editor.org/rfc/rfc9113), [RFC 7541: HPACK](https://www.rfc-editor.org/rfc/rfc7541) and [RFC 9114: HTTP/3](https://www.rfc-editor.org/rfc/rfc9114): frames, streams and header compression.
+- [gRPC over HTTP/2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md): the exact wire format, including `grpc-timeout` and trailers.
+- [Protocol Buffers: encoding](https://protobuf.dev/programming-guides/encoding/): varints, tags and why field names never travel.
+- [The GraphQL specification](https://spec.graphql.org/) and [DataLoader](https://github.com/graphql/dataloader): execution, and the batching fix for N+1.
+- [Saltzer, Reed and Clark: End-to-End Arguments in System Design](https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf): where integrity checks belong.
+- [Stone and Partridge: When the CRC and TCP Checksum Disagree](https://conferences2.sigcomm.org/sigcomm/2000/conf/abstract/9-1.htm): how often real packets are corrupted.
+- [Amazon S3: checking object integrity](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html): the checksum algorithms S3 supports.
+- [Kafka producer configuration](https://kafka.apache.org/documentation/#producerconfigs) and [PostgreSQL WAL configuration](https://www.postgresql.org/docs/current/wal-configuration.html): `batch.size`, `linger.ms`, `commit_delay`.
+
+</Reading>

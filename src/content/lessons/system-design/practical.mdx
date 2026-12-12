@@ -1,0 +1,831 @@
+---
+title: "Practical Patterns and Tools"
+kind: concepts
+number: 14
+module: building-blocks
+summary: "Redis on the wire, encoding vs encryption vs hashing, how SQL joins execute, Git's object model, sagas, how email is authenticated, and how live video reaches viewers."
+concepts:
+  - { id: "redis", title: "Redis Hands-On: Data Structures and Patterns", type: interactive }
+  - { id: "crypto-basics", title: "Encoding vs Encryption vs Hashing", type: interactive }
+  - { id: "sql-joins", title: "How SQL Joins Execute", type: interactive }
+  - { id: "git-merge-rebase", title: "Git Merge vs Rebase", type: interactive }
+  - { id: "orchestration-choreography", title: "Orchestration vs Choreography", type: flow }
+  - { id: "email-delivery", title: "How Email Is Delivered", type: flow }
+  - { id: "live-streaming", title: "How Live Streaming Works", type: flow }
+---
+
+<Outcomes>
+
+- Read a Redis command as bytes on the wire, keep related keys in one cluster slot, and release a lock safely.
+- Choose between encoding, hashing, HMAC, encryption and signatures, and use AES-256-GCM without reusing a nonce.
+- Read an `EXPLAIN` plan and say why Postgres chose a nested loop, a hash join or a merge join.
+- Explain what a Git commit is made of and why a rebase changes every ID.
+- Build a saga with compensations, and publish its events safely through an outbox.
+- Follow an email from SMTP to a DMARC verdict, and budget the seconds of delay in a live HLS stream.
+
+</Outcomes>
+
+## Redis Hands-On: Data Structures and Patterns
+
+<Lead>Redis is an in-memory data structure server used as a cache, rate limiter, leaderboard, queue and session store. It is fast because data lives in RAM, commands run on a single thread with no locking, and it uses efficient structures. Type real commands into the playground or run the pattern examples.</Lead>
+
+<Viz kind="redis" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Strings: SET/GET/INCR, with EX for expiry: caching and counters.
+- Lists: LPUSH/RPOP: simple queues.
+- Hashes: HSET/HGETALL: objects such as sessions.
+- Sets and sorted sets: SADD for unique members; ZADD/ZREVRANGE for leaderboards.
+- Persistence via RDB snapshots and AOF logs; replication and Redis Cluster (16,384 hash slots) for scale.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Sub-millisecond operations; rich data types; atomic commands.</Pro>
+  <Con>Memory is expensive; single-threaded command execution means one slow command (KEYS \*, big DEL) blocks everyone.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Clients speak RESP over TCP. A command is an array of bulk strings: `*` gives the element count and `$` each byte length, so the server never guesses where an argument ends. A reply's first byte gives its type: `+` simple string, `-` error, `:` integer, `$` bulk string, `*` array.
+
+```wire label="SET session:42 alice EX 60" dir="client → server" title="One Redis command on the wire: 57 bytes of RESP"
+*5  # An array of 5 elements. Every line ends in CRLF
+$3  # The next element is 3 bytes
+SET  # ^
+$10
+session:42
+$5
+alice
+$2
+EX
+$2
+60  # Expire after 60 seconds
++OK  # The server's reply: a simple string
+```
+
+One main thread executes commands one at a time, so each is atomic without locks. Since Redis 6, `io-threads` can do socket I/O and parsing on extra threads; execution stays on the main thread.
+
+Redis Cluster maps each key to one of 16,384 slots: CRC16(key) mod 16384. Multi-key commands, transactions and scripts must stay in one slot, or the server answers `CROSSSLOT`. A hash tag hashes only the part in braces: `cart:42` lands in slot 15749 and `orders:42` in 11414, but `cart:{user:42}` and `orders:{user:42}` both land in 15880.
+
+### Worked example: a lock you can release safely
+
+Acquire with one command, `SET lock:invoice-7 <random token> NX PX 30000`: set only if absent, as a 30-second lease. Release only if the key still holds **your** token, or a worker that overran its TTL deletes someone else's lock. Redis 8.4 adds `DELEX key IFEQ token`; before that, use this atomic Lua script from the Redis docs.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="lock.js (ioredis)"
+import { randomBytes } from 'node:crypto';
+import Redis from 'ioredis';
+
+const redis = new Redis();
+const RELEASE = `if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+else
+  return 0
+end`;
+
+export async function withLock(name, ttlMs, fn) {
+  const key = `lock:${name}`;
+  const token = randomBytes(16).toString('hex');
+  if ((await redis.set(key, token, 'PX', ttlMs, 'NX')) !== 'OK') return false; // taken
+  try {
+    await fn();
+    return true;
+  } finally {
+    await redis.eval(RELEASE, 1, key, token); // deletes only our own lock
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="lock.py (redis-py)"
+import secrets
+import redis
+
+r = redis.Redis()
+RELEASE = r.register_script("""
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+else
+  return 0
+end""")
+
+def with_lock(name, ttl_ms, fn):
+    key, token = f"lock:{name}", secrets.token_hex(16)
+    if not r.set(key, token, nx=True, px=ttl_ms):  # None if taken
+        return False
+    try:
+        fn()
+        return True
+    finally:
+        RELEASE(keys=[key], args=[token])          # deletes only our own lock
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="lock.go (go-redis v9)"
+var release = redis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+else
+  return 0
+end`)
+
+func WithLock(ctx context.Context, rdb *redis.Client, name string, ttl time.Duration, fn func() error) (bool, error) {
+	key, buf := "lock:"+name, make([]byte, 16)
+	rand.Read(buf) // crypto/rand
+	token := hex.EncodeToString(buf)
+	ok, err := rdb.SetNX(ctx, key, token, ttl).Result() // SET … NX with a TTL
+	if err != nil || !ok {
+		return false, err
+	}
+	defer release.Run(ctx, rdb, []string{key}, token) // deletes only our own lock
+	return true, fn()
+}
+```
+
+</Tab>
+</Tabs>
+
+The token protects the release, not the work. A lease can run out while its holder is paused:
+
+```sequence title="A lease expires during a pause; a fencing token saves the data"
+A: Worker A [worker]
+R: Redis [redis]
+B: Worker B [worker]
+S: Storage [db]
+A -> R: SET lock NX PX 10000
+R --> A: OK {ok}
+A -> R: INCR fence
+R --> A: 33
+note over A: GC pause: 12 s
+... the key expires at 10 s ...
+B -> R: SET lock NX PX 10000
+R --> B: OK {ok}
+B -> R: INCR fence
+R --> B: 34
+B -> S: write, fence 34
+S --> B: ok {ok}
+A -> S: write, fence 33
+S --> A: rejected: 33 < 34 {err}
+```
+
+### Common mistakes
+
+- Cache keys with no TTL under the default `maxmemory-policy noeviction`: when memory fills, writes fail.
+- `KEYS *`, `HGETALL` on a huge hash, or `DEL` of a big set, each blocking every client: use `SCAN`, `HSCAN`, `UNLINK`.
+- Redis as the only copy of important data: with `appendfsync everysec` a crash can lose about a second of acknowledged writes, a failover more.
+
+<Callout kind="production" title="Locks for efficiency, fences for correctness">
+
+A Redis lock is fine when a rare double run only wastes work. When it would corrupt data, the storage must reject writes that carry an older fencing token, because a long enough pause beats any TTL.
+
+</Callout>
+
+<UseWhen>Caches, sessions, rate limits, leaderboards, distributed locks (with care), pub/sub, lightweight queues.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Mention SCAN instead of KEYS in production, and TTLs on every cache key.
+
+</Callout>
+
+<Related>[Ch. 13: Caching for Backend Engineers](/backend/caching/)</Related>
+
+## Encoding vs Encryption vs Hashing
+
+<Lead>Three things people often mix up. Encoding changes representation and anyone can reverse it. Encryption hides data, and only key holders can reverse it. Hashing produces a one-way fingerprint. Type a message and compare all three, live, using your browser’s real crypto engine.</Lead>
+
+<Viz kind="cryptobasics" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Encoding (Base64, URL encoding, UTF-8): for transport and storage formats, never for secrecy.
+- Symmetric encryption (AES-GCM): one shared key encrypts and decrypts; GCM also detects tampering.
+- Public-key cryptography (RSA, ECDSA, Ed25519, X25519): key pairs. RSA can encrypt or sign; ECDSA and Ed25519 only sign; X25519 agrees a shared key. TLS combines key agreement with signatures; JWT RS256 and ES256 are signatures.
+- Hashing (SHA-256): fixed-size output; any change flips about half the bits (avalanche effect). Passwords need slow hashes (argon2id, bcrypt).
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Choosing correctly prevents a whole class of security bugs.</Pro>
+  <Con>Key management (storage, rotation) is the hard part of encryption.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+**Base64** turns every 3 bytes into 4 characters, a third larger. **SHA-256** maps any input to 32 bytes that cannot be reversed, but anyone who edits a message can recompute its hash. To prove who wrote it, add a key: **HMAC-SHA256** with a shared secret, or a **signature** anyone can check with the public key.
+
+**AES-256-GCM** takes a 32-byte key, a 12-byte nonce, the plaintext and optional associated data (authenticated, not encrypted, such as a record ID). It returns ciphertext of the same length plus a 16-byte tag, and decryption fails if any bit changed. A nonce must never repeat under one key: two messages with the same nonce leak the XOR of their plaintexts and let an attacker forge tags. NIST SP 800-38D caps random 96-bit nonces at 2³² messages per key.
+
+**Passwords** need a slow hash, because a thief guesses offline at GPU speed. OWASP's argon2id minimum is 19 MiB of memory, 2 iterations and 1 lane, with a random salt, stored as one string: `$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>`.
+
+```flow title="Which primitive do you need?"
+in: Some bytes [file]
+back: Read them back later? [decision]
+secret: Keep them secret? [decision]
+pw: A password? [decision]
+enc: Encode {muted}
+aead: Encrypt: AEAD {ok}
+argon: Slow hash {warn}
+mac: HMAC or sign {ok}
+in -> back
+back -> secret: yes
+secret -> enc: no
+secret -> aead: yes
+back -> pw: no
+pw -> argon: yes
+pw -> mac: no
+```
+
+### Worked example: sealing a record with AES-256-GCM
+
+Store the nonce and tag beside the ciphertext; neither is secret. A real Node.js run on `pay 100 to bob` (14 bytes), with `user:42` as associated data:
+
+```wire label="seal('pay 100 to bob', aad = 'user:42')" title="One sealed message: 12 + 14 + 16 = 42 bytes"
+bf7bac077eda4b8dcbfaa768  # Nonce: 12 random bytes, new for every message
+5de071a98f68bdab19bbb8d237dc  # Ciphertext: as long as the plaintext
+046566ab141815688df78048ba11b5c2  # Tag: 16 bytes, checked before anything is returned
+v3usB37aS43L+qdoXeBxqY9ovasZu7jSN9wEZWarFBgVaI33gEi6EbXC  # All 42 bytes in Base64: 56 characters
+```
+
+A 1 KiB record becomes 1,024 + 12 + 16 = 1,052 bytes, and Base64 in JSON makes it 4 × ⌈1,052 ÷ 3⌉ = 1,404 characters. Opening it with `user:43` as associated data fails, so one user's ciphertext cannot be pasted into another user's row. Python's `AESGCM` and Go's `cipher.NewGCM` produce the same three pieces.
+
+### Common mistakes
+
+- Calling Base64, or a JWT payload, "encrypted".
+- Reusing a nonce: a fixed IV in config, or a counter that resets on restart. Rotate keys long before 2³² random nonces, or use AES-GCM-SIV.
+- ECB mode (identical blocks give identical ciphertext), or CBC without a MAC (padding-oracle attacks).
+- Comparing MACs or tokens with `==`, which leaks timing. Use `crypto.timingSafeEqual`, `hmac.compare_digest` or `subtle.ConstantTimeCompare`.
+
+<Callout kind="production" title="Keys live in a KMS, not next to the data">
+
+Use envelope encryption: a master key that never leaves the KMS wraps small data keys, which encrypt the records and are stored, wrapped, beside them. Every unwrap is audited, and rotating the master key re-wraps data keys instead of re-encrypting terabytes.
+
+</Callout>
+
+<UseWhen>Encode for transport, encrypt for confidentiality, hash for integrity and password storage, sign for authenticity.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+"Base64-encoded" is not "encrypted"; interviewers love catching this.
+
+</Callout>
+
+<Related>[Ch. 20: Backend Security](/backend/security/)</Related>
+
+## How SQL Joins Execute
+
+<Lead>A join combines rows from two tables. The database picks an algorithm (nested loop, hash join, or merge join) based on table sizes and indexes. Step through each algorithm and join type and count the work.</Lead>
+
+<Viz kind="sqljoin" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- INNER JOIN keeps matching pairs; LEFT JOIN keeps every left row, filling NULLs when there is no match.
+- Nested loop: for each outer row, scan the inner table, O(n × m) unless the inner side has an index.
+- Hash join: build a hash table on the smaller table, then probe it once per row of the other, O(n + m). Equality conditions only.
+- Merge join: walk two sorted inputs together, O(n + m) if already sorted (e.g. by an index).
+- EXPLAIN shows which algorithm the planner chose.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Joins keep data normalised and queries expressive.</Pro>
+  <Con>Large joins across shards or services are expensive; missing indexes make nested loops slow.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Postgres estimates each input's row count from statistics that `ANALYZE` gathers, then costs each join method and order: a sequential page read is `seq_page_cost` = 1.0, a random one `random_page_cost` = 4.0, a row `cpu_tuple_cost` = 0.01. The cheapest estimate wins, so a bad row estimate gives a bad plan.
+
+- A **nested loop** runs the inner side once per outer row, one index lookup each if there is an index. It is the only method for non-equality conditions such as `<` or `LIKE`.
+- A **hash join** builds a hash table from the smaller input in `work_mem` × `hash_mem_multiplier` (4 MB × 2.0 by default). If it does not fit, it splits both inputs into batches on disk (`Batches:` above 1 in `EXPLAIN ANALYZE`).
+- A **merge join** is cheap when both inputs come from indexes in key order; otherwise a `Sort` node pays for it.
+
+```wire label="EXPLAIN (COSTS OFF) …" title="The same join, two plans: one user's orders, and every order"
+-- Query A: WHERE u.email = 'ada@example.com'  # One outer row
+Nested Loop
+  ->  Index Scan using users_email_key on users u  # Outer side: find the user
+        Index Cond: (email = 'ada@example.com'::text)  # ^
+  ->  Index Scan using orders_user_id_idx on orders o  # Inner side: once per outer row
+        Index Cond: (user_id = u.id)  # Parameterised by the outer row
+  # 
+-- Query B: no WHERE, a report over every user  # Everything joins everything
+Hash Join
+  Hash Cond: (o.user_id = u.id)  # Equality, so a hash join is allowed
+  ->  Seq Scan on orders o  # Probe side: streamed once
+  ->  Hash  # Build side: the smaller table, in memory
+        ->  Seq Scan on users u  # ^
+```
+
+### Worked example: 100,000 users and 1,000,000 orders
+
+Query A reads one user and their few orders through two indexes; a hash join would read all million orders. For Query B, counting row visits and comparisons roughly, with log₂ 1,000,000 ≈ 20 comparisons per B-tree probe:
+
+```chart bar scale=log title="Query B: rough row visits and comparisons per join method"
+Nested loop, no index: 100000000000 {err}
+Nested loop, index on user_id: 3000000
+Hash join: 1100000 {ok}
+Merge join, inputs sorted: 1100000 {ok}
+Merge join, sort orders first: 21100000 {warn}
+```
+
+Without an index the nested loop does 100,000 × 1,000,000 = 10¹¹ comparisons; with one, 100,000 probes × 20 plus a million matching rows, each probe possibly a random page read. The hash join reads each table once if its hash table fits: at about 100 bytes a row, 100,000 users need about 10 MB, over the default 8 MB, so it spills into batches unless you select fewer columns or raise `work_mem` for that query.
+
+### Common mistakes
+
+- No index on `orders(user_id)`: Postgres indexes primary keys and unique constraints, not foreign-key columns.
+- Stale statistics after a bulk load: the planner expects 1 row, gets 2 million, and picks a nested loop. Run `ANALYZE`.
+- `LEFT JOIN orders o … WHERE o.status = 'paid'`: the `WHERE` drops the NULL rows, so it acts as an inner join. Put the condition in `ON`.
+
+<Callout kind="production" title="work_mem is per operation, not per server">
+
+Each sort or hash node in each running query may use `work_mem` (hash nodes twice that). At 64 MB, 200 connections running 3 such nodes can take 200 × 3 × 64 MB ≈ 38 GB. Keep the global value modest and raise it per transaction with `SET LOCAL work_mem = '256MB'`.
+
+</Callout>
+
+<UseWhen>Index foreign keys; let the planner choose; check EXPLAIN on slow queries.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Know why an index on orders.user_id turns a nested loop into fast lookups.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Git Merge vs Rebase
+
+<Lead>Both bring the work from a feature branch into main. Merge preserves history exactly and adds a merge commit; rebase replays your commits on top of main to produce a straight line. Try both on the same history.</Lead>
+
+<Viz kind="gitgraph" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Merge: creates a commit with two parents (or, if main has not moved, just moves the branch pointer: a fast-forward); nothing is rewritten.
+- Rebase: creates new copies of your commits (new hashes) on top of the target branch.
+- Squash merge: combines all branch commits into one commit on main.
+- Golden rule: never rebase commits others have already pulled.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Merge: true history, safe on shared branches. Rebase: clean, linear, easy-to-bisect history.</Pro>
+  <Con>Merge: noisy graph. Rebase: rewritten history, repeated conflict resolution.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Git is a store of objects named by the SHA-1 of their type, size and content. A **blob** is a file's contents: `# Shop\n\nRun: npm start\n` is stored under the SHA-1 of `blob 23\0` plus those 23 bytes, `29b16c1…`, on every machine. A **tree** lists a directory's entries. A **commit** names one tree, its parents, author and committer with timestamps, and a message. A branch is a file holding a commit ID.
+
+```arch title="A branch is a pointer into a graph of objects"
+direction down
+head: HEAD [file] (ref: refs/heads/main)
+main: refs/heads/main [file] (1881e91)
+c2: commit 1881e91 [code] (Document npm start)
+c1: commit 7507b63 [code] (Add app skeleton)
+tree: tree 792788f [storage] (2 entries)
+readme: blob 29b16c1 [file] (README.md)
+app: blob b626e99 [file] (app.js)
+head -> main
+main -> c2
+c2 -> c1: parent
+c2 -> tree
+tree -> readme, app
+```
+
+A commit's ID covers its tree and parents, so changing anything in history changes every later ID. **Merge** does a three-way merge from the merge base with the `ort` strategy (the default since Git 2.34) and writes a commit with two parents. **Rebase** cherry-picks each commit in `merge-base..feature` onto the target: same author, message and change, but a new parent, usually a new tree and committer date, so a new ID.
+
+### Worked example: the same branch, rebased
+
+Real output from a scratch repository with fixed dates. `feature` forked from `main` at `7507b63`, and `main` has gained one commit:
+
+```text frame="terminal" title="Rebase rewrites IDs; the reflog remembers the old ones"
+$ git log --oneline --graph --all
+* 1881e91 Document npm start
+| * fbebd91 Validate password
+| * 1085f93 Add login form
+|/
+* 7507b63 Add app skeleton
+* 76f27a0 Add README
+$ git switch -q feature
+$ git rebase main
+Successfully rebased and updated refs/heads/feature.
+$ git cat-file -p feature
+tree 42112276ff01a4f8cdc224b1238751831e763b2e
+parent 8d3def49375aa04e34054fb4faa5403531db9a4d
+author Ada <ada@example.com> 1797066900 +0000
+committer Ada <ada@example.com> 1797067800 +0000
+
+Validate password
+$ git reflog show feature
+7345891 feature@{0}: rebase (finish): refs/heads/feature onto 1881e91f2ceb31e330f7813fe69b3d7761bde262
+fbebd91 feature@{1}: commit: Validate password
+1085f93 feature@{2}: commit: Add login form
+7507b63 feature@{3}: branch: Created from HEAD
+```
+
+Before the rebase this commit had parent `1085f93` and tree `defdf9a`; `fbebd91` is now `7345891`. Merging instead gave commit `339412b` with parents `1881e91` and `fbebd91` and the same tree, `4211227`: same files, different history. `git branch before-rebase feature@{1}` gets the old commits back.
+
+### Common mistakes
+
+- Rebasing commits others have pulled: their next pull brings both versions back.
+- `git push --force` after a rebase, overwriting a teammate's push: use `--force-with-lease`.
+- Resolving the same conflict once per replayed commit. Squash first, or enable `rerere`.
+- Believing a bad rebase lost work: reflog entries last 90 days by default (30 for unreachable commits).
+
+<UseWhen>Rebase your own local branch to update it; merge (or squash) into shared branches.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Pair this with trunk-based development: small branches make either choice easy.
+
+</Callout>
+
+<Related>[Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Orchestration vs Choreography
+
+<Lead>When a business process spans several services, either a central orchestrator tells each service what to do, or services react to each other’s events with no central controller.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["ord","Order service",120,190,"svc"],["orc","Orchestrator (workflow)",390,60,"lb"],["bus","Event bus",390,320,"queue"],["pay","Payment",650,80,"svc"],["inv","Inventory",650,190,"svc"],["ship","Shipping",650,300,"svc"]],"scenarios":[{"name":"Orchestration","steps":[["ord","orc","start OrderWorkflow","A workflow engine (Temporal, Step Functions, Camunda) owns the sequence."],["orc","pay","charge","Step 1."],["pay","orc","charged","","ok"],["orc","inv","reserve","Step 2."],["inv","orc","reserved","","ok"],["orc","ship","create shipment","Step 3. The whole flow is visible and retryable in one place."],["ship","orc","done","","ok"]]},{"name":"Choreography","steps":[["ord","bus","OrderPlaced","The order service just announces what happened."],["bus","pay","OrderPlaced","Payment reacts on its own.","async"],["pay","bus","PaymentSucceeded",""],["bus","inv","PaymentSucceeded","Inventory reacts to the payment event.","async"],["inv","bus","StockReserved",""],["bus","ship","StockReserved","Shipping reacts. No service knows the whole flow; adding steps needs no central change.","async"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Orchestration: explicit, observable, easier to change order and handle failures; the orchestrator is a dependency.
+- Choreography: loosely coupled and scalable; the flow is implicit and harder to trace and debug.
+- Both implement sagas with compensating actions on failure.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Pick per process: complex flows favour orchestration; simple fan-outs favour choreography.</Pro>
+  <Con>Orchestration risks a "god service"; choreography risks event spaghetti.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Both styles implement a **saga** (Garcia-Molina and Salem, 1987): one business transaction split into local transactions, each paired with a **compensating action** that undoes it in business terms, such as a refund. There is no distributed rollback, so after a failure the saga runs the compensations of the completed steps, newest first.
+
+```state title="The order saga: forward steps and their compensations"
+charged: Payment charged
+reserved: Stock reserved
+shipped: Shipment created {ok}
+release: Release stock {warn}
+refund: Refund payment {warn}
+cancelled: Order cancelled {err}
+charged -> reserved: reserve ok {main}
+reserved -> shipped: ship ok {main}
+charged -> refund: out of stock
+reserved -> release: ship failed
+release -> refund
+refund -> cancelled
+```
+
+**Orchestration** puts this state machine in one place. A durable workflow engine (Temporal, AWS Step Functions, Camunda) records each step in a history; if a worker crashes, another replays the history and continues. Service calls run as activities with timeouts and retries, and the code keeps a stack of compensations for when a step finally fails. Replayed code must be deterministic, so clocks, randomness and I/O go through the engine or into activities.
+
+**Choreography** spreads it across services, each consuming events, updating its own data and publishing new events. To publish reliably, a service writes the event to an **outbox** table in the same transaction as the state change, and a relay (a poller, or CDC) sends it to the broker. Delivery is at least once, so consumers remember which event IDs they have handled.
+
+### Worked example: one event in a choreographed saga
+
+Each event must carry what every consumer needs to act, deduplicate and trace:
+
+```wire json label="topic payments, key ord_8812" title="A choreography event: what every consumer needs"
+{
+  "id": "evt_01JF3Q9Z6K",  # Unique: consumers skip IDs they have handled
+  "type": "PaymentSucceeded",  # Past tense: a fact, not a command
+  "correlationId": "ord_8812",  # The order; also the partition key, so its events stay in order
+  "causationId": "evt_01JF3Q8X2M",  # The event that caused it (OrderPlaced)
+  "occurredAt": "2026-12-12T09:41:07Z",
+  "data": { "orderId": "ord_8812", "amount": 4999, "currency": "EUR" }  # Amount in cents
+}
+```
+
+If Inventory finds no stock, it publishes `StockReservationFailed` with the same correlation ID; Payment refunds and publishes `PaymentRefunded`; Order marks the order cancelled. With orchestration, that path is one `catch` block in one execution history.
+
+### Common mistakes
+
+- Compensations that are not idempotent: they are retried too, so `refund(chargeId)` must be safe twice.
+- Expecting a compensation to restore the old state: a sent email cannot be unsent.
+- Choreography with no single view of an order's state. Build one from the events before the first incident.
+
+<Callout kind="production" title="Changing workflow code with workflows in flight">
+
+A workflow started last week replays against today's code, so reordering or adding steps breaks it. Temporal's versioning APIs (`patched()` in TypeScript and Python, `workflow.GetVersion` in Go) keep old executions on the old path.
+
+</Callout>
+
+<UseWhen>Orchestration for multi-step business transactions; choreography for notifications and side effects.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Durable workflow engines (Temporal) are increasingly the default for orchestration.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## How Email Is Delivered
+
+<Lead>Sending an email involves your mail client, your provider’s outgoing server, DNS lookups for the recipient’s mail server, and checks that the sender is genuine.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["a","Alice (Gmail app)",90,190,"client"],["smtpA","Gmail SMTP server",300,190,"lb"],["dns","DNS (MX, SPF, DKIM)",300,50,"db"],["smtpB","Outlook mail server",540,190,"lb"],["box","Bob’s mailbox",540,330,"db"],["b","Bob (IMAP client)",740,330,"client"]],"scenarios":[{"name":"Send and receive","steps":[["a","smtpA","SMTP submission (port 587)","Alice’s client authenticates and hands the message to her provider."],["smtpA","dns","MX record for outlook.com?","Find the recipient domain’s mail exchanger."],["dns","smtpA","mx.outlook.com",""],["smtpA","smtpB","SMTP over TLS, DKIM-signed","Server to server delivery (port 25)."],["smtpB","dns","check SPF, DKIM, DMARC","Is this server allowed to send for gmail.com? Is the signature valid? This blocks spoofing."],["smtpB","box","store (spam filtering)","Filtering decides inbox or spam.","ok"],["b","box","IMAP fetch","Bob’s client syncs the mailbox (IMAP keeps mail on the server).","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- SMTP sends; IMAP/POP3 retrieve.
+- MX records route mail; SPF, DKIM and DMARC authenticate senders.
+- Transactional email services (SES, SendGrid, Resend) handle deliverability, bounces and reputation for apps.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>A federated, open system that works across every provider.</Pro>
+  <Con>Deliverability depends on reputation and correct DNS setup.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Clients submit mail on port 587 with STARTTLS (RFC 6409) or 465 with implicit TLS, which RFC 8314 prefers, and log in with SMTP AUTH. The provider looks up the recipient's MX records and relays on port 25, where TLS is opportunistic unless the domain demands it with MTA-STS or DANE. `MAIL FROM` and `RCPT TO` form the **envelope**, which routes the message and receives bounces; the `From:` header is what people see, and the two can differ. A `2xx` reply means accepted, `4xx` retry later (RFC 5321 suggests for at least 4 to 5 days), `5xx` a permanent failure.
+
+```wire label="smtp.shop.example → mx.example.net, port 25" title="One message relayed between servers (RFC 5321)"
+S: 220 mx.example.net ESMTP  # The server speaks first; EHLO asks for its extensions
+C: EHLO smtp.shop.example
+S: 250-mx.example.net  # "250-" means more lines follow
+S: 250-STARTTLS  # ^
+S: 250 8BITMIME  # ^
+C: STARTTLS  # Upgrade to TLS (RFC 3207), then EHLO again
+S: 220 Ready to start TLS
+C: MAIL FROM:<bounces@mail.shop.example>  # Envelope sender: bounces go here; SPF checks this domain
+S: 250 OK
+C: RCPT TO:<bob@example.net>
+S: 250 OK
+C: DATA
+S: 354 Start mail input; end with <CRLF>.<CRLF>
+C: From: Shop <orders@shop.example>  # The visible sender: DMARC aligns with this
+C: .  # A line with a single dot ends the message
+S: 250 OK queued as 4Xk2pQ  # Accepted: the receiver now owns delivery
+```
+
+The receiver then checks three things. **SPF** (RFC 7208): is the connecting IP listed in the envelope domain's TXT record? **DKIM** (RFC 6376): does the signature verify with the public key at `selector._domainkey.domain`? **DMARC** (RFC 9989, May 2026, replacing RFC 7489): did at least one of them pass **for a domain aligned with the `From:` domain**? If not, the receiver applies the policy the `From:` domain publishes.
+
+### Worked example: shop.example sends through a provider
+
+The shop publishes three TXT records. Its provider sends with the envelope domain `mail.shop.example` and signs with `d=shop.example`:
+
+```wire label="DNS TXT records" title="SPF, DKIM and DMARC are three TXT records"
+mail.shop.example.  TXT "v=spf1 ip4:203.0.113.25 include:_spf.esp.example -all"  # IPs allowed to send for the envelope domain
+s1._domainkey.shop.example.  TXT "v=DKIM1; k=rsa; p=MIIBIjANBgkqh…"  # Public key for DKIM selector s1
+_dmarc.shop.example.  TXT "v=DMARC1; p=quarantine; rua=mailto:dmarc@shop.example"  # Policy for From: shop.example, and where reports go
+```
+
+```wire label="Headers of the delivered message" title="What Bob's server checked, recorded in one header (RFC 8601)"
+Authentication-Results: mx.example.net;  # Added by the receiving server
+  spf=pass smtp.mailfrom=mail.shop.example;  # Relaxed alignment: same organisational domain
+  dkim=pass header.d=shop.example header.s=s1;  # Signed by the From: domain itself
+  dmarc=pass header.from=shop.example  # One aligned pass is enough
+```
+
+Without that setup the provider uses its own envelope domain and `d=esp.example`: SPF and DKIM pass but neither aligns, so DMARC fails and the order confirmation goes to spam.
+
+### Common mistakes
+
+- Two SPF records on one name, or more than 10 DNS-querying terms (`include`, `a`, `mx`, `ptr`, `exists`, `redirect`): either makes SPF return `permerror`.
+- Forgetting that forwarding breaks SPF, and mailing lists that edit messages break DKIM. ARC (RFC 8617) carries the original results.
+- Ignoring bounce and complaint webhooks, which ruins sender reputation.
+
+<Callout kind="production" title="Roll DMARC out in stages">
+
+Start with `p=none` and a `rua` address, fix every legitimate sender the reports show failing alignment, then move to `quarantine`, then `reject`. Since February 2024 Gmail has required SPF, DKIM and DMARC from anyone sending more than 5,000 messages a day to Gmail accounts, plus one-click unsubscribe (RFC 8058) on marketing mail.
+
+</Callout>
+
+<UseWhen>App emails: use a provider, set SPF/DKIM/DMARC, process bounce and complaint webhooks.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Send emails from a queue worker, never inside the request.
+
+</Callout>
+
+<Related>[Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## How Live Streaming Works
+
+<Lead>A live stream travels from the broadcaster’s camera through ingest, transcoding and a CDN to millions of viewers, usually 3–30 seconds behind real time.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["cam","Streamer (OBS)",90,190,"client"],["ing","Ingest server",280,190,"lb"],["tr","Transcoder",470,110,"svc"],["pk","Packager (HLS/DASH)",470,280,"svc"],["cdn","CDN edges",660,190,"cdn"],["v","Viewers",780,330,"client"]],"scenarios":[{"name":"Glass to glass","steps":[["cam","ing","RTMP / SRT stream","Encoded video is pushed to the nearest ingest point."],["ing","tr","raw stream","Transcode into several bitrates (1080p, 720p, 480p…)."],["tr","pk","renditions","Cut into 2–6 second segments and write playlists."],["pk","cdn","segments + playlist","Push to the CDN.","async"],["v","cdn","GET playlist, segments","Players poll the playlist and fetch new segments, choosing quality adaptively."],["cdn","v","segments","Latency = encode + segment length × buffer + delivery. Low-latency HLS and WebRTC push it to 1–3 seconds.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Ingest protocols: RTMP, SRT, WebRTC (WHIP).
+- Delivery: HLS/DASH for scale; WebRTC for sub-second interactivity.
+- Recording: keep segments in object storage for replay (VOD).
+- Chat and reactions travel over a separate WebSocket/pub-sub path.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Scales to huge audiences through CDNs.</Pro>
+  <Con>Latency vs scale trade-off; transcoding is compute-heavy.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+1. **Ingest.** The encoder pushes one stream over RTMP (TCP), SRT (UDP with retransmission) or WHIP (RFC 9725), with a keyframe every 2 seconds or so: segments can only start on one.
+2. **Transcode** into a ladder of renditions with keyframes at the same instants, so players can switch at any segment boundary.
+3. **Package** into segments (fMP4/CMAF or MPEG-TS). A multivariant playlist lists the renditions; each media playlist is a sliding window whose `EXT-X-MEDIA-SEQUENCE` counts up as old segments drop off.
+4. **Play.** The player reloads the media playlist, picks a rendition from measured throughput, and, per RFC 8216, starts at least **three target durations** from the end: 18 seconds behind with 6-second segments.
+
+**Low-Latency HLS** also publishes each segment in **parts** of a fraction of a second. Players hold back `PART-HOLD-BACK` seconds: at least two part durations, ideally three. Instead of polling, a player requests the next part before it exists (`?_HLS_msn=815&_HLS_part=2`) and the server holds the request until it does.
+
+```wire label="GET /live/1080p.m3u8" title="The end of a live LL-HLS media playlist (format from the HLS 2nd edition draft)"
+#EXTM3U
+#EXT-X-VERSION:6  # Needed for fMP4 segments with EXT-X-MAP
+#EXT-X-TARGETDURATION:4  # Segments are at most 4 s
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.5  # Play 3 parts behind the edge
+#EXT-X-PART-INF:PART-TARGET=0.5  # Parts are at most 0.5 s
+#EXT-X-MEDIA-SEQUENCE:812  # The first segment still listed
+#EXT-X-MAP:URI="init.mp4"  # Codec setup, fetched once
+#EXTINF:4.000,
+seg812.m4s  # 812 to 814: 12 s, the three target durations the spec requires
+#EXTINF:4.000,
+seg813.m4s
+#EXTINF:4.000,
+seg814.m4s
+#EXT-X-PART:DURATION=0.5,INDEPENDENT=YES,URI="seg815.0.m4s"  # Segment 815, published part by part
+#EXT-X-PART:DURATION=0.5,URI="seg815.1.m4s"  # ^
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI="seg815.2.m4s"  # Ask now; the server answers when it exists
+```
+
+### Worked example: where 25 seconds go, and where 3.5 go
+
+Assume 1 second to encode and package and half a second through the CDN. Classic HLS publishes a segment only when it is complete, so the playlist moves in 6-second jumps, and the player sits three segments back:
+
+```timeline title="Camera to screen, worst case (assumed 1 s encode, 0.5 s CDN)" unit="s"
+HLS, 6 s segments | 0-1 cpu "encode", 1-7 wait "up to 6 s until the playlist moves", 7-7.5 send, 7.5-25.5 idle "hold-back 3 × 6 s"
+LL-HLS, 0.5 s parts | 0-1 cpu "encode", 1-1.5 wait, 1.5-2 send, 2-3.5 idle "1.5 s"
+```
+
+That is 19.5 to 25.5 seconds for classic HLS, depending on when the player joined, and about 3.5 seconds for LL-HLS. WebRTC gets under a second, but each viewer holds a live connection to a media server instead of fetching cached files. With HLS, 100,000 viewers at 6 Mbit/s take 600 Gbit/s from CDN edges, while the origin sends each edge one copy.
+
+### Common mistakes
+
+- A keyframe interval that does not divide the segment duration, giving uneven segments and glitchy switching.
+- One cache TTL for playlists and segments: playlists need one well under the target duration, segments a long one.
+- No request collapsing or origin shield, so every edge's miss on a new segment hits the origin at once.
+
+<UseWhen>Twitch/YouTube Live style broadcasting, sports, webinars.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Distinguish one-to-many streaming (HLS + CDN) from many-to-many calls (WebRTC + SFU).
+
+</Callout>
+
+<Related>[Ch. 25: Object Storage, Part Two](/backend/object-storage-part-2/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="Worker A takes `SET lock:inv a1 NX PX 10000`, then stalls for 12 seconds while worker B takes the lock. What stops A's late write from corrupting data?" options={["Releasing the lock with the Lua compare-and-delete script", "A longer TTL on the lock", "A fencing token from INCR that the storage checks on every write", "Running Redis in Cluster mode"]} answer={2}>
+
+The script only stops A from deleting B's lock, and a longer pause beats any TTL. Only the resource can refuse a stale writer, by rejecting writes with an older token.
+
+</MCQ>
+
+<MCQ q="Mail arrives with `From: orders@shop.example`, envelope sender `bounces@esp.example` and a DKIM signature with `d=esp.example`. SPF and DKIM both pass. What is the DMARC result?" options={["Pass: both checks passed", "Fail: neither passing domain is aligned with shop.example", "Pass: relaxed alignment accepts any domain", "None: DMARC only applies to bulk mail"]} answer={1}>
+
+Relaxed alignment accepts the same organisational domain (`mail.shop.example`), not an unrelated one like `esp.example`. A custom envelope domain or a DKIM key for `d=shop.example` fixes it.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does a MULTI transaction touching `cart:42` and `orders:42` fail in Redis Cluster, and how do you fix it?">
+
+The keys hash to different slots (15749 and 11414), so the server answers `CROSSSLOT`. A hash tag fixes it: `cart:{user:42}` and `orders:{user:42}` hash only `user:42`, so both land in 15880.
+
+</Question>
+
+<Question q="You store 1 KiB records with AES-256-GCM and Base64 them into JSON. How large is each one, and what must never repeat?">
+
+1,024 + 12 + 16 = 1,052 bytes, or 1,404 Base64 characters. The nonce must never repeat under one key.
+
+</Question>
+
+<Question q="After `git rebase main`, your commit has a new ID although its change is identical. Why, and where did the old commit go?">
+
+Its ID hashes its tree, parents, author, committer and message, and the rebased copy has a new parent. The old commit stays reachable from the reflog (`feature@{1}`) until the entry expires.
+
+</Question>
+
+<Question q="In a choreographed saga, why write the event to an outbox table instead of publishing it right after the commit?">
+
+Publishing after the commit is a dual write: a crash in between loses the event. The outbox row commits with the state change, and a relay publishes it later, at least once.
+
+</Question>
+
+<Question q="Why are viewers of classic HLS with 6-second segments about 20 seconds behind, and what does LL-HLS change?">
+
+Players start three target durations (18 s) from the playlist end, plus encoding, delivery and up to a segment of waiting. LL-HLS publishes sub-second parts, holds back a few of them, and uses blocking playlist reloads.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Redis executes one command at a time; keep commands small, related keys in one slot, and TTLs on cache keys. A Redis lock is a lease: release it with a token check, protect data with fencing tokens.
+- Encode for transport, HMAC or sign for authenticity, encrypt with an AEAD, hash passwords slowly. Never reuse a GCM nonce.
+- Postgres picks joins from row estimates: index nested loops for few outer rows, hash joins for big equality joins. Index foreign keys.
+- Commit IDs hash their parents, so rebase rewrites them and merge does not; the reflog keeps old commits for weeks.
+- Sagas replace rollback with compensations; choreographed sagas need an outbox and correlation IDs.
+- DMARC passes only when SPF or DKIM passes for a domain aligned with the visible From:.
+- HLS delay is mostly hold-back of three target durations; LL-HLS parts reach a few seconds.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [Redis serialization protocol specification](https://redis.io/docs/latest/develop/reference/protocol-spec/): RESP2 and RESP3 types and framing.
+- [Redis: Distributed locks with Redis](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/): `SET NX PX`, the safe release script, `DELEX` and Redlock.
+- [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html): argon2id, scrypt and bcrypt parameters and salts.
+- [PostgreSQL: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html): reading plans, costs and row estimates.
+- [Pro Git: Git Objects](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects): blobs, trees and commits built by hand.
+- [Sagas](https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf) (Garcia-Molina and Salem, SIGMOD 1987): the original paper on compensating transactions.
+- [RFC 9989: DMARC](https://www.rfc-editor.org/rfc/rfc9989): alignment, policies and discovery; replaces RFC 7489.
+- [HTTP Live Streaming, 2nd edition (draft)](https://datatracker.ietf.org/doc/html/draft-pantos-hls-rfc8216bis): playlists, hold-back rules and the low-latency extensions.
+
+</Reading>

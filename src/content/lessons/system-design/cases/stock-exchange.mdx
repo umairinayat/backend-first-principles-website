@@ -1,0 +1,724 @@
+---
+title: "Stock Exchange / Order Matching Engine"
+kind: case
+number: 52
+level: hard
+module: cases-hard
+summary: "Match buy and sell orders by price-time priority in microseconds, deterministically: a sequencer, a journaled input log, an in-memory order book per symbol, a hot standby that replays the same log, and a multicast market data feed."
+---
+
+Almost every system in this course scales the same way: run many identical servers behind a load balancer and let any of them answer. An exchange cannot. Two orders for the same stock must be matched in exactly one agreed order, the result must be identical every time you replay the inputs, and the whole thing must answer in microseconds. The design that falls out is unusual and beautiful: one **sequencer** puts every input into a single numbered log, one **thread per symbol** applies that log to an in-memory **order book**, and a standby that replays the same log is always an exact copy. This case is about that pattern, which also appears in databases, games and payment ledgers.
+
+<Outcomes>
+
+- Explain why matching for one symbol is a single-threaded, deterministic computation, and why that is a strength.
+- Implement a price-time priority order book with constant-time access to the best price and constant-time cancels.
+- Design the sequencer and the journal so that no accepted order is ever lost or applied twice.
+- Size the journal, the book and the market data feed from one assumption, and see why the feed needs multicast.
+- Walk through failover, a lost market data packet and a fat-finger order before the interviewer asks.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Members (brokers) place **limit** and **market** orders, cancel them, and replace them (change price or quantity).
+- Match by **price-time priority**: best price first; at the same price, the order that arrived first.
+- Send each member an **execution report** for every change to its orders.
+- Publish **market data** to everyone: every trade and every change to the book.
+
+</div>
+<div>
+
+#### Non-functional
+
+- **Deterministic**: the same inputs always produce the same trades.
+- **Never lose or duplicate** an accepted order; a complete audit trail for regulators.
+- Matching latency in **microseconds**, with a tight, predictable tail.
+- **Fair**: no member sees market data before another or jumps the queue.
+- Failover in seconds, with no gap or overlap in sequence numbers.
+
+</div>
+</Columns>
+
+Out of scope, and worth saying so: clearing and settlement (a clearing house does that after the trade), members' customer accounts, opening and closing auctions, and exotic order types such as stops and icebergs. They hang off the same core.
+
+## 2. Estimates
+
+Two assumptions drive everything: **1 million order messages per second at peak** (new orders, cancels and replaces, across 10,000 symbols) and a **fixed 48-byte journal record** per message.
+
+```text title="Back of the envelope"
+Journal      1 M msgs/s × 48 B                     = 48 MB/s of sequential appends
+Per day      48 MB/s × 23,400 s (6.5 h session)    ≈ 1.1 TB if the peak lasted all day
+             at a more typical 10% of peak         ≈ 110 GB a day
+Hot symbol   busiest symbol gets 5% of messages    = 50,000 msgs/s, all on one thread
+             1 s ÷ 50,000                          = 20 µs budget per message
+Book         20 M resting orders × 64 B × 2        ≈ 2.6 GB: fits in one machine's RAM
+Market data  1 M updates/s × 40 B                  = 40 MB/s ≈ 320 Mbit/s
+             to 1,000 subscribers over TCP         ≈ 320 Gbit/s of egress
+             over multicast                        = 320 Mbit/s on each link
+```
+
+Three conclusions shape the design:
+
+1. **Parallelism comes from symbols, not requests.** Orders for one symbol must be applied one after another, so the unit of scaling is a group of symbols on one thread. A 20 µs budget is generous for an in-memory book: the LMAX team reported that their business logic processed about 6 million orders per second on a single thread.
+2. **Durability is an append-only log.** 48 MB/s of sequential writes is easy for any disk. What costs time is waiting for each write to become durable, so the sequencer **batches**.
+3. **Market data cannot be sent one copy per subscriber.** 320 Gbit/s of unicast is absurd; multicast sends each packet once per network link, so every subscriber receives the same bytes at the same moment, which is also what fairness requires.
+
+## 3. API
+
+Members do not call a REST API. They hold long-lived sessions speaking **FIX** (the Financial Information eXchange protocol), or a venue's own binary protocol for lower latency. A FIX message is a list of `tag=value` fields separated by the SOH byte (0x01, shown here as `|`), framed by a length and a checksum, so the "Content-Length" is tag 9:
+
+```wire label="FIX 4.4 NewOrderSingle (35=D)" dir="broker → gateway" title="A limit order to buy 100 at 190.05, split one field group per line"
+8=FIX.4.4|  # Protocol version: always the first field
+9=132|  # BodyLength: bytes from 35= up to the | before 10=
+35=D|  # MsgType D = NewOrderSingle
+49=BRKR01|56=EXCH|34=215|  # Sender, target, session sequence number
+52=20261212-14:30:00.120|  # SendingTime (UTC)
+11=ord-7731|  # ClOrdID: the broker's ID, unique per session day
+55=AAPL|54=1|  # Symbol; Side 1 = buy
+38=100|40=2|44=190.05|  # Quantity, OrdType 2 = limit, Price
+59=0|60=20261212-14:30:00.119|  # TimeInForce 0 = day; TransactTime
+10=039|  # CheckSum: sum of all previous bytes mod 256
+```
+
+The exchange answers every state change with an ExecutionReport. Here the order crossed the best offer and filled at the resting order's price, one cent better than the buyer's limit:
+
+```wire label="FIX 4.4 ExecutionReport (35=8)" dir="exchange → broker" title="Filled: 100 at 190.04"
+8=FIX.4.4|9=152|35=8|  # Version, BodyLength, MsgType 8 = ExecutionReport
+49=EXCH|56=BRKR01|34=9061|52=20261212-14:30:00.120|  # Header, now from the exchange
+37=881204|11=ord-7731|17=T-55102|  # Exchange order ID, the broker's ID, execution ID
+150=F|39=2|  # ExecType F = trade; OrdStatus 2 = filled
+55=AAPL|54=1|32=100|31=190.04|  # This fill: 100 at 190.04
+151=0|14=100|6=190.04|  # Leaves 0, cumulative 100, average price
+10=166|  # CheckSum
+```
+
+The message types that matter:
+
+| Message (tag 35) | Direction | Purpose | Answers |
+| --- | --- | --- | --- |
+| `D` NewOrderSingle | member → exchange | New limit or market order | `8` with ExecType `0` New, then `F` per fill; ExecType `8` Rejected (risk, bad symbol, duplicate ClOrdID) |
+| `F` OrderCancelRequest | member → exchange | Cancel what is left of an order | `8` with ExecType `4` Canceled, or `9` OrderCancelReject ("too late to cancel") |
+| `G` OrderCancelReplaceRequest | member → exchange | Change price or quantity | `8` with ExecType `5` Replaced, or `9` OrderCancelReject |
+| `2` ResendRequest | either way | "I missed sequence numbers 210 to 214" | The missing messages, flagged as possible duplicates (tag 43) |
+| `A` Logon, `0` Heartbeat, `5` Logout | either way | Session management | |
+
+Two rules come with the protocol and matter for correctness. **Session sequence numbers** (tag 34) let both sides detect a gap after a reconnect and ask for a resend. **ClOrdID** must be unique per member per day, so a resent order is recognised and not booked twice.
+
+## 4. Data model
+
+The **journal is the source of truth**. Everything else, the in-memory books, the audit database, the market data, is derived from it by replay. Each input becomes one fixed-size binary record, which is cheap to write, cheap to replicate and trivial to parse:
+
+```packet bits=16 unit=byte title="One journaled input event: 48 bytes, fixed layout"
+0-7: Sequence number {accent}
+8-15: Timestamp (ns)
+16-23: Order ID
+24-27: Symbol ID
+28: Type
+29: Side
+30: Kind
+31: TIF
+32-39: Price (integer ticks) {accent}
+40-43: Quantity
+44-47: Member ID
+```
+
+**Prices are integers** counted in ticks (cents, or the instrument's minimum price step). Floating point cannot represent 190.05 exactly, and two prices that should be equal must compare equal, every time, on every replica.
+
+The **order book** lives only in memory, one per symbol: two sides, each a sorted set of price levels, each level a FIFO queue of orders, plus a hash map from order ID to order so that a cancel never searches. Section 6 builds it.
+
+Downstream, a consumer of the journal fills an ordinary database for members' queries, clearing and regulators. It is never on the matching path:
+
+```sql title="audit.sql: built from the journal, partitioned by trading day"
+CREATE TABLE orders (
+  trade_date  date    NOT NULL,
+  order_id    bigint  NOT NULL,               -- assigned by the exchange
+  member_id   int     NOT NULL,
+  cl_ord_id   text    NOT NULL,               -- the member's own ID (tag 11)
+  symbol      text    NOT NULL,
+  side        char(1) NOT NULL CHECK (side IN ('B', 'S')),
+  price_ticks bigint,                         -- NULL for market orders; never a float
+  qty         int     NOT NULL CHECK (qty > 0),
+  first_seq   bigint  NOT NULL,               -- journal position of the NewOrder event
+  status      text    NOT NULL,               -- new, partial, filled, cancelled, rejected
+  PRIMARY KEY (trade_date, order_id),
+  UNIQUE (trade_date, member_id, cl_ord_id)   -- one ClOrdID per member per day
+) PARTITION BY RANGE (trade_date);
+
+CREATE TABLE trades (
+  trade_date  date    NOT NULL,
+  trade_id    bigint  NOT NULL,
+  seq         bigint  NOT NULL,               -- the journal event that caused it
+  symbol      text    NOT NULL,
+  price_ticks bigint  NOT NULL,
+  qty         int     NOT NULL,
+  buy_order   bigint  NOT NULL,
+  sell_order  bigint  NOT NULL,
+  aggressor   char(1) NOT NULL,               -- which side crossed the spread
+  PRIMARY KEY (trade_date, trade_id)
+) PARTITION BY RANGE (trade_date);
+```
+
+Partitioning by day fits how the data is used: almost every query names a trading day, yesterday's partition becomes read-only, and old days move to cheap storage for the years regulators require.
+
+## 5. Architecture
+
+```arch title="Exchange core: one sequenced log feeds every engine"
+direction down
+broker: Brokers [user] (FIX sessions)
+gw: Order gateways × N [gateway] (parse, risk checks)
+seq: Sequencer [stream] (numbers + journals)
+me: Matching engines [cpu] (one thread per symbol shard)
+sb: Hot standby [cpu] (replays the same log)
+md: Market data [server] (UDP multicast to all)
+audit: Clearing + audit [db] (trades, drop copy)
+broker => gw: FIX
+gw -> seq {main}
+seq -> me: events in order {main}
+seq ~> sb: same events
+me -> md: trades, book changes
+me ~> audit: fills
+```
+
+**Gateways** are the only stateless, horizontally scaled part. They terminate member sessions, parse messages and run pre-trade risk checks. The **sequencer** gives each accepted input the next sequence number, appends it to the journal and replicates it, and only then releases it to the engines. Each **matching engine** owns a fixed set of symbols and applies the events for those symbols in sequence order, on one thread, with no locks. A **hot standby** consumes the identical stream and holds an identical book. Engine outputs (fills, cancels, book changes) flow back to the gateways as execution reports and out through the **market data** publisher.
+
+Press Play to follow one order:
+
+<Viz kind="flow" spec={{"nodes":[["b","Broker",70,190,"client"],["gw","Order gateway (risk checks)",270,190,"lb"],["seq","Sequencer",470,190,"queue"],["me","Matching engine (AAPL)",680,100,"svc"],["rep","Hot standby",680,300,"svc"],["md","Market data publisher",470,330,"svc"],["sub","Subscribers",270,330,"client"]],"scenarios":[{"name":"Order to fill","steps":[["b","gw","BUY 100 @ 190.05","Risk checks: credit limit, price bands, fat-finger protection."],["gw","seq","order","The sequencer stamps a global sequence number and journals it: the single source of truth."],["seq","me","event #881204","Single-threaded, in memory, no locks: deterministic."],["seq","rep","same event stream","The standby replays the identical stream, so it has an identical order book and can take over instantly.","async"],["me","seq","fill: 100 @ 190.04","Matched against the best ask (price-time priority).","ok"],["seq","gw","execution report",""],["gw","b","filled","","ok"],["seq","md","trade + book update",""],["md","sub","multicast","Everyone receives the same packet at the same time.","ok"]]}]}} />
+
+### One order, step by step
+
+```sequence title="One order, from FIX message to fill"
+B: Broker [user]
+G: Gateway [gateway]
+S: Sequencer [stream]
+M: Engine [cpu]
+B -> G: NewOrderSingle BUY 100 @ 190.05
+note over G: Parse, risk checks
+G -> S: order
+note over S: seq 881204: journal + replicate
+S -> M: event 881204
+note over M: Best ask 190.04: match
+M --> S: fill 100 @ 190.04 {ok}
+S --> G: execution report
+G --> B: ExecutionReport 39=2 (filled) {ok}
+```
+
+The order of operations is the whole design. The sequencer does not release event 881204 until it is durable in the journal and held by the standby. If the primary dies a microsecond later, the standby already has the event and produces exactly the same fill. Nothing the engine emits can depend on anything that is not in the log: no clock reads (the timestamp is in the event), no randomness, no thread timing.
+
+Every order follows the same small lifecycle, and every arrow is an execution report to the member:
+
+```state title="An order's life inside the exchange"
+direction down
+s: start [start]
+new: New {accent}
+part: Partially filled {warn}
+filled: Filled {ok}
+cxl: Cancelled
+rej: Rejected {err}
+s -> new: accepted
+s -> rej: fails risk check
+new -> part: some trades
+new -> filled: all trades
+part -> filled: rest trades
+new -> cxl: cancel
+part -> cxl: cancel rest
+```
+
+## 6. The order book
+
+The book answers three questions all day: what is the best price on each side, who is first in line at that price, and where is order 7731 so I can cancel it. The classic structure answers each in constant time:
+
+- Each side is a **sorted collection of price levels**, best first: bids from high to low, asks from low to high. The best price is the first element.
+- Each level is a **FIFO queue** of resting orders plus the level's total quantity (which market data needs anyway).
+- A **hash map from order ID** to the order makes a cancel `O(1)`: mark the quantity zero, subtract it from the level, and let matching skip the dead entry when it reaches the front of the queue.
+
+<Compare left="Sorted tree of price levels" right="Array indexed by price tick">
+<div>
+
+A red-black tree or skip list keyed by price.
+
+- Works for any price range; memory grows only with the number of levels in use.
+- `O(log L)` to add a new level, where L is the number of levels: small in practice.
+- The default for a general design and for interviews.
+
+</div>
+<div>
+
+One slot per possible tick around the current price, for example 190.00 to 210.00 in cents.
+
+- `O(1)` everything, and cache-friendly, which matters at microsecond scale.
+- Needs a bounded price range, so it must re-centre when the price drifts, with a fallback for orders far from the market.
+- What latency-obsessed engines tend to choose.
+
+</div>
+</Compare>
+
+Matching an incoming order is a loop: while the order has quantity left and the best price on the other side **crosses** its limit, trade against the order at the front of that level's queue, at the **resting order's price**. Whatever is left of a limit order then rests at the back of its own price level; whatever is left of a market order is cancelled. The code below keeps price levels in a sorted array with binary search, which is simple and correct; swap in a tree or a tick array for production. The `apply` method is the only entry point, and it enforces the sequence: a duplicate is ignored and a gap is an error, so replaying the journal rebuilds the book exactly.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="book.js"
+// Prices are integer ticks (cents). Floating point never touches a price.
+export class Book {
+  levels = { buy: new Map(), sell: new Map() };  // price -> { price, total, queue }
+  prices = { buy: [], sell: [] };                // best first: bids high→low, asks low→high
+  orders = new Map();                            // id -> resting order, for O(1) cancel
+  lastSeq = 0;
+
+  apply(ev) {
+    if (ev.seq <= this.lastSeq) return [];                      // duplicate after failover
+    if (ev.seq !== this.lastSeq + 1) throw new Error(`gap before ${ev.seq}`);
+    this.lastSeq = ev.seq;
+    return ev.type === 'cancel' ? this.cancel(ev.id) : this.submit(ev);
+  }
+
+  submit({ id, side, price, qty, kind = 'limit' }) {
+    const other = side === 'buy' ? 'sell' : 'buy';
+    const crosses = (p) => kind === 'market' || (side === 'buy' ? p <= price : p >= price);
+    const out = [];
+    while (qty > 0 && this.prices[other].length && crosses(this.prices[other][0])) {
+      const level = this.levels[other].get(this.prices[other][0]);
+      const maker = level.queue[0];                             // oldest order: time priority
+      if (maker.qty === 0) { level.queue.shift(); continue; }   // cancelled earlier: skip
+      const n = Math.min(qty, maker.qty);
+      out.push({ type: 'fill', taker: id, maker: maker.id, price: level.price, qty: n });
+      qty -= n; maker.qty -= n; level.total -= n;
+      if (maker.qty === 0) { level.queue.shift(); this.orders.delete(maker.id); }
+      if (level.total === 0) this.dropLevel(other, level.price);
+    }
+    if (qty > 0 && kind === 'limit') this.rest({ id, side, price, qty });
+    else if (qty > 0) out.push({ type: 'cancelled', id, qty });  // market order: nothing left to hit
+    return out;
+  }
+
+  rest(order) {
+    let level = this.levels[order.side].get(order.price);
+    if (!level) {
+      level = { price: order.price, total: 0, queue: [] };
+      this.levels[order.side].set(order.price, level);
+      const ps = this.prices[order.side];
+      const better = order.side === 'buy' ? (a, b) => a > b : (a, b) => a < b;
+      let lo = 0, hi = ps.length;                                // binary search for the slot
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (better(ps[mid], order.price)) lo = mid + 1; else hi = mid; }
+      ps.splice(lo, 0, order.price);
+    }
+    level.queue.push(order);                                     // back of the queue
+    level.total += order.qty;
+    this.orders.set(order.id, order);
+  }
+
+  cancel(id) {
+    const o = this.orders.get(id);
+    if (!o) return [{ type: 'cancel-reject', id }];              // already filled: too late
+    const level = this.levels[o.side].get(o.price);
+    level.total -= o.qty; o.qty = 0;                             // lazy removal from the queue
+    this.orders.delete(id);
+    if (level.total === 0) this.dropLevel(o.side, o.price);
+    return [{ type: 'cancelled', id }];
+  }
+
+  dropLevel(side, price) {
+    this.levels[side].delete(price);
+    this.prices[side].splice(this.prices[side].indexOf(price), 1);
+  }
+}
+
+const book = new Book();
+book.apply({ seq: 1, type: 'new', id: 's1', side: 'sell', price: 19004, qty: 60 });
+book.apply({ seq: 2, type: 'new', id: 's2', side: 'sell', price: 19004, qty: 80 });
+book.apply({ seq: 3, type: 'new', id: 's3', side: 'sell', price: 19006, qty: 100 });
+book.apply({ seq: 4, type: 'new', id: 'b1', side: 'buy', price: 19005, qty: 100 });
+// [ { type: 'fill', taker: 'b1', maker: 's1', price: 19004, qty: 60 },
+//   { type: 'fill', taker: 'b1', maker: 's2', price: 19004, qty: 40 } ]
+book.apply({ seq: 5, type: 'cancel', id: 's2' });                // [ { type: 'cancelled', id: 's2' } ]
+book.apply({ seq: 6, type: 'new', id: 'b2', side: 'buy', qty: 150, kind: 'market' });
+// [ { type: 'fill', taker: 'b2', maker: 's3', price: 19006, qty: 100 },
+//   { type: 'cancelled', id: 'b2', qty: 50 } ]
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="book.py"
+from bisect import insort
+from collections import deque
+
+# Prices are integer ticks (cents). Floating point never touches a price.
+class Book:
+    def __init__(self):
+        self.levels = {"buy": {}, "sell": {}}   # price -> {"total": int, "queue": deque}
+        self.bids = []                          # negated prices, so index 0 is the best bid
+        self.asks = []                          # ascending, so index 0 is the best ask
+        self.orders = {}                        # id -> resting order, for O(1) cancel
+        self.last_seq = 0
+
+    def apply(self, ev):
+        if ev["seq"] <= self.last_seq:
+            return []                           # duplicate after failover
+        if ev["seq"] != self.last_seq + 1:
+            raise RuntimeError(f"gap before {ev['seq']}")
+        self.last_seq = ev["seq"]
+        return self.cancel(ev["id"]) if ev["type"] == "cancel" else self.submit(**ev)
+
+    def best(self, side):
+        ps = self.bids if side == "buy" else self.asks
+        return None if not ps else (-ps[0] if side == "buy" else ps[0])
+
+    def submit(self, id, side, qty, price=None, kind="limit", **_):
+        other = "sell" if side == "buy" else "buy"
+        out = []
+        while qty > 0:
+            best = self.best(other)
+            if best is None or (kind == "limit" and (best > price if side == "buy" else best < price)):
+                break
+            level = self.levels[other][best]
+            maker = level["queue"][0]           # oldest order: time priority
+            if maker["qty"] == 0:               # cancelled earlier: skip
+                level["queue"].popleft()
+                continue
+            n = min(qty, maker["qty"])
+            out.append({"type": "fill", "taker": id, "maker": maker["id"], "price": best, "qty": n})
+            qty -= n; maker["qty"] -= n; level["total"] -= n
+            if maker["qty"] == 0:
+                level["queue"].popleft()
+                del self.orders[maker["id"]]
+            if level["total"] == 0:
+                self._drop_level(other, best)
+        if qty > 0 and kind == "limit":
+            self._rest({"id": id, "side": side, "price": price, "qty": qty})
+        elif qty > 0:
+            out.append({"type": "cancelled", "id": id, "qty": qty})   # market order remainder
+        return out
+
+    def _rest(self, o):
+        side, price = o["side"], o["price"]
+        if price not in self.levels[side]:
+            self.levels[side][price] = {"total": 0, "queue": deque()}
+            insort(self.bids if side == "buy" else self.asks, -price if side == "buy" else price)
+        level = self.levels[side][price]
+        level["queue"].append(o)                # back of the queue
+        level["total"] += o["qty"]
+        self.orders[o["id"]] = o
+
+    def cancel(self, id):
+        o = self.orders.pop(id, None)
+        if o is None:
+            return [{"type": "cancel-reject", "id": id}]   # already filled: too late
+        level = self.levels[o["side"]][o["price"]]
+        level["total"] -= o["qty"]
+        o["qty"] = 0                            # lazy removal from the queue
+        if level["total"] == 0:
+            self._drop_level(o["side"], o["price"])
+        return [{"type": "cancelled", "id": id}]
+
+    def _drop_level(self, side, price):
+        del self.levels[side][price]
+        (self.bids if side == "buy" else self.asks).remove(-price if side == "buy" else price)
+
+
+book = Book()
+book.apply({"seq": 1, "type": "new", "id": "s1", "side": "sell", "price": 19004, "qty": 60})
+book.apply({"seq": 2, "type": "new", "id": "s2", "side": "sell", "price": 19004, "qty": 80})
+book.apply({"seq": 3, "type": "new", "id": "s3", "side": "sell", "price": 19006, "qty": 100})
+book.apply({"seq": 4, "type": "new", "id": "b1", "side": "buy", "price": 19005, "qty": 100})
+# [{'type': 'fill', 'taker': 'b1', 'maker': 's1', 'price': 19004, 'qty': 60},
+#  {'type': 'fill', 'taker': 'b1', 'maker': 's2', 'price': 19004, 'qty': 40}]
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="book.go"
+package exchange
+
+import (
+	"fmt"
+	"sort"
+)
+
+type Side int
+
+const (
+	Buy Side = iota
+	Sell
+)
+
+// Prices are integer ticks (cents). Floating point never touches a price.
+type Order struct {
+	ID    string
+	Side  Side
+	Price int64
+	Qty   int64
+}
+
+type Event struct {
+	Seq    uint64
+	Cancel bool
+	Market bool
+	Order
+}
+
+type Report struct {
+	Kind       string // "fill", "cancelled", "cancel-reject"
+	ID, Maker  string
+	Price, Qty int64
+}
+
+type level struct {
+	total int64
+	queue []*Order // FIFO: time priority
+}
+
+type Book struct {
+	levels  [2]map[int64]*level
+	prices  [2][]int64 // best first: bids high→low, asks low→high
+	orders  map[string]*Order
+	lastSeq uint64
+}
+
+func NewBook() *Book {
+	return &Book{levels: [2]map[int64]*level{{}, {}}, orders: map[string]*Order{}}
+}
+
+func (b *Book) Apply(ev Event) ([]Report, error) {
+	if ev.Seq <= b.lastSeq {
+		return nil, nil // duplicate after failover
+	}
+	if ev.Seq != b.lastSeq+1 {
+		return nil, fmt.Errorf("gap before %d", ev.Seq)
+	}
+	b.lastSeq = ev.Seq
+	if ev.Cancel {
+		return b.cancel(ev.ID), nil
+	}
+	return b.submit(ev.Order, ev.Market), nil
+}
+
+func (b *Book) submit(o Order, market bool) []Report {
+	other := 1 - o.Side
+	var out []Report
+	for o.Qty > 0 && len(b.prices[other]) > 0 {
+		best := b.prices[other][0]
+		if !market && ((o.Side == Buy && best > o.Price) || (o.Side == Sell && best < o.Price)) {
+			break
+		}
+		lv := b.levels[other][best]
+		maker := lv.queue[0]
+		if maker.Qty == 0 { // cancelled earlier: skip
+			lv.queue = lv.queue[1:]
+			continue
+		}
+		n := min(o.Qty, maker.Qty)
+		out = append(out, Report{Kind: "fill", ID: o.ID, Maker: maker.ID, Price: best, Qty: n})
+		o.Qty -= n
+		maker.Qty -= n
+		lv.total -= n
+		if maker.Qty == 0 {
+			lv.queue = lv.queue[1:]
+			delete(b.orders, maker.ID)
+		}
+		if lv.total == 0 {
+			b.dropLevel(other, best)
+		}
+	}
+	if o.Qty > 0 && !market {
+		b.rest(&o)
+	} else if o.Qty > 0 {
+		out = append(out, Report{Kind: "cancelled", ID: o.ID, Qty: o.Qty}) // market remainder
+	}
+	return out
+}
+
+func (b *Book) rest(o *Order) {
+	lv, ok := b.levels[o.Side][o.Price]
+	if !ok {
+		lv = &level{}
+		b.levels[o.Side][o.Price] = lv
+		ps := b.prices[o.Side]
+		better := func(p int64) bool { return (o.Side == Buy && p > o.Price) || (o.Side == Sell && p < o.Price) }
+		i := sort.Search(len(ps), func(i int) bool { return !better(ps[i]) })
+		ps = append(ps, 0)
+		copy(ps[i+1:], ps[i:])
+		ps[i] = o.Price
+		b.prices[o.Side] = ps
+	}
+	lv.queue = append(lv.queue, o)
+	lv.total += o.Qty
+	b.orders[o.ID] = o
+}
+
+func (b *Book) cancel(id string) []Report {
+	o, ok := b.orders[id]
+	if !ok {
+		return []Report{{Kind: "cancel-reject", ID: id}} // already filled: too late
+	}
+	lv := b.levels[o.Side][o.Price]
+	lv.total -= o.Qty
+	o.Qty = 0 // lazy removal from the queue
+	delete(b.orders, id)
+	if lv.total == 0 {
+		b.dropLevel(o.Side, o.Price)
+	}
+	return []Report{{Kind: "cancelled", ID: id}}
+}
+
+func (b *Book) dropLevel(s Side, price int64) {
+	delete(b.levels[s], price)
+	ps := b.prices[s]
+	for i, p := range ps {
+		if p == price {
+			b.prices[s] = append(ps[:i], ps[i+1:]...)
+			return
+		}
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+Read the example output closely, because it is the whole of price-time priority. The buy at 190.05 crosses the best ask of 190.04, so it trades there, not at its own limit. At 190.04 there were two sellers: `s1` arrived first and fills completely (60) before `s2` gets anything (40 of its 80). The market order then sweeps the next level and its unfilled 50 are cancelled rather than left resting at an arbitrary price. A common safeguard is to give market orders a protection limit a few ticks through the market, so that one order cannot sweep a thin book.
+
+## 7. Deep dives
+
+### The sequencer: replicate inputs, not state
+
+There are two ways to keep a standby in step with a primary:
+
+<Compare left="Replicate the state" right="Replicate the inputs (state machine replication)">
+<div>
+
+The primary changes its book, then ships the changes (or snapshots) to the standby.
+
+- The primary must finish its work before the standby knows anything, so a crash can lose work the primary already acknowledged.
+- The standby's copy is only as good as the change capture.
+- Fine for ordinary databases; too slow and too loose at microsecond scale.
+
+</div>
+<div>
+
+Every input is numbered and made durable **first**; primary and standby each apply the same inputs in the same order.
+
+- If the logic is deterministic, both books are identical by construction.
+- Failover is "the standby carries on from the last sequence number"; recovery is "load a snapshot, replay the journal after it".
+- Demands discipline: no wall-clock reads, no randomness, no iteration over unordered hash maps in the engine.
+
+</div>
+</Compare>
+
+The sequencer is therefore the one place where order is decided, and it must be fast. Three techniques do most of the work. It is a **single writer**: one thread assigns numbers, so there are no locks and no contention. It **batches**: while one batch is being written and replicated, the next accumulates, so the cost of a durable write is shared by every message in it. And it uses **ring buffers** instead of queues: Martin Fowler's article on LMAX describes the Disruptor, a pre-allocated ring where the journaller, the replicator and the business logic each read the same slots at their own pace, with the business logic never overtaking the journaller.
+
+The sequencer itself must fail over too. Its replacement reads the replicated journal, finds the last number, and continues from the next one. The dangerous case is two sequencers both believing they are primary and both issuing number 881205. Use a **fencing** scheme (an epoch number in every event, bumped on each failover, with consumers rejecting older epochs), as in the [distributed lock](/system-design/cases/distributed-lock/) case.
+
+### Latency: where the microseconds go
+
+At this scale the operating system and the runtime cost more than the algorithm. The standard toolkit: **kernel bypass networking** (read packets straight from the network card), **pinned, busy-spinning threads** that own a CPU core and never wait to be scheduled, **no garbage collection pauses** (allocate everything up front and reuse it), and data laid out to stay in CPU caches. None of this changes the design, only the constant factor: mention it, then spend your time on determinism and the sequencer.
+
+### Fair market data
+
+Every change to the book becomes a small update on a **multicast** feed, each packet carrying its own sequence number. A subscriber that sees 1041 after 1039 knows it lost 1040 and must either ask a **retransmission service** for it or rebuild from a **snapshot channel** that periodically publishes the full book with the sequence number it reflects. Multicast is also the fairness mechanism: one packet leaves the exchange and the network copies it, so nobody's copy is sent first. Some venues that offer co-location go further and give every member the same length of cable to the matching engine.
+
+### Risk checks before the book
+
+A bad order is cheapest to stop before it is sequenced, because once it is in the journal it is part of history. Gateways keep per-member state in memory and reject:
+
+- Prices outside a **band** around the last trade, which catches the fat-finger order at ten times the market.
+- Quantities or notional values above the member's **limits**.
+- A duplicate **ClOrdID**, which is usually a resend after a reconnect.
+
+Two checks need the book itself and so live in the engine: **self-trade prevention** (do not let a member trade with itself) and **circuit breakers** (halt a symbol when its price moves too far too fast). Every exchange also provides a **kill switch** that cancels all of one member's orders at once.
+
+## 8. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| Matching engine primary dies | Its symbols stop matching | The standby holds the same book from the same log; promote it and continue from the last sequence number |
+| Sequencer dies | Nothing new is ordered, so trading pauses | A standby sequencer reads the replicated journal and resumes; fencing epochs stop two sequencers issuing the same number |
+| A market data packet is lost | One subscriber's view of the book is wrong | Sequence numbers on every packet; fill the gap from the retransmission service or a snapshot |
+| A member reconnects and resends | The same order could be booked twice | FIX session sequence numbers and the possible-duplicate flag; ClOrdID unique per member per day |
+| Fat-finger order | A price spike or a huge accidental position | Price bands and size limits at the gateway; circuit breakers in the engine |
+| One symbol gets very busy (news, index rebalance) | Its thread saturates; latency rises for its shard | Shard symbols by measured load; give the hottest their own core |
+| The journal disk slows down | Every order waits for durability | Batching (group commit); replicate to the standby's memory and treat that as durable if two machines failing together is acceptable |
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Start from determinism, not throughput: "Orders for one symbol must be applied in one agreed order, so I put a sequencer in front that numbers and journals every input, and run each symbol's book on a single thread. The book is a pure function of the log, so a standby replaying the same log is an exact copy and recovery is replay." Then show the book (sorted price levels, FIFO queues, a hash map for cancels), trade at the resting order's price, and mention integer prices. Interviewers listen for why you avoided locks, how failover avoids losing or duplicating an order, and why market data goes out by multicast with sequence numbers.
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="The book holds two sell orders at 190.04: s1 for 60 shares (arrived first) and s2 for 80 shares, and s3 for 100 at 190.06. A buy limit order for 100 at 190.05 arrives. What trades?" options={["100 from s1 at 190.05", "60 from s1 and 40 from s2, both at 190.04", "50 from s1 and 50 from s2 at 190.04", "60 from s1 at 190.04 and 40 from s3 at 190.06"]} answer={1}>
+
+Price priority sends the order to the best ask, 190.04, and it trades at the resting order's price. Time priority fills s1 completely before s2 gets anything. The order never reaches 190.06, which is above its limit.
+
+</MCQ>
+
+<MCQ q="Why does each symbol's order book run on a single thread?" options={["Because FIX sessions are single-threaded", "Because one thread applying one sequenced log is deterministic and lock-free, so a standby replaying the same log has an identical book", "To save memory", "Because the market data feed can only accept one writer"]} answer={1}>
+
+Orders for one symbol have to be applied in a single agreed order anyway. Doing it on one thread removes locks from the hot path and makes the engine a pure function of its input log, which is what makes replication, failover and audit exact.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why are prices stored as integer ticks instead of floating-point numbers?">
+
+Binary floating point cannot represent most decimal prices exactly (190.05 becomes a nearby binary fraction), so two prices that should be equal can compare unequal, and sums drift. Matching needs exact comparisons that give the same answer on every replica, so prices are integers counted in the instrument's tick size.
+
+</Question>
+
+<Question q="The sequencer journals and replicates an event before the engine sees it. What would go wrong if it did it afterwards?">
+
+The engine could produce a fill, and the member could receive an execution report, for an event that is not yet durable. If the primary then crashed, the standby would not have the event, and the exchange would have told a member about a trade that, after failover, never happened.
+
+</Question>
+
+<Question q="A member sends a cancel for an order at the same moment the order fills. What does the member receive?">
+
+The sequencer puts one of the two first. If the incoming order that fills it was sequenced first, the order is gone when the cancel arrives, so the member gets the fill report and then an OrderCancelReject (too late to cancel). The outcome is the same on every replica because it depends only on the sequence.
+
+</Question>
+
+<Question q="Derive why market data needs multicast.">
+
+About 1 million book updates per second at roughly 40 bytes each is 40 MB/s, or 320 Mbit/s. Sending a separate TCP copy to each of 1,000 subscribers would be about 320 Gbit/s. Multicast sends each packet once per link and lets the network copy it, so it stays at 320 Mbit/s and everyone gets the same packet at the same time.
+
+</Question>
+
+<Question q="The primary engine dies after event 881204. How does the standby take over without losing or duplicating a fill?">
+
+The standby has applied the same events in the same order, so its book already reflects 881204. It is promoted and continues with 881205. Outputs are tied to sequence numbers, so anything that downstream systems may already have seen from the primary is recognised as a duplicate and dropped.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Sequence every input, journal and replicate it, and only then let the engine see it.
+- One thread per symbol shard: deterministic, lock-free, and the unit of scaling.
+- The book: sorted price levels, a FIFO queue per level, and a hash map from order ID for constant-time cancels.
+- Trade at the resting order's price; best price first, then earliest arrival.
+- Prices are integer ticks, never floats.
+- Market data goes out by multicast with sequence numbers, a retransmission service and snapshots.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Martin Fowler: The LMAX Architecture](https://martinfowler.com/articles/lmax.html): a retail exchange built around a single-threaded, in-memory business logic processor fed by a journaled, replicated input stream.
+- [LMAX Disruptor](https://lmax-exchange.github.io/disruptor/): the ring buffer behind that design, with its technical paper.
+- [FIX Trading Community: standards](https://www.fixtrading.org/standards/): the FIX protocol, its message types and session rules.
+- [Designing Data-Intensive Applications](https://dataintensive.net/): the chapters on consistency and consensus (total order broadcast) and on stream processing (event logs): the general form of the sequencer.
+
+</Reading>

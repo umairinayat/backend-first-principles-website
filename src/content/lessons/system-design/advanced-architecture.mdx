@@ -1,0 +1,855 @@
+---
+title: "Advanced: Architecture at Scale"
+kind: concepts
+number: 18
+module: building-blocks
+summary: "Event sourcing, TrueTime, retry storms, load shedding, multi-region active-active, cell-based architecture, CDC and chain replication: how each one works underneath, the numbers behind it, and how it fails."
+concepts:
+  - { id: "event-sourcing", title: "Event Sourcing and Snapshots", type: interactive }
+  - { id: "truetime", title: "TrueTime and Commit Wait (Spanner)", type: interactive }
+  - { id: "retry-storms", title: "Retry Storms and Retry Budgets", type: interactive }
+  - { id: "load-shedding", title: "Load Shedding and Goodput", type: interactive }
+  - { id: "multi-region", title: "Multi-Region Active-Active", type: flow }
+  - { id: "cell-architecture", title: "Cell-Based Architecture", type: flow }
+  - { id: "cdc", title: "Change Data Capture (CDC)", type: flow }
+  - { id: "chain-replication", title: "Chain Replication", type: flow }
+---
+
+<Outcomes>
+
+- Append events with an expected version, and keep replays cheap with snapshots.
+- Explain how TrueTime and commit wait give Spanner external consistency, and what hybrid-logical-clock databases do instead.
+- Work out retry amplification, and stop a storm with one retry layer, jittered backoff and a retry budget.
+- Size a concurrency limit with Little's law, and shed load before goodput collapses.
+- State RPO and RTO for a multi-region design, and limit the blast radius with cells and shuffle sharding.
+- Stream database changes with CDC without filling the primary's disk, and compare chain replication with quorum replication.
+
+</Outcomes>
+
+## Event Sourcing and Snapshots
+
+<Lead>Instead of storing the current state, store every change as an immutable event and compute the state by replaying them. You get a perfect audit trail and can answer "what was the balance last Tuesday?".</Lead>
+
+<Viz kind="eventsource" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Commands are validated, then produce events (Deposited, Withdrew).
+- State = fold(events). Replay from the start or from a snapshot.
+- Projections (read models) are built by consuming events, often with CQRS.
+- Schema changes: version events and upcast old ones on read.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Audit log, time travel, rebuild new read models from history, natural fit with streams.</Pro>
+  <Con>More complex; replay cost (fixed by snapshots); eventual consistency of projections.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Events live in **streams**, usually one per aggregate: `account-42` holds that account's events, numbered 1, 2, 3…; the newest number is the stream's **version**. A handler loads the stream (or the newest snapshot plus later events), checks the command against the rebuilt state, and appends. Every append carries an **expected version** ("only if the stream is still at 6"), checked atomically. This optimistic concurrency replaces row locks:
+
+```sequence title="Two withdrawals race on one stream; the expected version catches it"
+autonumber
+A: Handler A [server] (withdraw 3,000)
+S: Event store [db] (account-42)
+B: Handler B [server] (withdraw 2,500)
+A -> S: read stream
+S --> A: 6 events, version 6
+B -> S: read stream
+S --> B: 6 events, version 6
+note over A: balance 4,100: allowed
+note over B: balance 4,100: allowed
+A -> S: append Withdrew, expect 6
+S --> A: ok, now version 7 {ok}
+B -> S: append Withdrew, expect 6
+S --> B: conflict: stream is at 7 {err}
+B -> S: read stream again
+S --> B: 7 events, version 7
+note over B: balance 1,100: rejected {warn}
+```
+
+**Snapshots** cache the fold: save `(stream, version, state)` every N events, load the newest, replay only later events, and delete them freely when the state's shape changes. **Projections** read the log in order with a checkpoint, so a new read model is a replay from position 0. **Upcasting** converts old event shapes as they are read.
+
+### Worked example: appending with an expected version
+
+```sql title="events.sql"
+CREATE TABLE events (
+  position  bigserial PRIMARY KEY,   -- order across all streams (see the warning below)
+  stream_id text      NOT NULL,      -- 'account-42'
+  version   int       NOT NULL,      -- 1, 2, 3… within the stream
+  type      text      NOT NULL,      -- 'Deposited'
+  data      jsonb     NOT NULL,
+  UNIQUE (stream_id, version)        -- two appends of version 7: one fails with 23505
+);
+```
+
+The append is a plain `INSERT` of versions 7, 8… in one transaction. A unique violation (SQLSTATE `23505`) means another writer got there first: reload and run the command again. Snapshots pay off fast: an account with 20,000 events costs 20,000 rows per command; with a snapshot every 500 events, one snapshot and at most 499 events.
+
+### Common mistakes
+
+- **Events that are really rows.** `AccountUpdated { balance: 900 }` loses the intent; record `MoneyWithdrawn { amount: 300 }`.
+- **Editing history.** Append a correcting event. For erasable personal data, encrypt per user and delete the key (crypto-shredding).
+- **Reading your own write from a projection.** Projections lag; return the new version so the client can wait for it.
+
+<Callout kind="production" title="A sequence number is not a commit order">
+
+A projection polling `WHERE position > $last` can skip events: transaction A takes position 101, B takes 102 and commits first, and the checkpoint moves past 101 for good. Serialize appends, or store `pg_current_xact_id()` per event and read only transactions older than `pg_snapshot_xmin(pg_current_snapshot())`, or use a log that assigns positions at commit.
+
+</Callout>
+
+<UseWhen>Ledgers, order lifecycles, collaborative apps, anything that needs history.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Events are facts in the past tense and are never edited; corrections are new events.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## TrueTime and Commit Wait (Spanner)
+
+<Lead>Clocks on different machines disagree. Google Spanner’s TrueTime returns an interval \[earliest, latest\] guaranteed to contain the real time. By waiting out the uncertainty before making a commit visible, Spanner gives globally ordered transactions.</Lead>
+
+<Viz kind="truetime" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- TT.now() = \[t − ε, t + ε\]; ε is a few milliseconds thanks to GPS and atomic clocks.
+- Pick commit timestamp s = TT.now().latest.
+- Commit wait: hold locks until TT.now().earliest \> s, about 2ε.
+- Any transaction that starts afterwards gets a larger timestamp: external consistency.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Strict serializability across the planet; lock-free consistent snapshot reads.</Pro>
+  <Con>Needs tight clock bounds (special hardware); every write pays \~2ε.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Each datacenter has **time masters** with GPS receivers or atomic clocks, which fail in unrelated ways. Every machine polls several masters every 30 seconds, rejects outliers, and assumes its clock drifts up to 200 µs per second in between, so ε climbs from about 1 ms to 7 ms between polls (about 4 ms most of the time, per the 2012 paper).
+
+A read-write transaction locks as it reads, buffers writes at the client, and commits with two-phase commit across its Paxos groups:
+
+```sequence title="A Spanner commit across two Paxos groups (ε = 4 ms)"
+C: Client [client]
+CO: Coordinator [db] (leader, group 1)
+P: Participant [db] (leader, group 2)
+C -> CO: commit + buffered writes
+C -> P: commit + buffered writes
+note over P: lock, log prepare via Paxos
+P -> CO: prepared, ts 102
+note over CO: s = max(102, TT.now().latest) = 104
+CO -> CO: log commit record via Paxos
+note over CO: commit wait until TT.after(104) {warn}
+CO --> C: committed at 104 {ok}
+CO -> P: commit at 104
+note over P: log, apply at 104, release locks
+```
+
+Commit wait runs while the commit record replicates through Paxos, which hides part of it. **Read-only transactions** take no locks and never commit-wait: they pick a timestamp (often `TT.now().latest`) and read a snapshot at it from any replica whose **safe time** has passed it.
+
+### Worked example: ordering two transactions with ε = 4 ms
+
+T1 reaches the coordinator at true time 100 ms; `TT.now()` is [96, 104], so s1 = 104. T1 stays invisible until `TT.now().earliest` passes 104, at true time 108: an 8 ms wait (2ε). The client then starts T2 at, say, 110. Every node's `TT.now().latest` is at least 110, so s2 > s1. The paper measured the cost:
+
+```chart bar unit="ms" title="Spanner write latency, from the 2012 paper (Table 3, mean of 10 runs)"
+1 replica, commit wait off: 9.4
+1 replica: 14.4 {warn}
+3 replicas: 13.9
+5 replicas: 14.4
+```
+
+Commit wait added about 5 ms to a single-replica write. CockroachDB, without atomic clocks, skips commit wait. It assumes clocks within `--max-offset` (500 ms by default), and a read that finds a value written up to max offset after its own timestamp restarts at a later one. Cockroach Labs describes the result as serializable, with a rare "causal reverse" anomaly on unrelated keys: not Spanner's strict serializability.
+
+### Common mistakes
+
+- **Ordering events by wall clocks from different machines.** NTP clocks can disagree by milliseconds or more; a later timestamp does not mean later.
+- **Treating TrueTime as exact.** It is an interval, correct only while the drift bound holds; machines that drift faster are evicted.
+- **Expecting an HLC database to match Spanner.** Check its guarantee before relying on real-time order across unrelated keys.
+
+<Callout kind="production" title="Clock offset is a hard limit">
+
+CockroachDB's docs say servers crash if observed clock offset exceeds `--max-offset`, rather than risk inconsistent reads. Run chrony or NTP, alert on offset well before the limit, and treat VM pauses and live migration as clock events.
+
+</Callout>
+
+<UseWhen>Spanner; CockroachDB and YugabyteDB use hybrid logical clocks with a similar idea and larger uncertainty.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+The lesson: you can trade latency for certainty when time itself is uncertain.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Retry Storms and Retry Budgets
+
+<Lead>If each of three layers in a call chain makes up to 3 attempts, one failure at the bottom becomes up to 3 × 3 × 3 = 27 calls to the struggling service. Retry budgets and retrying at only one layer stop the storm.</Lead>
+
+<Viz kind="retrystorm" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Amplification = (attempts per layer) ^ (layers that retry).
+- Retry budget: allow retries only up to, say, 10% of normal requests per client.
+- Retry at one layer only (Google’s SRE book: the layer just above the one that is failing); the others fail fast and pass the error up.
+- Combine with exponential backoff + jitter and circuit breakers.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Keeps a partial failure from becoming a full outage.</Pro>
+  <Con>Some requests that a retry would have saved will fail.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+1. **A cap per request:** at most N attempts, the first included (gRPC treats `maxAttempts` above 5 as 5).
+2. **A budget per client:** retry only while retries are a small share of traffic. The SRE book's 10% ratio keeps extra load near 1.1×; gRPC uses a token bucket per server; Envoy's retry budget caps concurrent retries at a share of active requests (20% unless set).
+3. **Spacing and signals:** backoff with jitter, and honour "not now": `Retry-After`, gRPC's `grpc-retry-pushback-ms`, or an "overloaded, don't retry" error passed up without retrying.
+
+One deadline covers the whole call and travels down the chain: a retry after the user has given up is pure waste.
+
+### Worked example: a gRPC client during an outage
+
+```wire json label="gRPC service config" title="Three attempts at most, inside a token-bucket budget"
+{
+  "methodConfig": [{
+    "name": [{"service": "payments.v1.Payments"}],
+    "timeout": "2s",  # Deadline for the call, all attempts included
+    "retryPolicy": {
+      "maxAttempts": 3,  # The first try plus two retries
+      "initialBackoff": "0.1s",  # Retries after about 0.1 s, then 0.2 s, each ±20%
+      "maxBackoff": "1s",
+      "backoffMultiplier": 2,
+      "retryableStatusCodes": ["UNAVAILABLE"]  # Never INVALID_ARGUMENT or NOT_FOUND
+    }
+  }],
+  "retryThrottling": {"maxTokens": 10, "tokenRatio": 0.1}  # The budget
+}
+```
+
+The bucket starts at 10; retries stop at 5 or below. A failure costs 1 token, a success earns 0.1. When payments fails everything, five failures reach the threshold, and from then on each call is tried once. Without the budget the outage would triple the traffic. The bucket refills only while fewer than about 1 call in 11 fails. Outside gRPC the loop is short; full jitter waits a random time between zero and the exponential ceiling:
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="retry.js"
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Mark only safe failures as retryable: connection refused, 503. Never a 4xx.
+export async function withRetry(fn, { attempts = 3, baseMs = 100, capMs = 2000 } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!err.retryable || attempt >= attempts) throw err;
+      await sleep(Math.random() * Math.min(capMs, baseMs * 2 ** attempt)); // full jitter
+    }
+  }
+}
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="retry.py"
+import asyncio
+import random
+
+class Retryable(Exception):
+    """Raise for failures that are safe to retry: connection refused, 503."""
+
+async def with_retry(fn, attempts=3, base=0.1, cap=2.0):
+    for attempt in range(1, attempts + 1):
+        try:
+            return await fn()
+        except Retryable:
+            if attempt == attempts:
+                raise
+            await asyncio.sleep(random.uniform(0, min(cap, base * 2 ** attempt)))  # full jitter
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="retry.go"
+package retry
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"time"
+)
+
+// ErrRetryable marks failures that are safe to retry: connection refused, 503.
+var ErrRetryable = errors.New("retryable")
+
+func Do(ctx context.Context, attempts int, fn func(context.Context) error) error {
+	const base, ceiling = 100 * time.Millisecond, 2 * time.Second
+	for attempt := 1; ; attempt++ {
+		err := fn(ctx)
+		if err == nil || !errors.Is(err, ErrRetryable) || attempt >= attempts {
+			return err
+		}
+		select { // full jitter, but never sleep past the caller's deadline
+		case <-time.After(rand.N(min(ceiling, base<<attempt))):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+```
+
+</Tab>
+</Tabs>
+
+### Common mistakes
+
+- **Stacked retries you did not write:** SDKs, meshes, load balancers and apps retry too. Add them up along the path.
+- **Retrying non-idempotent writes** without an idempotency key: a timeout does not mean the charge failed.
+- **Retrying errors that will not change** (400, 401, 403, 404, 409), or a 429 or 503 without honouring `Retry-After`.
+- **No jitter, or a per-try timeout as long as the whole deadline.**
+
+<Callout kind="production" title="Retries can keep a service down after the cause is gone">
+
+A short trigger pushes a service past capacity; the trigger goes, the retry traffic stays, and the service never recovers by itself: a metastable failure. Budgets break the loop. An attempt counter on each request (as the SRE book describes) lets the server see its retry load and answer "overloaded, don't retry".
+
+</Callout>
+
+<UseWhen>Every microservice architecture; gRPC and Envoy support retry budgets.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Many big outages were made worse by retries: name this before the interviewer does.
+
+</Callout>
+
+<Related>[Ch. 16: Error Handling and Fault-Tolerant Systems](/backend/error-handling/)</Related>
+
+## Load Shedding and Goodput
+
+<Lead>When requests arrive faster than you can serve them, a queue builds and every request waits, until they all time out and the server does useless work. Rejecting the excess early keeps "goodput" (successful requests) at full capacity.</Lead>
+
+<Viz kind="loadshed" />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Without shedding: latency grows for everyone; responses arrive after the client gave up (wasted work).
+- Shed: reject immediately when the queue is too long or the request is too old (fast 503 with Retry-After).
+- Prioritise: shed low-priority traffic (prefetch, analytics) before checkout.
+- LIFO under overload serves fresh requests whose clients are still waiting.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Stable throughput and latency under overload.</Pro>
+  <Con>Some users get errors, deliberately.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+**Little's law:** requests inside (L) = arrival rate (λ) × time inside (W). When λ exceeds the service rate μ, the queue grows by λ − μ per second and each new request waits queue ÷ μ. CPU is at 100% and nothing looks wrong until the wait passes the client timeout; from then on every response goes to a client that has left. Cheap gates in front of the expensive work prevent that:
+
+1. **Concurrency limit:** at most L in flight; reject the next one at once.
+2. **Queue-time limit:** drop requests that waited past a target. This is CoDel's idea (RFC 8289, for network queues: target 5 ms, interval 100 ms), which Facebook applied to request queues together with LIFO once a queue builds.
+3. **Deadline check:** skip work whose caller deadline (gRPC's `grpc-timeout`) has passed.
+4. **Priorities:** shed prefetch and batch traffic before checkout.
+
+Reject before parsing the body or touching the database: `503` with `Retry-After` for overload, `429` for a client over its quota.
+
+```timeline title="Three requests in the same overload (capacity 1,000 req/s, client timeout 1 s)" unit="ms"
+No shedding (2,000 queued) | 0-2000 idle "waits 2,000 ms in the queue", 2000-2050 cpu "work"
+Bounded queue: admitted | 0-150 idle "waits at most 150 ms", 150-200 cpu "work"
+Bounded queue: rejected | 0-1 err "503 at once"
+mark 1000 "client gives up" {err}
+```
+
+### Worked example: sizing the gate with Little's law
+
+50 workers × 50 ms per request gives μ = 1,000 requests/s. A spike brings 1,200/s. With no gate the queue grows by 200/s; after 5 s the wait reaches the 1 s client timeout and goodput falls to zero. With a 200 ms target, L = 1,000 × 0.2 = 200 in flight: 50 running and at most 150 waiting (150 ms). The extra 200/s get a 503 in microseconds, and goodput stays at 1,000/s. In code the gate is a counter or semaphore checked before routing. Capacity changes with every deploy, so mature systems adapt the limit from latency (Envoy's adaptive concurrency filter, Netflix's concurrency-limits library).
+
+### Common mistakes
+
+- **Shedding after the expensive part:** a 503 after parsing a 2 MB body saves nothing.
+- **Counting queue length when request costs vary:** queue time and concurrency track the real cost better.
+- **Clients that retry a 503 at once:** pair shedding with retry budgets.
+
+<Callout kind="production" title="Never shed the health check">
+
+If health checks queue behind traffic, an overloaded instance fails them and is removed, and its load moves to instances just as busy, which fail in turn. Serve health checks on a path that skips the gate, and make them report "alive", not "fast".
+
+</Callout>
+
+<UseWhen>APIs, gateways, databases (admission control).</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Pair with autoscaling: shedding protects you during the minutes scaling takes.
+
+</Callout>
+
+<Related>[Ch. 16: Error Handling and Fault-Tolerant Systems](/backend/error-handling/) · [Ch. 21: Scaling and Performance, Part One](/backend/scaling-part-1/)</Related>
+
+## Multi-Region Active-Active
+
+<Lead>Running in several regions at once lowers latency and survives a region outage, but writes from different regions can conflict. Designs either route each user to a home region, or replicate and resolve conflicts.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["ue","User in Europe",80,90,"client"],["ua","User in Asia",80,290,"client"],["dns","Geo DNS / anycast",280,190,"lb"],["eu","Region EU (app + DB)",520,90,"svc"],["ap","Region Asia (app + DB)",520,290,"svc"],["rep","Async replication",740,190,"queue"]],"scenarios":[{"name":"Normal","steps":[["ue","dns","api.shop.com",""],["dns","eu","nearest healthy region","Low latency for everyone."],["ua","dns","api.shop.com",""],["dns","ap","nearest",""],["eu","rep","changes","Replication between regions is asynchronous (synchronous would add 100+ ms to every write).","async"],["rep","ap","apply","Conflicting writes are avoided by giving each user a home region, or resolved with last-writer-wins / CRDTs.","async"]]},{"name":"Region outage","steps":[["!","eu","down","EU region fails."],["ue","dns","api.shop.com",""],["dns","ap","failover to Asia","Health checks remove EU from DNS."],["ap","ue","served (higher latency)","Writes not yet replicated from EU may be lost or delayed: that is the RPO trade-off.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Home-region routing: each user’s data is written in one region, read anywhere.
+- Global consensus databases (Spanner, CockroachDB) give strong consistency at a latency cost.
+- Conflict-free data types or last-writer-wins for replicated writes.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Low latency worldwide; survives a region loss.</Pro>
+  <Con>Conflicts, data residency laws, cost, operational complexity.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+Say which design you mean:
+
+1. **Home region per user:** each user's writes go to the region that owns their rows, so there are no conflicts; travellers pay cross-region latency.
+2. **Write anywhere, resolve later:** asynchronous replication plus merging: last writer wins (the default for DynamoDB global tables), CRDTs, or application rules.
+3. **Write anywhere, agree first:** a consensus database (Spanner, CockroachDB) commits once a majority of regions agree: no conflicts, a cross-region round trip per write.
+
+Last writer wins loses data silently:
+
+```sequence title="Last writer wins: two regions update one row 30 ms apart"
+EU: Region EU [db] (eu-west)
+US: Region US [db] (us-east)
+note over EU: 10:00:00.120 plan = pro
+note over US: 10:00:00.150 plan = free
+EU ~> US: plan = pro @ .120
+US ~> EU: plan = free @ .150
+note over US: .150 is newer: keep free
+note over EU: .150 is newer: take free
+note over EU,US: Both converge on free; the upgrade is gone {warn}
+```
+
+If the US clock runs 40 ms fast, the "newer" write was really the older one. **RPO** is the data you may lose (with async replication, whatever had not replicated); **RTO** is the time until users are served again:
+
+```timeline title="Failing over by DNS: where the time goes (example settings)" unit="s"
+Health checks (every 10 s) | 0-30 err "3 failures in a row"
+Resolver caches (TTL 60 s) | 30-90 wait "old answer still served"
+Asia region | 90-150 cpu "takes EU's traffic, cold caches"
+mark 90 "most users moved" {ok}
+```
+
+A global load balancer or anycast moves traffic faster, since no resolver cache has to expire.
+
+### Worked example: write latency and data at risk
+
+Light in fibre covers about 200,000 km/s: at least 1 ms of round trip per 100 km.
+
+- **Consensus** across Virginia, Oregon and Frankfurt, leader in Virginia: each commit waits for Oregon, about 3,500 km away, so at least 35 ms per write. With the leader in Frankfurt the nearest peer is Virginia (6,500 km): at least 65 ms.
+- **Async:** local commits take milliseconds, but if replication lags 800 ms when a region taking 2,000 writes/s dies, about 1,600 acknowledged writes are lost or stuck.
+
+### Common mistakes
+
+- **Global uniqueness under async replication:** two regions can hand out the same username; route such writes to one owner.
+- **Last writer wins on skewed clocks**, and deletes without tombstones that a late update undoes.
+- **Hidden single-region dependencies** (auth, feature flags, a "global" config table), and failover that was never tested.
+
+<Callout kind="production" title="Each region must carry the others' load">
+
+With two regions, each runs at no more than 50% of capacity at peak; with three, about 66%. Check quotas and connection limits in every region before you need them.
+
+</Callout>
+
+<UseWhen>Global consumer apps, payments with regional failover.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+State RPO and RTO explicitly for the region-failure case.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/)</Related>
+
+## Cell-Based Architecture
+
+<Lead>Split the whole system into independent copies called cells, each serving a slice of customers. A bad deploy, overload or poison request can only break one cell, so the blast radius is a fraction of users.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["u","Customers",80,190,"client"],["router","Thin cell router",290,190,"lb"],["map","Customer → cell map",290,40,"db"],["c1","Cell 1 (full stack)",540,70,"svc"],["c2","Cell 2 (full stack)",540,190,"svc"],["c3","Cell 3 (full stack)",540,310,"svc"]],"scenarios":[{"name":"Contain a failure","steps":[["u","router","request (customer 812)",""],["router","map","which cell?","The router is deliberately simple so it rarely fails."],["router","c2","route to cell 2",""],["!","c3","down","A bad deploy breaks cell 3."],["router","c1","other customers unaffected","Only the customers in cell 3 (~1/3, or 1/100 with more cells) see errors. Deploys go cell by cell.","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Each cell has its own app servers, databases and queues, with a fixed maximum size.
+- Grow by adding cells, not by growing cells.
+- Migrate customers between cells for balance.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Small blast radius; predictable scaling; safe deploys.</Pro>
+  <Con>Cross-cell features (global search, analytics) need separate systems; more infrastructure.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+1. **A partition key** (customer, tenant or account ID) on every request.
+2. **A thin router:** look the key up in a cached mapping and forward. No business logic, so it rarely changes or breaks.
+3. **Cells:** complete copies of the stack, each with a load-tested maximum size. When they fill up, add a cell.
+4. **A control plane** creates cells and places or moves customers (copy data, pause writes briefly, flip the mapping). If it is down, the router keeps serving the last mapping.
+
+Releases go to one cell first, then to more cells in growing waves with bake time between. **Shuffle sharding** applies the idea inside a fleet: each customer gets its own random small set of workers, and the number of possible sets grows very fast:
+
+```chart bar scale=log title="Possible shuffle shards: n workers, k per customer"
+8 workers, 2 each: 28
+100 workers, 5 each: 75287520
+2,048 servers, 4 each (Route 53): 730862190080 {accent}
+```
+
+Route 53 gives each domain four of 2,048 virtual name servers (AWS Builders' Library).
+
+### Worked example: blast radius in numbers
+
+- **Cells:** 50,000 customers at 2,500 per cell is 20 cells, so a broken cell reaches 5%. Deploy to 1 cell, then 3, then 16, and a bug caught in the first wave stays inside that 5%.
+- **Shuffle sharding:** 8 workers, 2 per customer, 28 pairs. A poison customer crashes its pair. Another customer shares both workers with probability 1/28 (3.6%, fully down), one with 12/28 (43%, up if it retries on the other), none with 15/28. With 4 fixed pairs, a quarter of all customers would be fully down.
+
+### Common mistakes
+
+- **Shared dependencies:** one global database, identity service or Kafka cluster joins the cells back together.
+- **A smart router:** every feature in it is a way for all cells to fail at once.
+- **Customers bigger than a cell, or too few cells:** two cells mean a 50% blast radius.
+
+<Callout kind="production" title="Configuration bypasses your careful deploy">
+
+Code goes out cell by cell, but a global feature flag or config push reaches every cell in seconds. Roll those out in waves too.
+
+</Callout>
+
+<UseWhen>AWS services, Slack, DoorDash and other large SaaS platforms.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Shuffle sharding is a related trick: give each customer a random small set of servers so two customers rarely share all of them.
+
+</Callout>
+
+<Related>[Ch. 22: Scaling and Performance, Part Two](/backend/scaling-part-2/) · [Ch. 30: DevOps for Backend Engineers](/backend/devops/)</Related>
+
+## Change Data Capture (CDC)
+
+<Lead>CDC streams every insert, update and delete from a database’s log to other systems, so search indexes, caches and warehouses stay in sync without dual writes from the application.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["app","App",80,190,"svc"],["db","Postgres (WAL)",290,190,"db"],["dbz","Debezium connector",500,190,"svc"],["k","Kafka topics",700,190,"queue"],["es","Search index",700,50,"db"],["c","Cache invalidator",700,330,"cache"]],"scenarios":[{"name":"Stream a change","steps":[["app","db","UPDATE products SET price = 499","The app writes only to its database."],["db","dbz","read from write-ahead log","Logical replication slot: reads committed changes in order, with no extra load from queries."],["dbz","k","event {before, after}","Keyed by primary key, so changes to one row stay ordered."],["k","es","update search doc","","async"],["k","c","invalidate product:42","","async"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Log-based CDC (WAL/binlog) captures every committed change with low overhead.
+- Initial snapshot + streaming changes for new consumers.
+- Pairs with the outbox pattern for publishing domain events.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>No dual-write inconsistency; near real-time sync.</Pro>
+  <Con>Exposes internal schema to consumers; schema changes need care.</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+1. With `wal_level = logical`, Postgres's write-ahead log (WAL) carries enough detail to rebuild row changes.
+2. A **publication** lists tables. A **logical replication slot** (`pgoutput`) decodes WAL for one consumer and remembers its confirmed position. Postgres keeps all WAL from the slot's `restart_lsn`, whether the consumer runs or not.
+3. Debezium snapshots existing rows (`op: "r"`), then streams from the slot to one Kafka topic per table, keyed by primary key so a row's changes stay in order.
+4. After a crash it resumes from its last recorded LSN, so some events repeat: delivery is at least once.
+
+```wire json label="Kafka topic shop.public.products · key id=42" title="One change event (the payload part of Debezium's envelope)"
+{
+  "before": null,  # Null for updates unless the table has REPLICA IDENTITY FULL
+  "after": {"id": 42, "name": "Desk lamp", "price": 499},  # The row as committed
+  "source": {
+    "connector": "postgresql", "db": "shop",
+    "schema": "public", "table": "products",
+    "ts_ms": 1797066000101,  # When Postgres committed the change
+    "txId": 7781, "lsn": 24023128  # WAL position: use it to drop duplicates
+  },
+  "op": "u",  # c create, u update, d delete, r snapshot read, t truncate
+  "ts_ms": 1797066000123  # When Debezium processed it
+}
+```
+
+### Worked example: setting up a slot, and watching it
+
+```sql title="Postgres: what Debezium needs, and the query to watch"
+-- postgresql.conf: wal_level = logical   (needs a restart)
+CREATE PUBLICATION dbz_pub FOR TABLE products, orders;
+SELECT slot_name, active, wal_status,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained
+FROM pg_replication_slots;
+```
+
+```text title="The result when the connector has been stopped since Friday (illustrative)" frame="terminal"
+   slot_name   | active | wal_status | retained
+---------------+--------+------------+----------
+ debezium_shop | f      | extended   | 288 GB
+```
+
+At 4 GB of WAL an hour, a connector stopped for a 72-hour weekend pins 288 GB. With 200 GB free, the disk fills on Sunday and the primary shuts down. `max_slot_wal_keep_size = 100GB` turns that into an invalidated slot (`wal_status` becomes `lost`) and a fresh snapshot instead.
+
+### Common mistakes
+
+- **Orphaned slots:** alert on `active = false` and on retained WAL.
+- **Expecting `before` without `REPLICA IDENTITY FULL`:** by default an update carries no old values and a delete only the key.
+- **Unchanged large (TOAST) columns** arrive as `__debezium_unavailable_value`; written blindly, they overwrite real data.
+- **Assuming exactly once:** upsert by key and skip LSNs already applied. And publish an outbox table, not your internal tables.
+
+<Callout kind="production" title="Quiet tables on a busy database still grow WAL">
+
+If the captured tables rarely change but the database is busy, the slot does not advance and WAL piles up. Set Debezium's `heartbeat.interval.ms` with a heartbeat table in the publication.
+
+</Callout>
+
+<UseWhen>Search indexing, cache invalidation, data warehouses, microservice data sharing.</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+CDC solves the "write to DB and Kafka atomically" problem without 2PC.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/) · [Ch. 14: Task Queues and Background Jobs](/backend/task-queues/)</Related>
+
+## Chain Replication
+
+<Lead>Replicas form a chain: writes enter at the head and flow down; the tail acknowledges and serves reads. Every acknowledged write is on all replicas, giving strong consistency with simple logic.</Lead>
+
+<Viz kind="flow" spec={{"nodes":[["c","Client",80,190,"client"],["h","Head",300,190,"db"],["m","Middle",500,190,"db"],["t","Tail",700,190,"db"],["cfg","Config master (Raft)",500,40,"lb"]],"scenarios":[{"name":"Write and read","steps":[["c","h","write x = 5",""],["h","m","forward",""],["m","t","forward",""],["t","c","ack","Once the tail has it, every replica has it.","ok"],["c","t","read x","Reads from the tail always see acknowledged writes."],["t","c","5","","ok"]]},{"name":"Middle fails","steps":[["!","m","down",""],["cfg","h","new chain: head → tail","A separate consensus service manages membership."],["h","t","resend writes not yet at tail","","ok"]]}]}} />
+
+<Columns>
+<div>
+
+#### How it works
+
+- Head orders writes; tail serves reads; failures are handled by relinking the chain.
+- CRAQ lets any replica serve clean reads to spread read load.
+
+</div>
+<div>
+
+#### Trade-offs
+
+<ProsCons>
+  <Pro>Strong consistency, high write throughput, simple recovery.</Pro>
+  <Con>Write latency grows with chain length; tail is a read hotspot (fixed by CRAQ).</Con>
+</ProsCons>
+
+</div>
+</Columns>
+
+### How it really works
+
+In the original design (van Renesse and Schneider, OSDI 2004) the head computes each update once and forwards the state change down the chain. Each server applies it and keeps a list of updates sent but not yet confirmed by the tail; the tail replies to the client, and acknowledgements flow back upstream. Queries go only to the tail. Membership belongs to a separate master (Paxos-replicated in the paper):
+
+| Fails | Master's fix | Lost |
+| --- | --- | --- |
+| Head | Its successor becomes head | Unacknowledged updates; clients retry |
+| Middle | Links predecessor to successor; predecessor resends its sent list | Nothing |
+| Tail | Its predecessor becomes tail | Nothing |
+
+**CRAQ** (Terrace and Freedman, 2009) keeps **dirty** and **clean** versions on every replica, so clean reads are served anywhere; for a dirty object the replica asks the tail only for the last committed version:
+
+```sequence title="CRAQ: a read at a middle replica while a write is in flight"
+C: Client [client]
+M: Middle replica [db]
+T: Tail [db]
+note over M: x: v7 = 5 clean, v8 = 6 dirty {warn}
+C -> M: read x
+M -> T: version query: x?
+T --> M: last committed is v7
+M --> C: x = 5 (v7) {ok}
+... the tail commits v8; the ack flows upstream ...
+note over M: v8 clean, v7 deleted
+C -> M: read x
+M --> C: x = 6, answered locally {ok}
+```
+
+### Worked example: latency, bandwidth and failures tolerated
+
+At 0.25 ms per hop, a chain of 3 writes in 4 hops (1.0 ms) and a chain of 5 in 6 hops (1.5 ms); primary-backup takes 4 hops at either size. With 100 MB/s of writes and 5 replicas, a primary sends 400 MB/s, while in a chain each server sends 100 MB/s. A chain of n survives n − 1 failures, because the master decides membership; a majority quorum of 5 survives 2.
+
+### Common mistakes
+
+- **Replicas electing themselves:** after a partition you get two heads.
+- **Reading a middle replica without CRAQ versions:** a reader can see a new value, then a later reader the old one.
+- **Non-idempotent client retries** after a head failure.
+
+<Callout kind="production" title="A slow server hurts more than a dead one">
+
+Every write passes every replica, so one slow disk slows the whole chain, and the master reacts only to failures it detects. Watch per-hop latency, and remove replicas that are alive but slow.
+
+</Callout>
+
+<UseWhen>Storage systems that need strong consistency with simple recovery (e.g. Hibari, and CRAQ-based designs).</UseWhen>
+
+<Callout kind="interview" title="Interview tip">
+
+Compare with quorum replication: chain = all replicas in sequence; quorum = majority in parallel.
+
+</Callout>
+
+<Related>[Ch. 12: Databases with Postgres](/backend/databases-postgres/)</Related>
+
+## Check Your Understanding
+
+<MCQ q="Four services sit above a failing database, one calling the next, and each makes up to 3 attempts per call. How many database calls can one user request cause?" options={["12", "27", "64", "81"]} answer={3}>
+
+Each retrying layer multiplies the attempts below it: 3 × 3 × 3 × 3 = 81. Retry at one layer, inside a budget.
+
+</MCQ>
+
+<MCQ q="Spanner’s TrueTime uncertainty ε is 5 ms. Roughly how long does a read-write commit wait before its writes become visible?" options={["No wait: Paxos already orders the writes", "About 5 ms, one ε", "At least about 10 ms (2ε), overlapped with the Paxos round", "About 500 ms, the maximum clock offset"]} answer={2}>
+
+s is `TT.now().latest`, about ε ahead of true time, and the wait lasts until `TT.now().earliest` passes s, another ε later. 500 ms is CockroachDB's default maximum clock offset, a different mechanism.
+
+</MCQ>
+
+<MCQ q="A Debezium connector for Postgres stopped on Friday evening and nobody noticed. What is the main risk by Monday?" options={["Kafka deletes the topic", "The replication slot keeps all WAL since Friday, and the primary’s disk can fill up", "Postgres drops the slot automatically after an hour", "Changes made over the weekend are lost when the connector restarts"]} answer={1}>
+
+A slot keeps WAL until its consumer confirms it. Nothing is lost, and nothing is freed: unless `max_slot_wal_keep_size` is set, WAL grows until the disk is full.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Why does an event store append carry an expected version, and what does the losing writer do?">
+
+Two handlers can load the same version and both approve their command. The expected version makes the append conditional on the stream not having moved. The loser reloads (now with the winner's events), checks again, and appends or rejects.
+
+</Question>
+
+<Question q="Why does Spanner choose s = TT.now().latest and then wait until TT.after(s)? What happens if ε doubles?">
+
+`latest` is at or after true time, and waiting until `earliest` passes s puts s in the past everywhere before anyone sees the write, so any later transaction gets a larger timestamp. The wait is about 2ε, so it doubles too.
+
+</Question>
+
+<Question q="A gRPC client uses retryThrottling with maxTokens 10 and tokenRatio 0.1. The backend fails every call. When do retries stop, and when do they return?">
+
+After five failures the bucket is at the threshold of 5 and retries stop. Each success earns 0.1, so they return only once failures drop below about 1 per 10 successes.
+
+</Question>
+
+<Question q="A service handles 1,000 requests per second and you want at most 200 ms inside it. What limit does Little’s law give, and why reject the rest?">
+
+L = 1,000 × 0.2 = 200 in flight. Queueing the excess makes every wait longer, until waits pass the client timeout and the server works for nobody. A fast 503 keeps goodput at capacity.
+
+</Question>
+
+<Question q="With 8 workers and 2 per customer, how many customers share both workers with a poison customer under shuffle sharding, and under 4 fixed pairs?">
+
+Shuffle sharding: 1 pair in 28, about 3.6% of customers if they are spread evenly. Fixed pairs: everyone in that pair, a quarter of all customers.
+
+</Question>
+
+<Question q="In chain replication, why do reads go to the tail, and what does CRAQ change?">
+
+The tail holds only updates every replica has, so its reads never go backwards. CRAQ serves clean versions from any replica and, for dirty ones, asks the tail only for the committed version number.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Event sourcing: append with an expected version; snapshots are a disposable cache; projections need a log ordered by commit.
+- Spanner waits until `TT.after(s)`: about 2ε per write, overlapped with Paxos. HLC databases restart some reads instead.
+- Retries multiply as attempts ^ layers: retry at one layer, inside a budget, with full jitter and one deadline.
+- Little's law sizes the gate (L = λ × W). Reject early and cheaply; never shed the health check.
+- Multi-region: name the design and give RPO and RTO in numbers. Fibre costs at least 1 ms of round trip per 100 km.
+- Cells cap the blast radius at one cell; shuffle sharding makes full overlap rare. Keep the router dumb.
+- CDC is a slot, a publication and at-least-once delivery: watch retained WAL. Chain replication writes at the head, reads at the tail, and keeps membership outside.
+
+</KeyPoints>
+
+## Further Reading
+
+<Reading>
+
+- [Martin Fowler: Event Sourcing](https://martinfowler.com/eaaDev/EventSourcing.html): the pattern, replay and temporal queries.
+- [Spanner: Google's Globally-Distributed Database](https://www.usenix.org/conference/osdi12/technical-sessions/presentation/corbett) (OSDI 2012): TrueTime, commit wait and the measurements quoted above.
+- [Google SRE book: Handling Overload](https://sre.google/sre-book/handling-overload/): retry budgets and "overloaded, don't retry".
+- [AWS Builders' Library: Timeouts, retries and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/): retrying at one point in the stack.
+- [AWS Builders' Library: Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/): goodput versus throughput.
+- [AWS: Reducing the Scope of Impact with Cell-Based Architecture](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/reducing-scope-of-impact-with-cell-based-architecture.html): routers, sizing and migration.
+- [Debezium PostgreSQL connector](https://debezium.io/documentation/reference/stable/connectors/postgresql.html): slots, snapshots, the event format and WAL growth.
+- [Chain Replication for Supporting High Throughput and Availability](https://www.usenix.org/legacy/event/osdi04/tech/full_papers/renesse/renesse.pdf) (OSDI 2004): the original protocol.
+
+</Reading>

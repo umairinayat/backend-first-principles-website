@@ -1,0 +1,582 @@
+---
+title: "Online Multiplayer Game Backend"
+kind: case
+number: 60
+level: hard
+module: cases-hard
+summary: "Match players by skill and region, run fast-paced matches on authoritative servers at a fixed tick rate, and hide latency with client prediction, reconciliation, interpolation and lag compensation."
+---
+
+A multiplayer game backend is two systems with opposite personalities. The **control plane** (login, matchmaking, store, profiles) is an ordinary web backend: HTTPS, databases, a few thousand requests a second. The **data plane** is a fleet of game servers, each running one match entirely in memory, exchanging small UDP packets with ten players sixty times a second, where 50 ms is a long time. Most of the interview is about the data plane: who decides what really happened, and how the game still feels instant when every packet takes 40 ms to arrive.
+
+<Outcomes>
+
+- Size the fleet, bandwidth and latency budget from the number of concurrent players.
+- Explain why the server is authoritative and how a fixed tick rate drives the whole simulation.
+- Implement client-side prediction and server reconciliation with input sequence numbers.
+- Explain entity interpolation and lag compensation, and the trade-off each one makes.
+- Design matchmaking that widens its skill range over time, and a warm fleet that survives a launch-day spike.
+
+</Outcomes>
+
+## 1. Requirements
+
+<Columns>
+<div>
+
+#### Functional
+
+- Matchmaking by skill, region and mode, for solo players and parties.
+- Real-time matches: 10 players, a fast-paced shooter.
+- Results update ratings, progression and inventory.
+- Leaderboards and match history.
+
+</div>
+<div>
+
+#### Non-functional
+
+- Own movement feels instant; round trip to the server well under 100 ms.
+- Fair: the server decides what happened; a modified client cannot cheat its way through.
+- Matches start within about a minute at most hours.
+- Spiky load at launches, events and evenings.
+
+</div>
+</Columns>
+
+Out of scope: the store and payments, voice chat (usually a separate service), replays and spectating, and the game client itself.
+
+## 2. Estimates
+
+Start from **2 million concurrent players at peak**, in matches of **10 players** lasting about **20 minutes**. Every number below is an assumption to check, not a measurement.
+
+```text title="Back of the envelope (assumptions)"
+Matches      2 M players ÷ 10 per match                = 200,000 matches running at once
+Match starts 200,000 ÷ 1,200 s                         ≈ 170 /s, so ~1,700 players leave the queue each second
+Tick budget  60 ticks a second                         = 16.7 ms to read inputs, simulate and send snapshots
+Servers      ~0.5 vCPU per match                       → 100,000 vCPUs ≈ 3,100 hosts of 32 vCPUs
+Down         30 snapshots/s × ~600 bytes (delta)       ≈ 18 KB/s per player
+             2 M × 18 KB/s                             ≈ 36 GB/s ≈ 290 Gbit/s of egress at peak
+Up           60 input packets/s × ~70 bytes            ≈ 4 KB/s per player
+Results      170 matches/s × 10 players                ≈ 1,700 database rows/s
+Physics      light in fibre ≈ 200 km per ms            → a 100 ms round trip allows ≤ 10,000 km each way
+```
+
+What the numbers say:
+
+1. **The match never touches a database.** Its state lives in one process's memory for 20 minutes; only the result is written. 1,700 rows and 1,700 matched players a second are ordinary loads for the control plane.
+2. **The fleet is the cost.** Thousands of hosts and hundreds of gigabits of egress: snapshot size and tick rate are money.
+3. **Latency is set by geography.** Real paths are longer and slower than straight fibre, so players must play on servers in their own region. No hardware fixes the speed of light.
+
+## 3. API
+
+Two protocols, for two very different jobs. The control plane is HTTPS. Joining the queue creates a **ticket**:
+
+```wire http label="POST https://api.game.example/v1/matchmaking/tickets" dir="client → server" title="Joining the matchmaking queue"
+POST /v1/matchmaking/tickets HTTP/1.1  # A ticket is a request to be matched
+Host: api.game.example  # Control plane, not the game server
+Authorization: Bearer eyJhbGciOiJFUzI1NiJ9…  # Who is playing: rating and bans come from here
+Content-Type: application/json  # How to read the body
+Content-Length: 77  # ^
+  # Empty line: headers end
+{"mode":"ranked-5v5","partyId":null,"pingsMs":{"eu-west":28,"me-central":71}}  # Measured pings pick the region
+```
+
+The server answers `202 Accepted` with the ticket's URL. The client then waits on that URL (long polling or a WebSocket) until the matchmaker has placed it:
+
+```wire http label="GET /v1/matchmaking/tickets/t_8f2c41" dir="server → client" title="Matched: where to connect, and a token to get in"
+HTTP/1.1 200 OK  # The ticket has a result
+Content-Type: application/json  # How to read the body
+Content-Length: 130  # ^
+  # Empty line: headers end
+{"ticketId":"t_8f2c41","status":"matched",  # Placed in a match
+ "server":"203.0.113.24:7777",  # The game server: UDP from now on
+ "connectToken":"ct.v1.Qm9X4kZp2LrT8wYe","expiresIn":30}  # Signed, short-lived; exactly 130 bytes
+```
+
+The connect token is signed by the matchmaker and names the match, the player and an expiry. The game server checks it on the first packet, so it never needs to call the control plane, and random packets from strangers are dropped cheaply.
+
+| Method and path | Purpose | Success | Common errors |
+| --- | --- | --- | --- |
+| `POST /v1/matchmaking/tickets` | Join the queue (mode, party, pings) | `202` | `400` bad mode, `403` banned, `409` already queued |
+| `GET /v1/matchmaking/tickets/{id}` | Wait for the assignment | `200` | `404` expired or cancelled |
+| `DELETE /v1/matchmaking/tickets/{id}` | Leave the queue | `204` | `409` already matched |
+| `GET /v1/players/{id}/matches?cursor=` | Match history | `200` | `404` |
+| UDP to `server:port` | Inputs up, snapshots down, about 60 packets/s each way | n/a | Bad or expired token: packet dropped |
+
+### The game protocol
+
+The data plane is UDP, because a lost packet should simply be replaced by the next one. TCP would hold back every later packet until the lost one was retransmitted (head-of-line blocking), delivering state that is already out of date. Reliability is built where it is needed, with sequence numbers and acknowledgement bits in every packet:
+
+```packet title="An input packet: a 16-byte header, then 8 bytes per input"
+0-31: Connection ID (from the connect token)
+32-47: Packet sequence
+48-63: Ack: newest snapshot received
+64-95: Ack bits: the 32 snapshots before it
+96-111: First input sequence {accent}
+112-119: Input count
+120-127: Flags
+128-143: Buttons (bitmask) {accent}
+144-151: Move X
+152-159: Move Y
+160-175: View yaw
+176-191: View pitch
+```
+
+Each packet repeats the last few inputs (three here: 16 + 3 × 8 = 40 bytes, about 70 with UDP and IP headers). If one packet is lost, the next one still carries its inputs, and the server ignores any input sequence number it has already applied. In the other direction, the ack fields tell the server which snapshots arrived, so it can **delta-compress** each new snapshot against the newest one the client is known to have.
+
+## 4. Data model
+
+The live match is a data structure in the game server's memory, not rows. The database holds what outlives the match:
+
+```sql title="schema.sql"
+CREATE TABLE players (
+  player_id   bigint PRIMARY KEY,
+  name        text   NOT NULL UNIQUE,
+  home_region text   NOT NULL,
+  banned_until timestamptz                       -- checked when a ticket is created
+);
+
+-- One rating per mode. Glicko-style: a rating plus how sure we are of it.
+CREATE TABLE ratings (
+  player_id bigint NOT NULL REFERENCES players,
+  mode      text   NOT NULL,
+  rating    real   NOT NULL DEFAULT 1500,
+  deviation real   NOT NULL DEFAULT 350,         -- high for new players: their matches move it more
+  PRIMARY KEY (player_id, mode)
+);
+
+-- Written once, when the match ends.
+CREATE TABLE match_players (
+  match_id      uuid     NOT NULL,
+  player_id     bigint   NOT NULL REFERENCES players,
+  ended_at      timestamptz NOT NULL,
+  team          smallint NOT NULL,
+  score         int      NOT NULL,
+  rating_change real     NOT NULL,
+  PRIMARY KEY (match_id, player_id)              -- a retried result write cannot double-count
+);
+CREATE INDEX match_players_history ON match_players (player_id, ended_at DESC);
+```
+
+The primary key on `(match_id, player_id)` makes result writes idempotent: a retry after a timeout conflicts instead of granting rewards twice. The matchmaking pool changes every second and is easy to rebuild, so it lives in memory; a common layout is one sorted set per region and mode, scored by rating:
+
+```text title="Matchmaking pool in Redis (one sorted set per region and mode)"
+ZADD  mm:eu-west:ranked-5v5 1450 t_8f2c41              # score = rating, member = ticket
+HSET  ticket:t_8f2c41 player 42 party - since 1797068467 ping 28
+ZRANGEBYSCORE mm:eu-west:ranked-5v5 1300 1600 LIMIT 0 50   # candidates inside the window
+```
+
+## 5. Architecture
+
+```arch title="Control plane over HTTPS, data plane over UDP"
+direction down
+p: Players [user] (game client)
+api: Platform API × N [server] (login, profiles)
+gs: Game servers × N [server] (authoritative, UDP)
+mm: Matchmaker [service] (one per region)
+alloc: Fleet allocator [container] (warm servers)
+ev: Match events [stream]
+db: Profiles + results [db]
+ac: Anti-cheat analysis [worker]
+p -> api: HTTPS
+p <-> gs: UDP, 60/s {main}
+api -> mm: ticket
+mm -> alloc: allocate
+gs -> alloc: Ready
+gs ~> ev: results
+ev ~> db
+ev ~> ac
+api -> db
+```
+
+The control plane can go down without stopping a single running match: game servers need nothing from it once players are connected. Results flow out through an event stream, so a slow database delays rewards but never stalls a tick. Game servers are pre-started and kept warm, because booting one when a match is formed would add seconds to every queue.
+
+Press Play to watch a player find a match and play:
+
+<Viz kind="flow" spec={{"nodes":[["p","Players",80,190,"client"],["mm","Matchmaker",280,60,"svc"],["al","Fleet allocator",500,60,"lb"],["gs","Game server (authoritative)",500,230,"svc"],["db","Profiles / results",720,230,"db"]],"scenarios":[{"name":"Find and play","steps":[["p","mm","join queue (skill 1450, region Middle East)","Widen the skill range over time so waits stay short."],["mm","al","need a server for 10 players",""],["al","gs","allocate warm server","Pre-started servers (e.g. Agones on Kubernetes) avoid boot delay."],["al","p","IP:port + token","","ok"],["p","gs","inputs over UDP (60/s)","Clients predict their own movement locally so it feels instant."],["gs","p","state snapshots","The server simulates the world; it rewinds time to check hits fairly (lag compensation), and clients reconcile with server truth.","ok"],["gs","db","match results","Only results and rewards are persisted.","async"]]}]}} />
+
+### One input, step by step
+
+```sequence title="An input is shown at once and confirmed a round trip later"
+C: Client [user] (player 7)
+S: Game server [server] (60 Hz)
+note over C: Read input #101, apply it,
+    draw the result immediately
+bracket 1 RTT + up to 1 tick
+C ~> S: inputs #99, #100, #101
+note over S: Tick 6,013: apply #101,
+    step physics, check hits
+S ~> C: snapshot, tick 6,013 {ok}
+    ack: #101
+    you:   x=12.4 y=3.0
+    enemy: x=30.1 y=8.2
+endbracket
+note over C: Drop inputs up to #101,
+    reset to the server's state,
+    replay #102 to #106
+```
+
+The player never waits for that round trip. By the time snapshot 6,013 arrives, the client has already applied five more inputs. Reconciliation checks whether the prediction was right and quietly corrects it if not.
+
+## 6. The tick
+
+The server runs a **fixed-timestep loop**: every 16.7 ms (at 60 Hz) it applies all inputs that arrived since the last tick, steps physics, resolves hits, and sends each client a snapshot. A fixed step makes the simulation deterministic and identical on client and server, which prediction depends on. If a tick overruns its budget, the server falls behind real time, so tick cost is watched like latency.
+
+```timeline title="One input's round trip: 40 ms each way, 60 Hz server" unit="ms"
+Client (own player) | 0-2 cpu "predicted", 92-94 cpu "reconcile"
+Input #101 | 2-42 send "40 ms up", 42-50 idle "waits"
+Server ticks | 0-2 cpu, 16.7-18.7 cpu, 33.3-35.3 cpu, 50-52 cpu "#101", 66.7-68.7 cpu, 83.3-85.3 cpu
+Snapshot | 52-92 recv "40 ms down"
+mark 50 "tick 6,013" {accent}
+```
+
+Tick rate is a knob with a price. Doubling it roughly doubles server CPU per match and the snapshot traffic, and halves the worst-case wait for the next tick (16.7 ms at 60 Hz, 7.8 ms at 128 Hz). Riot Games has written about running VALORANT's servers at 128 ticks a second; many games use 20 to 64. A common split is to simulate at the tick rate but send snapshots at half of it, as the estimates assume.
+
+## 7. Client prediction and server reconciliation
+
+If the client waited for the server before moving, every keypress would lag by a full round trip plus a tick, about 90 ms in the timeline above. Instead:
+
+1. The client **numbers each input**, applies it locally at once (prediction), sends it, and keeps it in a pending list.
+2. The server applies inputs in order and says, in every snapshot, which input it processed last (`ack`).
+3. On each snapshot, the client **drops** acknowledged inputs, **resets** to the server's state, and **replays** the inputs still pending.
+
+If the prediction was right, the replay lands exactly where the client already was and nothing visible happens. If the server knew something the client did not (an explosion, a closed door, a collision with another player), the replay produces the corrected position.
+
+<Tabs>
+<Tab label="Node.js">
+
+```js title="netcode.js"
+// The same rule runs on the client (to predict) and on the server (to decide).
+// Real games move position, velocity, ammo…; one coordinate keeps the idea visible.
+export const applyInput = (x, input) => x + input.dx;
+
+export class PredictedPlayer {                    // runs on the client
+  x = 0; pending = []; nextSeq = 1;
+
+  input(dx) {                                     // every client frame
+    const input = { seq: this.nextSeq++, dx };
+    this.x = applyInput(this.x, input);           // show it now, no waiting
+    this.pending.push(input);                     // keep it until the server confirms
+    return input;                                 // send it (with the last few, for loss)
+  }
+
+  reconcile({ ack, x }) {                         // every snapshot
+    this.pending = this.pending.filter((i) => i.seq > ack);  // the server has seen these
+    let s = x;                                    // start from server truth…
+    for (const i of this.pending) s = applyInput(s, i);      // …and replay the rest
+    this.x = s;
+  }
+}
+
+export class ServerPlayer {                       // runs on the server, once per tick
+  x = 0; ack = 0;
+
+  tick(inputs, knockback = 0) {
+    for (const i of [...inputs].sort((a, b) => a.seq - b.seq)) {
+      if (i.seq <= this.ack) continue;            // duplicate from a redundant send
+      this.x = applyInput(this.x, i);
+      this.ack = i.seq;
+    }
+    this.x -= knockback;                          // something only the server knows about
+    return { ack: this.ack, x: this.x };          // the snapshot
+  }
+}
+
+const client = new PredictedPlayer(), server = new ServerPlayer();
+const list = (p) => p.map((i) => i.seq).join(',') || 'none';
+const sent = [1, 2, 3, 4, 5].map(() => client.input(+1));
+console.log(`predicted x=${client.x}, pending ${list(client.pending)}`);
+// predicted x=5, pending 1,2,3,4,5
+
+let snap = server.tick(sent.slice(0, 3), 2);      // inputs 1–3 arrive; an explosion pushes us back 2
+client.reconcile(snap);
+console.log(`snapshot ack=${snap.ack} x=${snap.x} → x=${client.x}, pending ${list(client.pending)}`);
+// snapshot ack=3 x=1 → x=3, pending 4,5
+
+snap = server.tick(sent.slice(2));                // 3 again (redundant), then 4 and 5
+client.reconcile(snap);
+console.log(`snapshot ack=${snap.ack} x=${snap.x} → x=${client.x}, pending ${list(client.pending)}`);
+// snapshot ack=5 x=3 → x=3, pending none
+```
+
+</Tab>
+<Tab label="Python">
+
+```python title="netcode.py"
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Input:
+    seq: int
+    dx: int
+
+def apply_input(x: int, inp: Input) -> int:
+    """The same rule runs on the client (to predict) and the server (to decide)."""
+    return x + inp.dx
+
+class PredictedPlayer:                       # runs on the client
+    def __init__(self):
+        self.x, self.pending, self.next_seq = 0, [], 1
+
+    def input(self, dx: int) -> Input:       # every client frame
+        inp = Input(self.next_seq, dx)
+        self.next_seq += 1
+        self.x = apply_input(self.x, inp)    # show it now, no waiting
+        self.pending.append(inp)             # keep it until the server confirms
+        return inp                           # send it (with the last few, for loss)
+
+    def reconcile(self, ack: int, server_x: int) -> None:   # every snapshot
+        self.pending = [i for i in self.pending if i.seq > ack]
+        x = server_x                         # start from server truth...
+        for i in self.pending:
+            x = apply_input(x, i)            # ...and replay what it has not seen
+        self.x = x
+
+class ServerPlayer:                          # runs on the server, once per tick
+    def __init__(self):
+        self.x, self.ack = 0, 0
+
+    def tick(self, inputs, knockback=0):
+        for i in sorted(inputs, key=lambda i: i.seq):
+            if i.seq <= self.ack:
+                continue                     # duplicate from a redundant send
+            self.x, self.ack = apply_input(self.x, i), i.seq
+        self.x -= knockback                  # something only the server knows about
+        return self.ack, self.x              # the snapshot
+
+client, server = PredictedPlayer(), ServerPlayer()
+pending = lambda: ",".join(str(i.seq) for i in client.pending) or "none"
+sent = [client.input(+1) for _ in range(5)]
+print(f"predicted x={client.x}, pending {pending()}")
+# predicted x=5, pending 1,2,3,4,5
+
+ack, x = server.tick(sent[:3], knockback=2)  # inputs 1-3 arrive; an explosion pushes us back 2
+client.reconcile(ack, x)
+print(f"snapshot ack={ack} x={x} → x={client.x}, pending {pending()}")
+# snapshot ack=3 x=1 → x=3, pending 4,5
+
+ack, x = server.tick(sent[2:])               # 3 again (redundant), then 4 and 5
+client.reconcile(ack, x)
+print(f"snapshot ack={ack} x={x} → x={client.x}, pending {pending()}")
+# snapshot ack=5 x=3 → x=3, pending none
+```
+
+</Tab>
+<Tab label="Go">
+
+```go title="netcode.go"
+package netcode
+
+import "sort"
+
+type Input struct {
+	Seq int
+	Dx  int
+}
+
+// ApplyInput is the same rule on the client (to predict) and the server (to decide).
+func ApplyInput(x int, in Input) int { return x + in.Dx }
+
+// PredictedPlayer runs on the client.
+type PredictedPlayer struct {
+	X       int
+	Pending []Input
+	lastSeq int
+}
+
+func (p *PredictedPlayer) Input(dx int) Input {
+	p.lastSeq++
+	in := Input{Seq: p.lastSeq, Dx: dx}
+	p.X = ApplyInput(p.X, in)          // show it now, no waiting
+	p.Pending = append(p.Pending, in) // keep it until the server confirms
+	return in                         // send it (with the last few, for loss)
+}
+
+func (p *PredictedPlayer) Reconcile(ack, serverX int) {
+	kept := p.Pending[:0]
+	for _, in := range p.Pending {
+		if in.Seq > ack { // the server has not seen this one yet
+			kept = append(kept, in)
+		}
+	}
+	p.Pending = kept
+	x := serverX // start from server truth...
+	for _, in := range p.Pending {
+		x = ApplyInput(x, in) // ...and replay what it has not seen
+	}
+	p.X = x
+}
+
+// ServerPlayer runs on the server, once per tick.
+type ServerPlayer struct {
+	X, Ack int
+}
+
+func (s *ServerPlayer) Tick(inputs []Input, knockback int) (ack, x int) {
+	sorted := append([]Input(nil), inputs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Seq < sorted[j].Seq })
+	for _, in := range sorted {
+		if in.Seq <= s.Ack {
+			continue // duplicate from a redundant send
+		}
+		s.X, s.Ack = ApplyInput(s.X, in), in.Seq
+	}
+	s.X -= knockback // something only the server knows about
+	return s.Ack, s.X
+}
+
+// Same run as the other tabs:
+//   5 × c.Input(+1)                          → c.X == 5, pending 1..5
+//   s.Tick(sent[:3], 2), then c.Reconcile    → ack 3, x 1 → c.X == 3, pending 4,5
+//   s.Tick(sent[2:], 0), then c.Reconcile    → ack 5, x 3 → c.X == 3, pending none
+```
+
+</Tab>
+</Tabs>
+
+The first snapshot is the interesting one. The client had predicted `x=5`, but the server applied a knockback after input 3, so its state was `x=1`. Replaying inputs 4 and 5 on top of that gives 3, and the next snapshot confirms it. In a real game the client would not snap the drawn character from 5 to 3; it moves the rendered position towards the corrected one over a few frames so the fix is hard to notice.
+
+### Everyone else: interpolation
+
+Prediction only works for your own character, because only you know your inputs. Other players are drawn from snapshots, and snapshots arrive in bursts with gaps. The fix is to draw other players slightly **in the past**: keep a buffer of recent snapshots and render remote entities at `now − 100 ms`, interpolating between the two snapshots around that time. With snapshots every 33 ms, a 100 ms buffer survives one or two lost packets without visible stutter. Valve's Source engine documents exactly this default, 100 ms. The cost is that what you see of others is always a little old, which is the problem lag compensation solves.
+
+### Lag compensation
+
+You aim at where an enemy **was** on your screen, about 100 ms of interpolation plus half a round trip ago. If the server tested your shot against the enemy's current position, you would have to lead every target by your own latency. So the server keeps about a second of history of every player's hitbox (60 entries at 60 Hz, a few kilobytes per match), and when a shot arrives it:
+
+1. works out the time the shooter was seeing, from the tick and interpolation fraction the client sends with the shot;
+2. rewinds the other players' hitboxes to that moment and tests the shot;
+3. puts everything back and carries on.
+
+The trade-off is fairness between shooter and target: the target can be hit after already reaching cover on their own screen ("shot around the corner"). Servers cap how far they will rewind (the limit is a design choice), so very high-latency players must lead their shots instead of dragging everyone else into the past.
+
+## 8. Matchmaking
+
+Good matches need similar skill, low ping and balanced teams; good queues need short waits. These pull against each other, so the matchmaker relaxes its constraints over time. A ticket's acceptable rating gap grows with how long it has waited:
+
+```text title="Window = min(50 + 10 × seconds waited, 400), for a 1450-rated player"
+waited  0 s   ±50    accepts 1400–1500
+waited 10 s   ±150   accepts 1300–1600
+waited 30 s   ±350   accepts 1100–1800
+waited 40 s+  ±400   cap: never wider
+```
+
+Two tickets can share a match only if each is inside the other's window, so a patient player is not forced against someone far outside their range. Once a second per region and mode, the matchmaker takes tickets oldest first, range-queries candidates inside the window, keeps only regions where every player has an acceptable ping, builds teams with similar total rating (parties stay together), and asks the allocator for a server. New accounts, with a high rating `deviation`, can start with a wider window since their rating is a guess anyway.
+
+## 9. The fleet
+
+Game servers are processes with a lifecycle, and a matchmaker can only hand out servers that are already **Ready**:
+
+```state title="A dedicated game server's life"
+direction down
+boot: Starting
+ready: Ready (warm, waiting) {ok}
+alloc: Allocated {accent}
+play: In match
+drain: Draining (send results, exit)
+boot -> ready: healthy
+ready -> alloc: claimed
+alloc -> play: players join
+alloc -> drain: no one joins
+play -> drain: match ends
+```
+
+The open-source Agones project implements this pattern on Kubernetes: fleets of game server pods report `Ready`, an allocation request flips one to `Allocated` so the autoscaler will not remove it, and the server shuts itself down after the match. Whatever the platform, the important decisions are:
+
+- **Warm buffer.** Keep a share of servers Ready in each region, sized from the match start rate, and grow it before evenings and launches.
+- **Never move a running match.** Scale-down only removes Ready servers; hosts drain by waiting for their matches to end.
+- **Pack matches per host**, but spread them so one host failure ends only a few matches.
+
+## 10. What breaks, and what happens then
+
+| Failure | Effect | Mitigation |
+| --- | --- | --- |
+| A game server or its host crashes | Its matches end | Void them with no rating loss; requeue players with priority; the warm buffer replaces capacity |
+| 5% packet loss on a player's link | Missed inputs and snapshots | Redundant inputs in every packet; deltas against the last acknowledged snapshot; interpolation buffer hides gaps |
+| A player's connection stalls for a second | They freeze, then jump | Server repeats their last input for a few ticks, then holds them still; clients extrapolate briefly, then stop |
+| Launch-day spike | Queues explode, not enough Ready servers | Warm buffer, autoscale on queue depth, show queue position and ETA, admission control at login |
+| Matchmaker or platform API down | No new matches | Running matches continue: the data plane does not depend on the control plane |
+| DDoS on a game server's address | One match unplayable | Relay or proxy networks that hide server addresses; drop packets without a valid token early |
+| Wallhack or aimbot | Unfair matches | Server authority, no hidden state sent to clients, statistical detection offline |
+
+### Never trust the client
+
+The server is authoritative: clients send **inputs**, never positions or "I hit player 4". The server checks that movement speed, fire rate and line of sight are possible. It also avoids sending what a player should not know: Riot Games has written about VALORANT withholding the positions of enemies a player cannot possibly see, which makes a wallhack show nothing useful. Telemetry from the event stream feeds offline detection of inhuman aim or reaction times.
+
+<Callout kind="interview" title="What a strong answer sounds like">
+
+Separate the planes first: "Matchmaking and profiles are a normal HTTPS backend; each match is one authoritative process holding state in memory, talking UDP at a fixed tick rate, and only results reach the database." Then explain the netcode in order: prediction for your own movement, reconciliation with input sequence numbers, interpolation for everyone else, lag compensation for shots, each with its trade-off. Interviewers listen for UDP over TCP with a reason, for regional fleets justified by latency, for a warm pool of servers, and for "never trust the client".
+
+</Callout>
+
+## Check yourself
+
+<MCQ q="After inputs #1 to #5 the client has predicted x=5. A snapshot arrives with ack=#3 and x=1. What should the client do?" options={["Snap to x=1 and discard inputs #4 and #5", "Ignore the snapshot, because the prediction is newer", "Set x=1, drop inputs up to #3, and replay #4 and #5, giving x=3", "Ask the server to resend inputs #4 and #5"]} answer={2}>
+
+The snapshot is the truth as of input #3. Inputs #4 and #5 are still in flight, so the client starts from the server's state and replays them. Discarding them would make the player stutter backwards; ignoring the snapshot would let the client drift from the server forever.
+
+</MCQ>
+
+<MCQ q="Why do clients draw other players about 100 ms in the past?" options={["To hide cheating", "So there are always two snapshots to interpolate between, even when one is late or lost", "To reduce server CPU", "Because UDP delivers packets 100 ms late"]} answer={1}>
+
+Snapshots arrive every 33 ms or so, with jitter and occasional loss. Rendering remote players slightly behind the newest snapshot means the client nearly always has a snapshot on each side of the render time and can interpolate smoothly. Lag compensation on the server undoes the side effect for shooting.
+
+</MCQ>
+
+<Quiz>
+
+<Question q="Derive the egress bandwidth for 2 million concurrent players.">
+
+30 snapshots a second at about 600 bytes (delta-compressed) is 18 KB/s per player. 2 M × 18 KB/s ≈ 36 GB/s, about 290 Gbit/s at peak. That is why snapshot size, relevance filtering and tick rate are cost levers.
+
+</Question>
+
+<Question q="Why UDP rather than TCP for the game protocol?">
+
+TCP delivers bytes in order, so one lost segment holds back everything after it until it is retransmitted (head-of-line blocking). In a game, newer state replaces older state, so waiting for a stale packet only adds latency. UDP with sequence numbers, ack bits and redundant inputs gives exactly the reliability the game needs.
+
+</Question>
+
+<Question q="What does lag compensation do, and what does it cost?">
+
+The server keeps recent hitbox history and rewinds other players to the moment the shooter was seeing when checking a shot, so players can aim at what is on their screen. The cost is that targets are sometimes hit after reaching cover on their own screen; servers cap how far back they rewind.
+
+</Question>
+
+<Question q="How does matchmaking keep queues short at quiet hours without ruining match quality at busy ones?">
+
+The acceptable rating gap widens with time waited, up to a cap. At busy times most tickets match within the narrow initial window; at quiet times windows grow until a match forms. Requiring each ticket to be inside the other's window protects patient players.
+
+</Question>
+
+<Question q="Why is live match state not stored in a database?">
+
+It changes 60 times a second, matters only for the 20 minutes of the match, and is read by exactly one process. A database would add latency to every tick for no benefit. Only the result, which must outlive the match, is written, idempotently by match and player.
+
+</Question>
+
+</Quiz>
+
+<KeyPoints title="Remember">
+
+- Control plane over HTTPS, data plane over UDP; running matches never depend on the control plane.
+- One authoritative process per match, in memory, at a fixed tick rate; only results are persisted, idempotently.
+- Prediction makes your own input instant; reconciliation replays unacknowledged inputs on top of server truth.
+- Interpolation draws others about 100 ms in the past; lag compensation rewinds hitboxes so shots match what the shooter saw.
+- Matchmaking widens the skill window over time and respects region ping; the fleet keeps warm servers ready.
+- Never trust the client: send inputs, validate everything, and do not send what the player should not see.
+
+</KeyPoints>
+
+## Further reading
+
+<Reading>
+
+- [Gabriel Gambetta: Fast-Paced Multiplayer](https://www.gabrielgambetta.com/client-server-game-architecture.html): authoritative servers, client prediction, reconciliation, interpolation and lag compensation, with live demos.
+- [Valve Developer Community: Source Multiplayer Networking](https://developer.valvesoftware.com/wiki/Source_Multiplayer_Networking): ticks, snapshots, the 100 ms interpolation buffer and lag compensation in a shipped engine.
+- [Glenn Fiedler: Fix Your Timestep!](https://gafferongames.com/post/fix_your_timestep/): why simulations step at a fixed rate, and how to render between steps.
+- [Agones documentation](https://agones.dev/site/docs/): dedicated game server fleets, allocation and autoscaling on Kubernetes.
+- [Riot Games: Demolishing Wallhacks with VALORANT's Fog of War](https://technology.riotgames.com/news/demolishing-wallhacks-valorants-fog-war): withholding hidden player positions from clients.
+
+</Reading>

@@ -1,0 +1,6 @@
+---
+import { inlineMd } from '../../lib/inline';
+interface Props { q: string }
+const { q } = Astro.props;
+---
+<details class="qa"><summary set:html={inlineMd(q)} /><div class="qa-body"><slot /></div></details>

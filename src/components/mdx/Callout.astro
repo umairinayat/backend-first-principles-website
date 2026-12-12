@@ -1,0 +1,16 @@
+---
+type Kind = 'note' | 'tip' | 'warning' | 'danger' | 'interview' | 'story' | 'production' | 'try' | 'deeper';
+interface Props { kind?: Kind; title?: string }
+const { kind = 'note', title } = Astro.props;
+const LABEL: Record<Kind, string> = {
+  note: 'Note', tip: 'Tip', warning: 'Watch out', danger: 'Danger', interview: 'Interview tip',
+  story: 'A story', production: 'In production', try: 'Try it yourself', deeper: 'Going deeper',
+};
+const ICON: Record<Kind, string> = {
+  note: 'i', tip: '★', warning: '!', danger: '‼', interview: '?', story: '❝', production: '⚙', try: '▶', deeper: '↧',
+};
+---
+<aside class:list={['note', 'callout', `c-${kind}`]}>
+  <div class="note-title"><span class="c-icon" aria-hidden="true">{ICON[kind]}</span>{title ?? LABEL[kind]}</div>
+  <div class="c-body"><slot /></div>
+</aside>
