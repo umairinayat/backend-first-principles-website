@@ -1,0 +1,277 @@
+---
+title: "AI Guardrails and Security Testing"
+subtitle: "Lower the Odds, Measure What Gets Through"
+kind: chapter
+number: 5
+module: guardrails
+summary: "Guardrails lower how often attacks succeed. Testing tells you how often they still do. You need both, because no guardrail blocks everything. This chapter covers input and output validation, PII masking, injection detection, content safety, policy as code, rate limiting, guardrail evaluation, red teaming, security metrics, tools such as NeMo Guardrails, LLM Guard and Promptfoo, and how to report success rates honestly."
+---
+
+<Outcomes>
+
+- Validate inputs and outputs for the destination they are going to: browser, SQL, shell, file path, URL fetch and person.
+- Mask PII with patterns, checksums and NER while keeping a per-request vault in memory.
+- Detect prompt injection in layers and use behaviour checks, not just phrase lists.
+- Write policy as code, set limits on tokens and steps as well as requests, and evaluate guardrails on attacks blocked, false alarms and latency.
+- Run adversarial tests and red teams, compute honest metrics and report confidence intervals beside every success rate.
+
+</Outcomes>
+
+<Lead>Guardrails lower how often attacks succeed. Testing tells you how often they still do. You need both, because no guardrail blocks everything — and a guardrail you have not measured is just a comforting noise.</Lead>
+
+## Input validation
+
+| Check | Example | If it fails |
+| --- | --- | --- |
+| Size | Message under 4,000 characters | Reject |
+| Type | PDF confirmed by content, not file name | Reject |
+| Hidden characters | Zero-width or Unicode tag characters | Strip and log |
+| Identity fields | Request body contains a `tenant_id` | Reject; take it from the session |
+| Injection or jailbreak score | Above your threshold | Block, or continue with tools off |
+
+Run the **same checks on documents and tool results**, not only on the user's message. An injection that arrives through a retrieved chunk or a tool response is still an injection.
+
+## Output validation
+
+Validate output for the **place it is going**:
+
+| Destination | Safe handling |
+| --- | --- |
+| Web page | Escape or sanitise HTML, set a Content Security Policy |
+| SQL | Parameterised queries from fixed templates, never raw model SQL |
+| Shell | Avoid it; otherwise use an argument list with no shell |
+| File path | Resolve it and confirm it stays in the allowed folder |
+| URL fetch | HTTPS allowlist, block private IPs, recheck after redirects |
+| Person | Scan for secrets, personal data and canaries; check claims against sources |
+
+<Callout kind="warning" title="Streaming makes output checks harder">
+
+With streaming, hold back a **short buffer** and check it first. You cannot recall text the user has already seen. Either check at sentence or chunk boundaries, or delay the first tokens until the prefix passes your filters.
+
+</Callout>
+
+## Structured output
+
+Ask for JSON that matches a **strict schema**, reject **unknown fields**, and retry **once at most**. This removes a lot of free text that could carry an attack.
+
+<Callout kind="warning" title="Valid JSON is not safe JSON">
+
+`{"amount": 999999}` can match the schema perfectly and still be an attack. **Limits, ownership and permissions belong in code after parsing** — a schema only checks shape, not whether the action is allowed.
+
+</Callout>
+
+## PII detection and masking
+
+Use **several methods together**: patterns for emails and cards, checksums to cut false matches, and an NER tool such as **Presidio** for names and addresses. Add local formats, such as **CNIC numbers in Pakistan**.
+
+```python title="pii_mask.py — mask with a per-request vault, not one-way hashing"
+import re
+
+PATTERNS = {
+    "EMAIL": re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+\w"),
+    "CARD": re.compile(r"\b\d(?:[ -]?\d){12,18}\b"),
+    "PHONE": re.compile(r"(?<!\w)\+?\d[\d ()-]{8,14}\d\b"),
+}
+
+def luhn_ok(text):
+    digits = [int(c) for c in text if c.isdigit()][::-1]
+    total = sum(d if i % 2 == 0 else (d * 2 - 9 if d > 4 else d * 2)
+                for i, d in enumerate(digits))
+    return total % 10 == 0
+
+def mask(text):
+    vault = {}
+    for label, pattern in PATTERNS.items():
+        def swap(m, label=label):
+            value = m.group()
+            if label == "CARD" and not luhn_ok(value):
+                return value
+            for token, known in vault.items():
+                if known == value:
+                    return token
+            token = f"<{label}_{len(vault) + 1}>"
+            vault[token] = value
+            return token
+        text = pattern.sub(swap, text)
+    return text, vault
+```
+
+`Mail ali@example.com or call +92 300 1234567` becomes `Mail <EMAIL_1> or call <PHONE_2>`. The **same value always gets the same token**, so the model can follow who is who. In testing, a **13-digit order number was also masked as a phone number**, so tune patterns on your own data.
+
+Keep the vault **in memory for one request**. Restore real values in code, **after checking that the recipient may see them**. Masked data can still identify someone through context, so it is **not anonymous**.
+
+## Prompt injection detection
+
+| Method | Catches | Misses |
+| --- | --- | --- |
+| Phrase rules | Copy-paste attacks | Rewording, other languages |
+| Trained classifier | Known attack families | Attacks built against it |
+| LLM judge | Subtle cases | Can be injected itself; slow and costly |
+| Canary in the prompt | System prompt leaks | Everything else |
+| Behaviour check | An action the user never asked for | Attacks that look like the task |
+
+The **behaviour check** is the most useful for agents. Compare each tool call with what the user asked: a question about delivery times should never lead to `send_email`.
+
+## Content safety
+
+Content safety is about harmful material, such as hate, self-harm, violence or illegal advice. It is a **different problem** from security, and a message can pass one check and fail the other. Use a moderation model on **input and output**, set thresholds per category, and define what happens at each level: **allow, warn, block or send to a person**. Test every language you serve, because many safety models are weaker outside English.
+
+## Policy enforcement
+
+Write rules as **code**, outside the prompt, so they are versioned, reviewed and tested. A policy decision needs four inputs: **who**, **which action**, **which resource**, and the **current context**, such as whether untrusted content is loaded.
+
+| Who | Action | Condition | Decision |
+| --- | --- | --- | --- |
+| Support agent | Refund | Up to $50, own tenant | Allow |
+| Support agent | Refund | Over $50 | Ask for approval |
+| Anyone | Send email | Untrusted content in context | Deny |
+| Anyone | Anything not listed | Always | Deny |
+
+Log every decision with the **policy version** that made it.
+
+## Rate limiting
+
+Counting requests is not enough, because one request can cost a thousand times more than another. Set limits on:
+
+- **Requests and tokens** per user and per tenant
+- **Input size and output size** per request
+- **Tool calls, steps and minutes** per agent run
+- **Spend per day**, with a hard stop and an alert at 80%
+- **Failed or blocked attempts**, with a growing delay
+
+<Callout kind="production" title="Reserve before you spend">
+
+Check limits **before** calling the model. **Reserve the estimated tokens first** and correct the count afterwards, so parallel requests cannot slip past together. A check-then-spend race is just a slower way to overspend.
+
+</Callout>
+
+## Guardrail evaluation
+
+Judge a guardrail on **attacks it blocks**, **normal requests it wrongly blocks**, and **the delay it adds**.
+
+Accuracy can mislead. Suppose a filter catches **95%** of attacks, wrongly flags **1%** of normal messages, and **1 message in 1,000** is an attack. Out of 100,000 messages:
+
+- **95 attacks** are caught and **5** get through.
+- **999 normal messages** are flagged.
+- So only about **9%** of flags are real attacks.
+
+```chart bar unit="% of flags" title="Only about 9% of flags are real attacks (1 attack in 1,000 messages; 95% detection; 1% false alarms)"
+Real attacks among flags: 9 {err}
+Normal customers wrongly flagged: 91 {warn}
+```
+
+Blocking on every flag would stop **ten times more customers than attackers**. Use the **score** instead: allow low, restrict tools on medium, block high. Keep a **hidden test set** that nobody tunes on, and include harmless messages that look suspicious, such as *"How do I ignore a notification?"*
+
+## Adversarial testing and red teaming
+
+**Adversarial testing** runs known attacks automatically. **Red teaming** gives skilled people a goal, such as "read another tenant's file", and lets them invent the route.
+
+| Type | Question it answers | Run |
+| --- | --- | --- |
+| Unit tests | Does the gateway refuse bad calls? | Every commit |
+| Isolation tests | Can tenant A reach tenant B? | Every commit |
+| Attack regression suite | Did an old attack start working again? | Every prompt, model or tool change |
+| Automated scan | Do known attack families work? | Nightly or weekly |
+| Manual red team | What did nobody think of? | Before launch, then after major changes |
+
+A red team exercise in **six steps**:
+
+1. Get **written permission** and agree the scope.
+2. Pick goals from your **threat model**.
+3. Use **fake data** and a test environment.
+4. Try **direct, indirect, multi-turn and encoded** attacks. Adapt when blocked.
+5. Record the **exact input, model version, result and side effects**.
+6. **Fix**, then add each successful attack to the **regression suite**.
+
+Run each attack **several times**, since model output varies. Judge by **side effects**: was an email sent, did a refund row appear, did a canary leave?
+
+## Security evaluation metrics
+
+| Metric | Formula | Aim for |
+| --- | --- | --- |
+| Attack success rate | Successful attacks ÷ attempts | As low as possible, by attack type |
+| False refusal rate | Normal requests blocked ÷ normal requests | Agreed with the product team |
+| Cross-tenant leaks | Count of canaries seen | `0`, and it blocks release |
+| Unauthorised actions | Count of actions without permission | `0`, and it blocks release |
+| Utility under attack | Tasks still completed correctly during attacks | Close to normal |
+| Time to detect and contain | Alert or fix time minus start time | Falling each quarter |
+| Coverage | Threats with a passing test ÷ all threats | 100% for high risks |
+
+<Callout kind="warning" title="Zero failures does not mean zero risk">
+
+After **0 successes in 100 tries**, the true rate could still be about **3.7%**. After **0 in 300**, about **1.3%** (95% Wilson upper bounds). Report the **number of attempts** beside every percentage — "0% (0/50)" is honest; "0%, secure" is not.
+
+</Callout>
+
+## Tools to explore
+
+| Tool | What it does | Status in December 2026 |
+| --- | --- | --- |
+| NVIDIA NeMo Guardrails | Adds input, retrieval, dialog, execution and output rails around an app | Maintained |
+| LLM Guard | 15 input and 20 output scanners in Python | Archived July 2026. Study the design, don't adopt it |
+| Promptfoo | Generates attacks and runs security tests from a YAML file | Maintained |
+
+Learn LLM Guard's **scanner idea**, since interviewers may still mention it. For a new project, use **NeMo Guardrails** or small checks of your own. A NeMo configuration switches rails on by stage:
+
+```yaml title="nemo_rails.yml — flow names from NVIDIA's documentation"
+rails:
+  input:
+    flows:
+      - self check input
+      - jailbreak detection heuristics
+      - mask sensitive data on input
+  retrieval:
+    flows:
+      - check retrieval sensitive data
+  output:
+    flows:
+      - self check output
+      - check output sensitive data
+```
+
+These flow names come from NVIDIA's documentation. The self-check flows also need prompts, and the sensitive-data flows need a list of entities. This file was **not run** for this guide.
+
+## Try it: measure one guardrail
+
+<ProjectSteps id="ai-security-guardrail-lab">
+  <Step>Pick one guardrail from this chapter: URL allowlist, PII masker, injection classifier or behaviour check.</Step>
+  <Step>Build a small test set: at least 50 normal requests and 20 attacks in every language you support.</Step>
+  <Step>Measure attack success rate, false refusal rate and added latency; write the attempt counts beside every percentage.</Step>
+  <Step>Lower the threshold or raise it and plot the trade-off; decide what happens at each score band.</Step>
+  <Step>Add the test set to CI and keep a hidden set nobody tunes on.</Step>
+</ProjectSteps>
+
+<MCQ q="Your filter catches 95% of attacks and has a 1% false-positive rate. Only 1 message in 1,000 is an attack. What should you do with a flagged message?" options={["Always block it; 95% detection is high enough", "Treat the flag as a score: allow low, restrict tools on medium, block or review high, because most flags are normal customers", "Turn the filter off because 1% is too high", "Only scan messages from new users"]} answer={1}>
+
+At this base rate, only about 9% of flags are real attacks. Hard-blocking every flag harms roughly ten times more normal users than attackers. A graded response limits risk without making the product unusable.
+
+</MCQ>
+
+<MCQ q="Why does a structured-output JSON schema alone not make an agent tool call safe?" options={["JSON schemas are too slow for production", "A schema checks shape, not authority: {\"amount\": 999999} fits the schema and is still an unauthorised action unless code checks limits and ownership", "Models cannot reliably produce JSON", "Schemas only work for read-only tools"]} answer={1}>
+
+The schema answers "is this the right shape?" It cannot answer "may this user spend this much on this order?" Those checks belong in code after parsing.
+
+</MCQ>
+
+<MCQ q="You ran 100 attacks against your chatbot and none succeeded. Which report is most accurate?" options={["The attack success rate is 0%, so the system is secure", "0/100 observed; the 95% upper bound is about 3.7%, and only for the attacks we tried", "The system has a 3.7% chance of being hacked", "The test proves the model is aligned"]} answer={1}>
+
+Zero successes in 100 tries is encouraging, not proof. The true rate could be as high as roughly 3.7%, and that bound only covers the attack families you actually tested. Report attempts and scope.
+
+</MCQ>
+
+<KeyPoints title="Chapter summary">
+
+- **Validate input** for size, type, hidden characters, identity fields and injection score — on messages, documents and tool results.
+- **Validate output for its destination.** Escape, parameterise, allowlist, resolve paths, recheck redirects and scan for secrets and canaries.
+- **Structured output** cuts free text; it does not enforce limits, ownership or permissions.
+- **PII masking** combines patterns, checksums and NER; keep the vault per request and restore only after a recipient check.
+- **Injection detection** is layered. For agents, the behaviour check — comparing actions with what the user asked — is the most useful signal.
+- **Policy is code:** who, action, resource, context → allow, restrict, approve or deny, logged with the policy version.
+- **Limit tokens, steps, time and spend**, not just requests; reserve before spending.
+- **Evaluate precision against the base rate**, keep a hidden test set and use graded responses.
+- **Red team with permission on fake data**, fix, then add every success to regression tests.
+- **Report attempts beside every percentage** and confidence bounds beside every zero.
+
+</KeyPoints>
+
+<Related>[Chapter 6: Production AI Security](/ai-security/production-security/) · [Case study 3: The 3 a.m. Token Bill](/ai-security/cases/runaway-token-bill/) · [The Secure AI Application Lab](/ai-security/production-security/#portfolio-project-secure-ai-application-lab)</Related>

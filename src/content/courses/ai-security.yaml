@@ -1,0 +1,62 @@
+title: "AI Security"
+titleEm: "for LLM Applications"
+order: 3
+status: published
+level: "Intermediate to advanced"
+tagline: "LLM apps, RAG, agents, MCP and production — attack, defend and prove it with tests."
+description: "A hands-on security guide for applications built on language models. Take one multi-tenant support assistant apart layer by layer — prompt injection, RAG isolation, tool abuse, MCP, OAuth, guardrails and incident response — then work through nine case studies that show how real attacks unfold, why they work and what stops them."
+accent: "#6B3F8C"
+icon: "shield"
+modules:
+  - slug: foundations
+    title: "Foundations"
+    summary: "How to use the guide, the four rules and the threat model"
+    lessons:
+      - how-to-use-this-guide
+      - fundamentals
+  - slug: llm-security
+    title: "LLM Application Security"
+    summary: "Injection, jailbreaks, disclosure, poisoning, unsafe output and denial of service"
+    lessons:
+      - llm-application-security
+  - slug: rag-security
+    title: "RAG Security"
+    summary: "Tenant isolation, permissions, poisoning, vector stores and secure ingestion"
+    lessons:
+      - rag-security
+  - slug: agent-security
+    title: "Agents and MCP"
+    summary: "Tool abuse, OAuth, credentials, approvals, sandboxing and multi-agent trust"
+    lessons:
+      - agent-and-mcp-security
+  - slug: guardrails
+    title: "Guardrails and Testing"
+    summary: "PII masking, policies, rate limits, red teaming and honest metrics"
+    lessons:
+      - guardrails-and-testing
+  - slug: production
+    title: "Production Security"
+    summary: "Secrets, network isolation, audit trails, monitoring, incidents and CI/CD"
+    lessons:
+      - production-security
+  - slug: cases-easy
+    title: "Case studies: Easy"
+    summary: "Single-control failures: a hidden refund, a poisoned help article and a runaway bill"
+    lessons:
+      - cases/refund-not-requested
+      - cases/poisoned-help-article
+      - cases/runaway-token-bill
+  - slug: cases-medium
+    title: "Case studies: Medium"
+    summary: "Isolation and exfiltration: a shared index, a zero-click email and an HR wiki"
+    lessons:
+      - cases/tenant-canary
+      - cases/echoleak
+      - cases/salary-wiki
+  - slug: cases-hard
+    title: "Case studies: Hard"
+    summary: "Supply chain and identity: a rug-pulled tool, a confused deputy and poisoned memory"
+    lessons:
+      - cases/mcp-tool-rug-pull
+      - cases/mcp-confused-deputy
+      - cases/poisoned-memory

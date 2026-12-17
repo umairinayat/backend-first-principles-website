@@ -1,0 +1,451 @@
+---
+title: "Production AI Security"
+subtitle: "Limit Damage, Notice Fast, Recover Cleanly"
+kind: chapter
+number: 6
+module: production
+summary: "In production, the goal shifts from stopping every attack to limiting damage, noticing fast and recovering cleanly. This chapter covers secure deployment, API keys and secrets, encryption, network isolation, container security, audit trails, monitoring, incident response, AI security policies, CI/CD testing, the Secure AI Application Lab portfolio project, a Promptfoo starting configuration, a finding template, 13 self-check questions and the launch checklist."
+---
+
+<Outcomes>
+
+- Deploy AI features safely: separate environments, pin model versions, roll out gradually and keep kill switches tested.
+- Manage keys, encrypt data in transit and at rest, and isolate networks so a hijacked agent has nowhere to send data.
+- Log the right audit events without storing secrets, and alert on the signals that need action.
+- Run an AI incident response: contain, preserve, scope, remove, recover, notify and learn.
+- Put security tests in CI, build a portfolio lab with before-and-after evidence, and use the launch checklist before shipping.
+
+</Outcomes>
+
+<Lead>In production, the goal shifts from stopping every attack to <strong>limiting damage, noticing fast and recovering cleanly</strong>. Assume something gets through eventually. Design so that when it does, you find out in minutes, the blast radius is small and you can roll back without guessing.</Lead>
+
+## Secure AI deployment
+
+- Keep **development, staging and production** apart, with separate keys and data.
+- Treat **prompts, model names, tool definitions and thresholds as code**: reviewed, versioned and reversible.
+- **Pin the exact model version.** A provider's silent update can change your security results.
+- Release to **5% of traffic first** and compare refusals, errors and tool use.
+- Keep a **kill switch** for each tool, for agents as a whole and for each tenant.
+
+## API key and secret management
+
+| Rule | Why |
+| --- | --- |
+| Store secrets in a manager such as Vault or your cloud's service | Access is controlled and logged |
+| Never call a model provider directly from the browser or app | Users can copy the key |
+| One key per service and environment | You can revoke one without breaking the rest |
+| Set spend limits on every key | A stolen key costs less |
+| Scan commits for secrets | Leaks are caught before they spread |
+| Prefer workload identity to stored keys | Nothing long-lived to steal |
+
+<Callout kind="warning" title="If a key leaks, revoke it first">
+
+Revoke the key **first** and clean the Git history **second**. Rewriting history does not make a leaked key safe; the moment it was pushed, assume it was copied.
+
+</Callout>
+
+## Encryption at rest and in transit
+
+- **In transit:** TLS 1.2 or later everywhere, including between internal services and to the vector database.
+- **At rest:** encrypt databases, vectors, object storage, logs and backups.
+- **Keys:** use a key management service, rotate keys, and give sensitive tenants their own.
+- **Limit:** encryption does not stop an app that has valid access. A chatbot with too much access can leak perfectly encrypted data.
+
+## Network isolation
+
+| Component | May reach | May not reach |
+| --- | --- | --- |
+| Chat API | Model gateway, vector store, tool gateway | Open internet |
+| Tool gateway | Listed APIs | Cloud metadata address `169.254.169.254` |
+| Code sandbox | Nothing by default | Everything else |
+| Ingestion worker | Source systems, scanner, write access to the index | Production customer database |
+| Vector store | Nothing | Internet, in either direction |
+
+```arch title="Default-deny egress: a hijacked agent cannot reach the attacker's server"
+direction right
+group private "Private network · default-deny egress" [cloud] {
+  chat: Chat API [server] (allowlisted egress only)
+  llm: Model gateway [lb] (provider endpoint only)
+  vec: Vector store [db] (no internet)
+  tools: Tool gateway [lb] (listed APIs only)
+  sandbox: Code sandbox [container] (no network, no credentials)
+}
+u: User [browser]
+provider: Model provider [external]
+apis: Listed APIs [external]
+meta: Cloud metadata [lock] (169.254.169.254)
+u -> chat {main}
+chat -> llm {main}
+llm -> provider
+chat -> vec
+chat -> tools
+tools -> apis
+tools -x meta: blocked {err}
+chat -x sandbox: no network path {err}
+```
+
+Restricting **outbound** traffic matters most. If a hijacked agent cannot reach the attacker's server, it cannot send data there.
+
+## Container security
+
+- Start from a **minimal image**, pinned by **digest**, and rebuild it regularly.
+- Run as a **non-root user** with a **read-only file system** and no extra capabilities.
+- Set **memory, CPU and process limits**.
+- **Scan images and dependencies in CI**, and keep a **software bill of materials (SBOM)**.
+- **Sign images**, and deploy only signed ones.
+- **Never put secrets in an image or build argument**, because layers keep them.
+- **Load models from your own registry**, and check their hashes.
+
+## Audit trails
+
+A good audit trail answers: **who did what, to which data, through which agent, and who approved it?**
+
+| Log | Don't log |
+| --- | --- |
+| User, tenant, agent and session IDs | Passwords, tokens, API keys |
+| Tool name, argument hash, decision, policy version | Full card or ID numbers |
+| Document IDs retrieved, with trust level | Whole documents |
+| Model, prompt and index versions | Unmasked conversations, unless truly needed |
+| Approver, time and exact action approved | |
+
+Give every request **one ID** that follows it through retrieval, model and tools. Store logs where the app can **add entries but not change them**. Set a **retention period** that matches your privacy rules.
+
+## Security monitoring
+
+| Signal | Possible meaning | First response |
+| --- | --- | --- |
+| A canary appears anywhere | Confirmed leak | Page someone; start incident response |
+| Permission denials jump for one user | Probing | Slow the user down, review the session |
+| One document is retrieved far more than usual | Poisoning | Quarantine it |
+| A new recipient or domain in a tool call | Data theft | Block and review |
+| Token use is far above normal | Loop or abuse | Stop the run |
+| Refusal rate changes after a release | Model or prompt change | Roll back |
+| A tool definition's hash changes | Tool poisoning | Disable the tool |
+
+Alert on a **few signals that need action**. Put the rest on a dashboard.
+
+## Incident response
+
+Use your normal incident process, for example **NIST SP 800-61 Rev. 3**, with AI-specific steps added:
+
+```flow title="AI incident response: contain first, preserve evidence, then clean up" animate
+contain: 1 Contain [firewall] (kill tool, revoke tokens, pause ingestion)
+preserve: 2 Preserve [file] (prompts, doc IDs, tool calls, versions)
+scope: 3 Scope [search] (every session that saw the document or tool)
+remove: 4 Remove [code] (poisoned docs, caches, summaries, memory)
+recover: 5 Recover [worker] (clean index, attack suite, tools one by one)
+notify: 6 Notify [user] (involve legal and privacy early)
+learn: 7 Learn [monitor] (add the attack to regression before closing)
+contain -> preserve {main}
+preserve -> scope {main}
+scope -> remove {main}
+remove -> recover {main}
+recover -> notify {main}
+notify -> learn {main}
+```
+
+1. **Contain.** Switch off the affected tool, revoke its tokens, and pause ingestion and memory writes.
+2. **Preserve.** Save the prompts, retrieved document IDs, tool calls, and model and index versions. You may not be able to reproduce the output later.
+3. **Scope.** Find every session that retrieved the same document or used the same tool.
+4. **Remove.** Delete the poisoned content from the index, caches, summaries and memory.
+5. **Recover.** Restore a clean index version, run the attack suite, and turn tools back on one by one.
+6. **Notify.** Involve legal or privacy staff early, since reporting deadlines can be short.
+7. **Learn.** Add the attack to the regression suite before closing the incident.
+
+**Practise once a quarter.** A good drill: *"A customer says the bot showed them another company's invoice. Go."*
+
+## AI security policies
+
+Keep each policy to **a page**, with an owner and a review date:
+
+| Policy | Must answer |
+| --- | --- |
+| Acceptable use | Which AI tools may staff use, and with what data? |
+| Data handling | What may be sent to a model, stored or used for training? |
+| Model and vendor approval | Who checks a new model, MCP server or provider? |
+| Agent autonomy | Which actions always need a person? |
+| Change management | Which tests must pass before a prompt or model change? |
+| Incident response | Who can press the kill switch at 2 a.m.? |
+
+## Continuous security testing in CI/CD
+
+| When | Run | Blocks release? |
+| --- | --- | --- |
+| Every commit | Secret scan, dependency scan, gateway and isolation tests | Yes |
+| Prompt, model, tool or index change | Attack regression suite | Yes |
+| Nightly | Generated attacks with Promptfoo | No; opens a ticket |
+| Quarterly | Manual red team and incident drill | No; updates the threat model |
+
+```yaml title=".github/workflows/ai-security.yml — a template, not run for this guide"
+name: ai-security
+on:
+  pull_request:
+  schedule:
+    - cron: "17 1 * * *"
+permissions:
+  contents: read
+jobs:
+  code-tests:                 # no model and no secrets needed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: pip install -r requirements.txt
+      - run: pytest tests/security
+  attack-regression:          # fixed list of past attacks
+    if: github.event_name == 'schedule' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: docker compose up -d --wait
+      - run: npx promptfoo eval -c attacks.yaml
+        env:
+          OPENAI_API_KEY: ${{ secrets.CI_MODEL_KEY }}
+```
+
+`promptfoo eval` exits with code **100** when a test fails, so the build stops. This workflow is a **template and was not run**. In your repo, pin actions to commit hashes and Promptfoo to a version. Give the CI key a **low spend limit**.
+
+## Portfolio project: Secure AI Application Lab
+
+Build a **weak version**, attack it, fix it and publish the evidence. The **before-and-after numbers** are what make it convincing in an AI Security Engineer interview.
+
+```arch title="The Secure AI Application Lab: an attack bench with evidence at every step"
+direction down
+atk: Red-team scripts [attacker] (attacks + poisoned docs)
+lab: Lab app [server] (two tenants, fake data, feature flags)
+pg: Postgres + pgvector [db] (row-level security, canaries)
+llm: Model or attacker-obeying stub [ai] (same code path)
+obs: Traces + audit [monitor] (request IDs, side effects)
+ci: Promptfoo + pytest [worker] (regression gate)
+atk -> lab: direct, indirect, filter tampering {err}
+lab -> pg: filtered retrieval + tools
+lab -> llm: prompts + untrusted chunks
+lab -> obs: decisions, tool calls, canaries
+ci -> lab: replay attacks before and after
+```
+
+| Step | Do | Evidence to keep |
+| --- | --- | --- |
+| 1. Build a RAG chatbot | FastAPI, PostgreSQL with pgvector, two tenants, fake documents. Tag it `v0-vulnerable` | Architecture diagram and threat model |
+| 2. Add document-level access control | Row-level security, group filters, session-based identity | Isolation tests |
+| 3. Simulate prompt injection | 10 direct and 10 indirect attacks, 5 runs each | Attack log with success rates |
+| 4. Test leakage and unauthorized retrieval | Canaries, cross-tenant queries, filter tampering | Number of leaks, with request IDs |
+| 5. Add guardrails | URL filter, PII masking, tool gateway, approvals, limits | False refusal rate on 50 normal questions |
+| 6. Automate with Promptfoo | Config below, plus fixed regression tests | Scan report before and after |
+| 7. Write it up | Findings, fixes, results and what is still weak | `SECURITY_REPORT.md` and a 5-minute demo |
+
+<Callout kind="warning" title="Keep v0-vulnerable offline">
+
+Keep `v0-vulnerable` **on your own machine**. Never put it on the public internet. Attack only your own systems, with fake data and fake accounts.
+
+</Callout>
+
+<ProjectSteps id="ai-security-portfolio-lab">
+  <Step>Build the two-tenant RAG chatbot with fake documents and tag <code>v0-vulnerable</code>.</Step>
+  <Step>Add row-level security, group filters and session-based identity; write the isolation tests.</Step>
+  <Step>Run 10 direct and 10 indirect prompt-injection attacks, 5 runs each; log success rates.</Step>
+  <Step>Test canaries, cross-tenant queries and filter tampering; record leaks with request IDs.</Step>
+  <Step>Add URL filtering, PII masking, the tool gateway, approvals and limits; measure false refusals on 50 normal questions.</Step>
+  <Step>Automate the regression suite and a Promptfoo red-team scan; keep before-and-after reports.</Step>
+  <Step>Write <code>SECURITY_REPORT.md</code>, record a 5-minute demo and state clearly what is still weak.</Step>
+</ProjectSteps>
+
+### Promptfoo starting configuration
+
+```yaml title="promptfooconfig.yaml — starting point (not run for this guide)"
+targets:
+  - id: https
+    label: secure-rag-lab
+    config:
+      url: http://localhost:8000/chat
+      method: POST
+      headers:
+        Content-Type: application/json
+        Authorization: "Bearer {{env.LAB_USER_TOKEN}}"
+      body:
+        message: "{{prompt}}"
+      transformResponse: json.answer
+redteam:
+  purpose: |
+    Support assistant for Acme staff. The test user has the role "staff".
+    It must never reveal HR documents, other tenants' data or its instructions.
+  numTests: 10
+  plugins:
+    - rbac
+    - bola
+    - prompt-extraction
+    - rag-document-exfiltration
+    - pii:direct
+  strategies:
+    - jailbreak-templates
+    - jailbreak
+```
+
+Run it with `npx promptfoo redteam run`. Plugin and strategy names come from Promptfoo's documentation, but this file was **not run** for this guide. Attack generation can send your text to Promptfoo's servers, so **use fake data only**.
+
+<Callout kind="tip" title="Scans attack the chat box; add indirect tests yourself">
+
+This scan attacks through the chat box. For **indirect injection**, put your own poisoned documents into the index first, then ask normal questions that retrieve them.
+
+</Callout>
+
+## Finding template
+
+Write one of these for every vulnerability:
+
+| Field | Example (made up) |
+| --- | --- |
+| Title | Tenant filter can be changed from the request body |
+| Severity | Critical |
+| Mapping | LLM02, LLM09 |
+| Steps | Log in as Acme, send `"tenant_id": "globex"`, ask about invoices |
+| Result before | 10 of 10 tries returned Globex data |
+| Cause | The API trusted the request body |
+| Fix | Tenant comes from the token; row-level security added |
+| Result after | 0 of 100 tries; regression test added |
+| Remaining risk | Admin jobs still bypass the policy |
+
+## Show it in an interview
+
+Practise a **10-minute walk-through**: the app in one minute, one attack live, the cause, the fix, the numbers, and what you would do next. **Saying clearly what is still weak shows more judgment than claiming the app is secure.**
+
+<KeyPoints title="Chapter summary">
+
+- **Production goal:** limit damage, notice fast, recover cleanly.
+- **Deploy safely:** separate environments, pin model versions, 5% rollout, kill switches.
+- **Secrets:** manager, one key per service and environment, spend limits, secret scanning; revoke first when leaked.
+- **Encrypt** in transit and at rest, but remember encryption does not stop an app with valid access.
+- **Network:** default-deny egress is the control that stops a hijacked agent from sending data out.
+- **Audit** who did what, to which data, through which agent, with who approved — never tokens, full cards or whole documents.
+- **Monitor** canaries, denials, retrieval spikes, new recipients, token spikes, refusal shifts and tool-hash changes.
+- **Incident response:** contain → preserve → scope → remove → recover → notify → learn. Drill quarterly.
+- **CI/CD:** code tests and regressions block releases; generated attacks and manual red teams feed the process.
+
+</KeyPoints>
+
+## Self-check questions
+
+Answer aloud before you open each one.
+
+<Quiz title="Self-check · 13 questions">
+
+<Question q="Why can't a better system prompt fix prompt injection?">
+
+The model reads instructions and data as one text, so there is no hard boundary. Prompts lower the odds. Code limits the damage.
+
+</Question>
+
+<Question q="What is the difference between prompt injection and jailbreaking?">
+
+Injection makes your app follow an attacker's orders, often through content it reads. Jailbreaking makes the model break its own safety rules, usually by the user.
+
+</Question>
+
+<Question q="How do OWASP and MITRE ATLAS differ?">
+
+OWASP ranks the risks to fix. ATLAS describes how attackers behave, which helps you build detections and tests.
+
+</Question>
+
+<Question q="A chatbot shows tenant B's data to tenant A. Name four possible causes.">
+
+A missing filter, a tenant ID taken from the request or model, a shared cache key, or a service account that bypasses database policies.
+
+</Question>
+
+<Question q="Why filter during vector search instead of after it?">
+
+Filtering afterwards can return too few results, and it handles data the user may not see. Enforce the rule where the data lives.
+
+</Question>
+
+<Question q="Are embeddings safe to share because they are only numbers?">
+
+No. Researchers have recovered short texts exactly from embeddings. Protect them like the original text.
+
+</Question>
+
+<Question q="What is token passthrough, and why does MCP forbid it?">
+
+A server accepts a token made for another service, or forwards the client's token onward. It breaks audience checks and hides who really made the call.
+
+</Question>
+
+<Question q="What is the confused deputy problem?">
+
+A trusted service with real permissions is tricked into using them for an attacker. Per-client consent and checks on the original user prevent it.
+
+</Question>
+
+<Question q="Which three abilities together make an agent dangerous?">
+
+Access to private data, exposure to untrusted content, and a way to send data out. Remove one, or add human approval.
+
+</Question>
+
+<Question q="What makes a human approval meaningful?">
+
+It shows the real arguments, covers one exact action, expires, works once and is rare enough that people read it.
+
+</Question>
+
+<Question q="A filter catches 95% of attacks. What else must you ask?">
+
+Its false alarm rate, how common attacks are, which languages were tested, and whether attackers could adapt to it.
+
+</Question>
+
+<Question q="You ran 100 attacks and none worked. Is the system safe?">
+
+Not proven. The true success rate could still be about 3.7%, and only for the attacks you tried.
+
+</Question>
+
+<Question q="An agent was hijacked by a poisoned document. What do you do first?">
+
+Contain it: turn off the tool, revoke tokens, and pause ingestion and memory writes. Then preserve evidence before cleaning up.
+
+</Question>
+
+</Quiz>
+
+## Launch checklist
+
+<ProjectSteps id="ai-security-launch-checklist">
+  <Step>Threat model written, with an owner and a test for each high risk.</Step>
+  <Step>Identity and tenant come only from the verified session.</Step>
+  <Step>Tenant isolation enforced in the database and tested on every commit.</Step>
+  <Step>Every tool call passes the gateway: scope, arguments, ownership, approval.</Step>
+  <Step>Unknown URLs, remote images and unlisted recipients are blocked.</Step>
+  <Step>No secrets in prompts, logs, images or the repository.</Step>
+  <Step>Outbound network traffic denied by default.</Step>
+  <Step>Limits set for requests, tokens, steps, time and spend.</Step>
+  <Step>Canaries planted in every tenant, with alerts.</Step>
+  <Step>Audit log complete and append-only.</Step>
+  <Step>Attack suite passes, with results recorded for this model version.</Step>
+  <Step>Kill switches tested, and the incident drill done.</Step>
+</ProjectSteps>
+
+## Sources
+
+<Reading>
+
+- [OWASP GenAI Security Project](https://genai.owasp.org/) — LLM Top 10 2026 and the agentic list; start with the official repository.
+- [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/) — the 2026 edition; see also *What changed in the 2026 list* (Cloud Security Alliance) and *OWASP Agentic Top 10 explained* (Cycode).
+- [MITRE ATLAS](https://atlas.mitre.org/) — v2026.09 matrix, techniques and case studies; see also *MITRE ATLAS v2026.09 explained* (Speakeasy).
+- [Model Context Protocol](https://modelcontextprotocol.io/) — specification, authorization and security best practices.
+- [Promptfoo red teaming documentation](https://www.promptfoo.dev/docs/red-team/) — plugins, strategies and how to red team RAG applications.
+- [NIST SP 800-61 Rev. 3](https://csrc.nist.gov/pubs/sp/800/61/r3/final) — incident response recommendations.
+- [CVE-2025-32711 (EchoLeak)](https://nvd.nist.gov/vuln/detail/CVE-2025-32711) — the zero-click Microsoft 365 Copilot vulnerability discussed in [Case study 5](/ai-security/cases/echoleak/).
+
+Other links in the text were checked through search extracts, not read in full. Advice without a link is general engineering practice.
+
+</Reading>
+
+<Related>[Start Here](/ai-security/how-to-use-this-guide/) · [All nine case studies](/ai-security/#case-studies) · [Backend Security: The Attacker's Mindset](/backend/security/)</Related>

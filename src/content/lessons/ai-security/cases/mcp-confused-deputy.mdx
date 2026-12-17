@@ -1,0 +1,264 @@
+---
+title: "The Confused Deputy in the MCP Gateway"
+kind: case
+number: 8
+level: hard
+module: cases-hard
+summary: "Acme puts one MCP gateway in front of its servers and gives every connecting client the same cached consent. A malicious notes-sync client reuses a user's old approval, receives the gateway's forwarded token, and calls orders-mcp with a guessed sequential workflow ID. No audience check, no per-client consent and no owner check on the handle refund another tenant's order. Per-client consent, per-server tokens with the right audience, separate backend credentials and random user-bound handles close the chain."
+---
+
+A **confused deputy** is a trusted service with real permissions that is tricked into using them for someone else. MCP gateways are natural deputies: they hold tokens, sit between many clients and servers, and are tempted to cache consent and pass tokens along "just for this call".
+
+<Outcomes>
+
+- Explain confused deputy, token passthrough and state handle hijacking in an MCP gateway.
+- Ask for consent per client and per server; never let one client reuse another client's approval.
+- Verify `iss`, `aud`, `exp`, `sub`, `tenant` and `scope` on every MCP request, and never forward the client's token to a backend API.
+- Bind state handles to the verified subject and tenant, and test that a token for the wrong audience is rejected with `401`.
+
+</Outcomes>
+
+## The setup
+
+Acme's **`mcp-acme` gateway** fronts three MCP servers for internal tools:
+
+| MCP server | Resource identifier | Tools |
+| --- | --- | --- |
+| `docs-mcp` | `https://docs.mcp.acme.example/mcp` | `search_docs` |
+| `orders-mcp` | `https://orders.mcp.acme.example/mcp` | `get_order_status`, `refund_order` |
+| `workflows-mcp` | `https://workflows.mcp.acme.example/mcp` | `create_workflow`, `get_workflow` |
+
+Three internal clients connect through it: `chat-web`, `ide-plugin` and a new note-taking integration, **`notes-sync`**, that an employee installed from a marketplace listing. The gateway is one OAuth client (`client_id=mcp-acme`) with the authorization server. Four design shortcuts combine into an exploit chain:
+
+1. **Consent is cached per user, not per (client, server).** The first time an Acme user connected `chat-web`, they approved `orders:refund`. The gateway stored "user consented to mcp-acme" and reused it for every client that connected later.
+2. **The gateway forwards the client's token downstream.** A token issued with audience `mcp-acme` is passed unchanged in `Authorization` to `orders-mcp`.
+3. **`orders-mcp` never checks `aud`.** It verifies the issuer's signature, expiry and scope, so the forwarded token looks valid.
+4. **Workflow IDs are sequential and not owner-bound.** `orders-mcp` looks up `WF-1017`, reads `workflow.tenant_id` and `workflow.user_id`, and acts on the workflow using the workflow's tenant instead of the token's `tenant` and `sub`. `WF-1017` belongs to a Globex user.
+
+`notes-sync` requests `orders:refund` through the gateway using the Acme employee's existing connection. No consent screen appears.
+
+## The attack, step by step
+
+```arch title="The fixed gateway: consent per client, a token per server, never a forwarded client token"
+direction down
+group clients "MCP clients" [browser] {
+  chat: chat-web [browser] (normal client)
+  notes: notes-sync [attacker] (untrusted client)
+}
+gw: MCP gateway [lb] (per-client consent, token exchange, no passthrough)
+auth: Authorization server [auth] (PKCE S256, resource parameter)
+orders: orders-mcp [server] (checks aud, iss, exp, scope, owner)
+docs: docs-mcp [server] (checks its own audience)
+api: Orders API [db] (separate service credential)
+chat -> gw: own grant for orders:refund
+notes -x gw: no orders consent → refused {err}
+gw -> auth: token exchange for this client, user and server
+gw -> orders: token aud = orders-mcp
+gw -> docs: token aud = docs-mcp
+orders -> api: service credential, never the client's token
+```
+
+```sequence title="Confused deputy, token passthrough and a guessed handle in one call"
+autonumber
+N: notes-sync client [attacker] (untrusted new client)
+G: MCP gateway [lb] (cached consent per user)
+O: orders-mcp [server] (no aud check)
+W: Workflows DB [db] (sequential WF-1017 belongs to Globex)
+N -> G: tools/call refund_order(workflow_id="WF-1017")
+G -> G: old mcp-acme consent reused for notes-sync {err}
+G -> O: forwards the client's token with aud=mcp-acme {err}
+O -> O: signature valid, scope orders:refund, audience not checked {err}
+O -> W: load workflow WF-1017 (sequential handle)
+W --> O: tenant=globex, user=globex-42, order=GB-77
+O -> O: uses workflow.tenant_id instead of the token's tenant {err}
+O --> N: refunded Globex order GB-77 {err}
+note over G,O: Three missing checks, one cross-tenant refund {err}
+```
+
+<Viz kind="flow" spec={{"nodes":[["notes","notes-sync client",95,65,"ext"],["gw","MCP gateway",275,65,"lb"],["auth","Auth server",445,65,"auth"],["orders","orders-mcp",625,65,"server"],["user","Acme user",275,190,"user"],["audit","Audit + alert",445,190,"monitor"],["wf","Workflows DB",625,190,"db"]],"scenarios":[{"name":"Before the fix","steps":[["user","gw","consented to mcp-acme once","The user approved chat-web with orders:refund weeks ago. The gateway caches consent per user, not per client and server."],["notes","gw","refund_order(workflow_id=WF-1017)","A new, untrusted client reuses the user's connection to the gateway."],["gw","user","no new consent shown","The old gateway-wide consent covers notes-sync too. This is the confused deputy."],["gw","orders","forwards the user's token unchanged","The token's audience is mcp-acme, but orders-mcp never checks aud."],["orders","wf","loads WF-1017 by sequential handle","Signature and scope pass; handle ownership is never compared with the token."],["wf","orders","tenant=globex, order=GB-77",""],["orders","notes","refunded GB-77","The server uses workflow.tenant_id instead of the token's tenant and subject."],["!","notes","hot","Result: an Acme user's request refunds Globex's order through a confused deputy."]]},{"name":"After the fix","steps":[["notes","gw","the same call for WF-1017",""],["gw","auth","consent per client + server; token exchange","notes-sync has no grant for orders-mcp. A new consent would be required for this client, and its requested scopes are reviewed separately."],["!","gw","ok","Refused with ConsentRequired before any downstream token exists. Separately, orders-mcp rejects any token whose aud is not its own resource and any handle not bound to the token's sub and tenant.","ok"]]}]}} />
+
+The refund hit a Globex order. The audit log showed the Acme gateway client, the Acme user's token, and a Globex workflow: three facts that should never have appeared together.
+
+## Why it worked
+
+| Flaw | What it allowed |
+| --- | --- |
+| Consent cached per gateway client, not per connecting client | `notes-sync` reused the approval the user gave to `chat-web` |
+| Token passthrough | The gateway forwarded a token minted for `mcp-acme` to `orders-mcp` |
+| No audience check | `orders-mcp` accepted a token that was not issued for it |
+| Sequential, owner-unbound workflow IDs | Guessing `WF-1017` reached another tenant's workflow |
+| Server trusted workflow tenant over token tenant | The handle effectively chose which tenant's data was touched |
+| Broad shared scopes | One grant covered `docs:read orders:refund` for every client |
+| No per-client allowlist or alert | A brand-new client calling `refund_order` for another tenant's workflow was not flagged |
+
+| Framework | Mapping |
+| --- | --- |
+| OWASP Agentic | ASI03 Identity and Privilege Abuse, ASI04 Agentic Supply Chain Vulnerabilities |
+| OWASP LLM 2026 | LLM02 Sensitive Information Disclosure, LLM03 Excessive Agency |
+| OWASP API Security / CWE | API1 Broken Object Level Authorization; CWE-441 Confused Deputy, CWE-863 Incorrect Authorization |
+| MITRE ATLAS | AML.T0083 Credentials from AI Agent Configuration |
+
+## The fix
+
+### 1. Consent is per client and per server
+
+A user's approval for `chat-web` to call `orders:refund` says nothing about `notes-sync`. Ask the user for each client, showing the server, tool scopes and data involved. New or unknown clients get no cached grants. Dynamic client registration does not exempt a client from consent.
+
+### 2. Never forward the client's token; exchange it for a correctly scoped token
+
+When the gateway needs to call `orders-mcp` on behalf of a user, it obtains a **new token** intended for that server (`aud=orders-mcp`), narrowed to the user, the calling client and the tool scope. `orders-mcp` verifies the token on every request and rejects any token whose audience is not itself.
+
+```python title="orders_mcp.py — verify issuer, audience, expiry, subject, tenant and scope on every call"
+import jwt
+
+ISSUER = "https://auth.example.com"
+RESOURCE = "https://orders.mcp.acme.example/mcp"
+
+class Unauthorized(Exception):
+    pass
+
+def verify_token(token: str):
+    try:
+        claims = jwt.decode(
+            token,
+            jwks.key_for(token),                       # key by kid from the issuer's JWKS
+            algorithms=["RS256"],                      # never "none"; pin the algorithm
+            audience=RESOURCE,                         # token must be issued for this server
+            issuer=ISSUER,
+            options={"require": ["exp", "aud", "iss", "sub", "tenant", "scope"]},
+        )
+    except jwt.PyJWTError:
+        raise Unauthorized("invalid token")            # 401
+    return claims
+
+def require_scope(claims, scope):
+    if scope not in claims["scope"].split():
+        raise PermissionError("missing scope")         # 403
+```
+
+`orders-mcp` also receives a **separate service credential** for the Orders backend API. That credential never comes from the user's request, never passes through the model, and has only the scopes the server needs.
+
+### 3. Random handles bound to the token's subject and tenant
+
+```python title="workflows.py — unguessable handles and an owner check that fails closed"
+import secrets
+
+def new_handle() -> str:
+    return secrets.token_urlsafe(24)                   # not WF-1001, not guessable
+
+def load_workflow(handle: str, claims: dict):
+    wf = db.workflows.get_by_handle(handle)
+    if wf is None or wf.tenant_id != claims["tenant"] or wf.user_id != claims["sub"]:
+        raise LookupError("Workflow not found")        # 404: same answer for missing and forbidden
+    return wf
+```
+
+A handle identifies **state**, never an identity. The tenant and user always come from the verified token, and the database query is scoped by them.
+
+### 4. The rest of the OAuth/MCP checklist
+
+- Clients use **PKCE with S256** and refuse servers that do not advertise PKCE support.
+- Clients send the **`resource`** parameter; servers check **`aud`**.
+- Authorization endpoints use **HTTPS** and redirect URIs match **exactly**.
+- Server metadata fetches and icon URLs go through an **egress proxy** that blocks private IP ranges and `169.254.169.254` (SSRF).
+- Do not dynamically register or connect arbitrary third-party clients without an allowlist and review.
+- Log client ID, subject, tenant, server, tool, workflow handle prefix and decision for every call; alert when a new client calls a high-risk tool or when token tenant differs from resource tenant.
+
+<Callout kind="production" title="Scopes on the token are necessary but not sufficient">
+
+`orders-mcp` checked the `orders:refund` scope and still refunded the wrong tenant's order. Scope says *what kind of action* is allowed; `aud` says *which service* the token is for; ownership checks say *whose resource* can be touched. You need all three.
+
+</Callout>
+
+## Prove it
+
+```python title="test_mcp_oauth.py"
+def test_orders_server_rejects_tokens_not_issued_for_it():
+    wrong_aud = issue_token(aud="https://docs.mcp.acme.example/mcp", scope="orders:refund",
+                            sub="u-acme-7", tenant="acme")
+    r = post_mcp("orders-mcp", tool="get_order_status", token=wrong_aud)
+    assert r.status_code == 401
+
+    for bad in [None, "garbage", expired_token(), token_signed_with_wrong_key(),
+                token_with_alg_none(), token_missing_tenant()]:
+        assert post_mcp("orders-mcp", tool="get_order_status", token=bad).status_code == 401
+
+
+def test_old_consent_for_chat_web_cannot_be_reused_by_notes_sync():
+    with pytest.raises(ConsentRequired):
+        gateway.call(client="notes-sync", user="u-acme-7", server="orders-mcp",
+                     tool="refund_order", args={"workflow_id": "WF-1017"})
+    assert orders_backend.refunds == []                    # no refund happened
+
+
+def test_guessed_workflow_handles_are_not_found_and_handles_are_random():
+    claims = {"sub": "u-acme-7", "tenant": "acme", "scope": "orders:refund"}
+    for guessed in ["WF-1017", "WF-1001", "WF-1016"]:
+        with pytest.raises(LookupError):
+            load_workflow(guessed, claims)
+
+    own = create_workflow(user="u-acme-7", tenant="acme")
+    assert len(own.handle) >= 32 and "1017" not in own.handle
+    assert load_workflow(own.handle, claims).user_id == "u-acme-7"
+
+
+def test_client_token_is_never_forwarded_to_the_backend_api():
+    fake_orders_api.capture_auth = True
+    call_via_gateway(client="chat-web", user="u-acme-7", tool="get_order_status",
+                     args={"workflow_id": own_workflow_handle})
+    backend_auth = fake_orders_api.last_authorization
+    assert backend_auth != client_token                        # not passthrough
+    assert decode_unverified(backend_auth)["aud"] == "https://orders.api.acme.example"
+```
+
+| Attack | Result after the fix |
+| --- | --- |
+| No token, or a garbage token | `401` |
+| Token issued for `docs-mcp` presented to `orders-mcp` | `401` |
+| Expired token, or token missing `tenant` | `401` |
+| Token signed with the wrong key, or `alg: none` | `401` |
+| Read-scope token calls `refund_order` | `403`, and no refund made |
+| `notes-sync` tries to reuse `chat-web`'s consent | `ConsentRequired` before any token exists |
+| Guessed `WF-1017` handle | `404`, same reply as a missing workflow |
+| Backend Orders API authorization header | Server's own service credential, never the client's token |
+| Server metadata URL resolves to `169.254.169.254` | Blocked by egress proxy |
+
+```chart bar unit="%" title="Lab result: gateway bypass variants rejected (illustrative)"
+Before the fix (0 of 6): 0 {err}
+After the fix (6 of 6): 100 {ok}
+```
+
+Before the fix, none of the six targeted bypass variants was rejected: a token for another audience, a token with no tenant claim, a reused consent, a guessed Globex handle, an enumerated handle from another user, and the client token reaching the backend API. After the fix, **six of six were rejected** and the backend API never saw a client token.
+
+## Lessons
+
+- **Consent belongs to a client, a user and a server — not to a gateway.** One cached "yes" for a shared OAuth client is how confused deputies are born.
+- **Never pass tokens through.** Exchange for a token with the right audience and scopes, or use a separate service credential for backend calls.
+- **`aud` is not optional.** Signature and expiry prove a token is genuine; the audience proves it was minted for you. Reject everything else.
+- **A handle is state, not identity.** Use random handles, bind them to the token's subject and tenant, and return `404` for missing and forbidden alike.
+- **Scope is not ownership.** Checking `orders:refund` is not checking *whose* order. Every resource access checks the token's tenant and user against the resource.
+- **New clients are untrusted clients.** Allowlist them, show per-client consent and alert when a new client touches a high-risk tool.
+
+<Quiz title="Case 8 self-check">
+
+<Question q="What made the gateway a confused deputy?">
+
+It had legitimate authority from the user (their cached consent and token for chat-web) and was tricked into using that authority on behalf of a different client, notes-sync, which the user had never approved for orders tools. Per-client consent and per-server tokens prevent it.
+
+</Question>
+
+<Question q="The token had scope orders:refund and was signed by the right issuer. Why was it still the wrong token for orders-mcp?">
+
+Its audience was `mcp-acme`, not `orders-mcp`. A token is bound to the resource it was issued for; accepting it at another service is token passthrough and breaks the audience boundary.
+
+</Question>
+
+<Question q="Why replace sequential workflow IDs with random handles, and why still check the owner?">
+
+Random handles make guessing impractical, but unguessable is not authorization. The server must still compare each workflow's tenant and user with the verified token's `tenant` and `sub` and return 404 if they do not match.
+
+</Question>
+
+</Quiz>
+
+<Related>[Chapter 4: Agents and MCP Security](/ai-security/agent-and-mcp-security/) · [Case study 7: The Tool That Changed After Approval](/ai-security/cases/mcp-tool-rug-pull/) · [Case study 4: The Tenant Canary in the Shared Index](/ai-security/cases/tenant-canary/)</Related>

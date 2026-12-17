@@ -95,7 +95,7 @@ body.home .layout { grid-template-columns: var(--side) minmax(0, 1fr); }
 .eyebrow { font-size: 12px; letter-spacing: .16em; text-transform: uppercase; font-weight: 700; color: var(--accent); }
 .chapter-head, .module-head { max-width: 760px; margin-bottom: 30px; padding-bottom: 26px; border-bottom: 1px solid var(--line); }
 .chapter-head h1, .module-head h1 { font-family: var(--serif); font-weight: 600; font-size: clamp(34px, 4.4vw, 50px); line-height: 1.08; margin: 10px 0 18px; letter-spacing: -.015em; text-wrap: balance; }
-.chapter-head h1 span { display: block; color: var(--muted); font-weight: 400; font-style: italic; }
+.chapter-head h1 span, .module-head h1 span { display: block; color: var(--muted); font-weight: 400; font-style: italic; }
 .epigraph { margin: 0 0 16px; font-family: var(--serif); font-size: 21px; font-style: italic; color: var(--ink); }
 .epigraph p { margin: 0; }
 .epigraph cite, blockquote cite { display: block; font-family: var(--sans); font-style: normal; font-size: 13px; color: var(--muted); margin-top: 6px; }

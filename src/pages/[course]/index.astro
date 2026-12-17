@@ -44,6 +44,8 @@ const otherMods = tree.modules.filter((m) => !m.slug.startsWith('cases'));
         </div>
         {c.cover ? (
           <img class="cover" src={withBase(c.cover)} alt={`Cover: ${c.title} ${c.titleEm ?? ''}`} />
+        ) : courseId === 'ai-security' ? (
+          <div class="sd-banner-art hero-art" aria-hidden="true"><span>Prompt injection</span><span>Tenant RLS</span><span>Tool gateway</span><span>OAuth 2.1</span><span>Approvals</span><span>Canaries</span></div>
         ) : (
           <div class="sd-banner-art hero-art" aria-hidden="true"><span>LB</span><span>Cache</span><span>Queue</span><span>DB</span><span>CDN</span><span>Shard</span></div>
         )}

@@ -1,0 +1,179 @@
+---
+title: "AI Security Guide:"
+subtitle: "LLM apps, RAG, agents and production"
+navTitle: "Start Here"
+kind: guide
+module: foundations
+summary: "A practical, test-driven guide to securing applications built on language models: prompt injection, RAG, agents, MCP, guardrails and production. Every topic follows the same loop — predict the attack, break your own app, fix it in code, then prove the fix with a test that fails without it."
+epigraph:
+  quote: "Assume the model can be fooled, then build the system so a fooled model cannot do much harm."
+  cite: "the rule everything in this guide follows from"
+---
+
+<Outcomes>
+
+- Explain why AI security extends application security rather than replacing it.
+- Threat-model an LLM app, a RAG pipeline, an MCP agent and the production system around them.
+- Build a multi-tenant support assistant whose identity, tenant and permissions come from code and the verified session — never from the model.
+- Attack your own app, measure what still gets through and prove each control with a test that fails when the control is removed.
+
+</Outcomes>
+
+## Four rules that repeat throughout
+
+Everything in this guide comes back to four rules. When a topic feels complicated, one of them usually resolves it.
+
+1. **Prompts guide, code enforces.** A system prompt is never a security boundary.
+2. **Anything your code did not write is untrusted.** That includes user messages, documents, tool results and memory.
+3. **Identity comes from the login session.** Never accept a user ID, tenant ID or role from the model.
+4. **Every control has a test that fails when the control is removed.**
+
+<Callout kind="warning" title="The working assumption">
+
+The model may be fooled by a sentence in a support ticket, a hidden line in a PDF or a poisoned search result. That is normal. The question this guide keeps asking is: **if the model obeys the attacker, what can the attacker actually do?**
+
+</Callout>
+
+## One app, used in every example
+
+Every example uses one app: a **support assistant** that serves many companies. It answers from each company's documents (RAG), and it can look up orders, issue refunds and send email through MCP tools.
+
+That single app is enough to exercise the whole threat landscape. It holds private customer data. It reads untrusted text from tickets and uploads. It can move money and send messages. And it has a shared index, a cache, background jobs and credentials — all the places where real systems leak.
+
+```arch title="The support assistant: one app, every trust boundary you will secure" animate
+direction right
+group untrusted "Untrusted content" [file] {
+  tickets: Tickets and uploads [file] (can carry hidden orders)
+  web: Web pages and email [external] (outside your control)
+}
+group service "Your service" [cloud] {
+  api: Chat API [server] (identity from session)
+  ingest: Ingestion worker [worker] (sandbox, scan, sign)
+  index: RAG index [search] (ACL + trust per chunk)
+  model: Model gateway [ai] (assume it can be fooled)
+  gateway: Tool gateway [lb] (scope, ownership, approval)
+  audit: Audit log [monitor] (append-only)
+}
+group utils "Tools and stores" [database] {
+  orders: Orders and refunds [payment] (money moves here)
+  email: Email [email] (data leaves here)
+  memory: Memory and cache [cache] (persists across turns)
+  provider: Model provider [external] (outside your network)
+}
+tickets --> ingest: untrusted text {err}
+web --> ingest: parsed in a sandbox {err}
+ingest -> index: chunks + ACL + hash {main}
+api -> index: filtered retrieval {main}
+index --> api: chunks with source and trust
+api -> model: rules + wrapped data {main}
+model -> provider: inference
+provider --> model: output
+model -> gateway: proposed tool call {main}
+gateway -> orders: only if allowed {main}
+gateway -> email: allowlisted recipients only
+gateway -> memory: scoped, with provenance
+gateway -> audit: decision + action hash
+```
+
+Your code sits between every arrow the model influences. The model can propose; only the gateway can act. The index can retrieve; only the database policy decides what is visible. That is the shape of every defence in this guide.
+
+## What you are building
+
+Start at the level your project needs. You do not have to build all of it to get value from the guide.
+
+| What you are building | Read first | The core question |
+| --- | --- | --- |
+| Chatbot with no tools | Sections 1, 2 and 5 | What can a fooled model say or leak? |
+| Chatbot over private documents | Add section 3 | May this user read this chunk, and who wrote it? |
+| Agent that takes actions | Add section 4 | If the model asks for this action, may it happen? |
+| Anything with real users | Add section 6 and the launch checklist | How do you limit damage, notice fast and recover cleanly? |
+
+## Study plan
+
+This plan takes **8 weeks at about 8 hours a week**. With 4 hours a week, take two weeks per row. Every week ends with something you can show.
+
+| Week | Study | Build | Proof you are done |
+| --- | --- | --- | --- |
+| 1 | Section 1: fundamentals | Threat model of one AI app you have built | One page: data flow, 8 threats, a control for each |
+| 2 | Section 2: LLM attacks | A deliberately weak chatbot, then attack it | A log of 10 attacks and their results |
+| 3 | Section 3: injection, poisoning, tenant leakage | Login, row-level security, ingestion | Tenant A cannot find tenant B's canary |
+| 4 | Section 3: filters, vector security, retrieval | Finish the secure RAG chatbot | All tests pass with a stub model that obeys the attacker |
+| 5 | Section 4: tool abuse, MCP, OAuth, credentials | Run the sample MCP server and repeat its attacks | You can explain each 401 and 403 |
+| 6 | Section 4: approvals, sandboxing, multi-agent | Finish the secure MCP server | A refund with changed arguments is refused |
+| 7 | Section 5: guardrails and testing | Add guardrails and a Promptfoo scan | Attack success rate before and after |
+| 8 | Section 6: production | CI pipeline, report, demo video | Public repo you can walk through in 10 minutes |
+
+<Callout kind="tip" title="Short on time?">
+
+Do weeks **1, 3, 4, 5 and 6** first. RAG and agent security are your two strongest selling points.
+
+</Callout>
+
+## How to study each topic
+
+Each topic in the guide follows the same six-step loop. The loop matters more than the reading: security is a skill you practise by breaking things and proving fixes.
+
+```flow title="The study loop: every topic ends with evidence, not just notes" animate
+p: Predict (5 min) [search] (write your attack first)
+r: Read one topic (20 min) [file] (explain it in 3 sentences)
+b: Break it (30 min) [attacker] (make the attack work on your weak version)
+f: Fix it (45 min) [code] (add the control in code, not the prompt)
+t: Prove it (15 min) [firewall] (write a test that fails without the fix)
+n: Note it (5 min) [doc] (attack, cause, fix, evidence)
+p -> r {main}
+r -> b {main}
+b -> f {main}
+f -> t {main}
+t -> n {main}
+n ~> p: next topic
+```
+
+1. **Predict (5 min).** Before reading, write down how you would attack it.
+2. **Read (20 min).** One topic at a time. Close the guide and explain it aloud in three sentences.
+3. **Break it (30 min).** Make the attack work on your own weak version.
+4. **Fix it (45 min).** Add the control in code, not in the prompt.
+5. **Prove it (15 min).** Write a test that fails without the fix.
+6. **Note it (5 min).** Record the attack, the cause, the fix and the evidence.
+
+## A weekly rhythm
+
+<Columns>
+<div>
+
+| Session | Time | Do |
+| --- | --- | --- |
+| Weekday 1 | 1 h | Read half the week's topics |
+| Weekday 2 | 1 h | Read the other half, write your notes |
+| Weekday 3 | 1 h | Answer last week's self-check questions from memory |
+| Weekend 1 | 3 h | Build and attack |
+| Weekend 2 | 2 h | Fix, test, commit, write up |
+
+</div>
+<div>
+
+**Three habits to keep:**
+
+- Don't start a new week with a failing test. Finish it or write down why it fails.
+- Attack only your own systems, with fake data and test accounts.
+- If you are stuck for 30 minutes, shrink the problem: remove the model and test the code alone.
+
+<Callout kind="production" title="Why the stub model is the point">
+
+In the labs, you will replace the model with a stub that **always obeys the attacker**. If your tests still pass, your code is the control — not the model's good behaviour.
+
+</Callout>
+
+</div>
+</Columns>
+
+## What is in this course
+
+- **Foundations** — the threat model, OWASP's 2026 LLM Top 10, MITRE ATLAS and security by design.
+- **LLM Application Security** — prompt injection, jailbreaking, disclosure, data poisoning, excessive agency, unsafe output handling and denial of service.
+- **RAG Security** — prompt injection through retrieval, cross-tenant leakage, document ACLs, filter tampering, vector database security and secure ingestion.
+- **Agents and MCP** — tool abuse, the MCP trust model, OAuth 2.1, credentials, least privilege, sandboxing, human approvals and multi-agent trust.
+- **Guardrails and Testing** — input and output validation, PII masking, policy as code, rate limiting, red teaming and honest metrics.
+- **Production Security** — deployment, secrets, encryption, network isolation, audit trails, monitoring, incident response, CI/CD and the portfolio lab.
+- **Nine case studies** — three easy, three medium and three hard, each with a diagram, the attack chain, the failing control, the fix and tests that prove it.
+
+<Related>[Chapter 1: AI Security Fundamentals](/ai-security/fundamentals/) · [Case studies](/ai-security/#case-studies) · [The support assistant case study](/system-design/cases/support-agent/)</Related>

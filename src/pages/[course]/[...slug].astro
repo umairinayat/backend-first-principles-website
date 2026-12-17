@@ -30,7 +30,7 @@ const sections = headings.filter((h) => h.depth === 2).length;
 const isSD = ['concepts', 'case', 'guide'].includes(d.kind) && courseId === 'system-design';
 const viz = (lesson.body || '').includes('<Viz');
 const eyebrow = eyebrowOf(lesson, tree);
-const title = d.kind === 'case' ? `Design ${d.title}` : d.title;
+const title = d.kind === 'case' && courseId === 'system-design' ? `Design ${d.title}` : d.title;
 const course = tree.course.data;
 const modLessons: Lesson[] = d.kind === 'module' && mod ? mod.lessons : [];
 const name = d.kind === 'case' ? title : nameOf(lesson);

@@ -6,6 +6,7 @@ A static site that hosts several courses side by side. Today it holds:
 
 - **Backend Engineering from First Principles**: 7 modules, 30 chapters and an epilogue.
 - **System Design, Visualized**: 136 building blocks with animated flows and simulations, and 62 case studies.
+- **AI Security for LLM Applications**: 6 modules plus 9 case studies covering prompt injection, RAG security, agents and MCP, guardrails, production security and incident response.
 
 Every chapter has diagrams that are drawn from text at build time (sequence, architecture, flow, state, layers, annotated wire messages, timelines, charts and packet layouts), code in Node.js, Python and Go, self-check questions, quizzes and a glossary. Search runs in the browser with Pagefind.
 

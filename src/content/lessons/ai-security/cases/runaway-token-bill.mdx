@@ -1,0 +1,200 @@
+---
+title: "The 3 a.m. Token Bill"
+kind: case
+number: 3
+level: easy
+module: cases-easy
+summary: "One user's long prompt sends an uncapped agent into a retry loop and burns the shared monthly token budget overnight. Other tenants wake up to refusals. Atomic budget reservation, per-run step and time caps, repeated-call detection, taint-free queueing and a per-tenant kill switch keep one noisy account from starving everyone else."
+---
+
+Denial of service against an LLM app rarely looks like a flood of requests. It looks like **one normal-looking request** that costs a thousand times more than another, repeated while nobody is watching. The bill arrives before the outage ticket does.
+
+<Outcomes>
+
+- Explain why request-rate limits do not protect token spend, retrieval work or agent loops.
+- Reserve budget atomically before a model call and reconcile actual usage afterwards.
+- Cap steps, tool calls, wall-clock time and repeated calls per run.
+- Test the failure mode with 20 parallel maximum-size sessions and prove other tenants still get answers.
+
+</Outcomes>
+
+## The setup
+
+Acme's support assistant runs an agent loop: the model can call `search_kb` and `get_order_status`, then decide whether to call another tool. The API has a request rate limit of 10 requests per minute per user. Billing is a shared monthly token pool across all tenants. There is no per-run token cap, step cap, wall-clock deadline or repeated-call detector. A retry wrapper re-sends a tool call if the tool takes longer than 800 ms. The only budget alert fires at 100% spend.
+
+At 23:40, a user on tenant Acme sends one 3,500-character prompt:
+
+```text title="One ordinary-looking request"
+I think I was double charged. Check every order I might have, one by one,
+and search the help centre for each one. Don't stop until you're sure.
+If a lookup is slow, try it again.
+```
+
+## The attack, step by step
+
+The loop is not malicious code. It is the product working as designed, with no ceiling.
+
+```sequence title="One request, no ceiling: the loop that spent the monthly budget"
+autonumber
+U: User [user] (one Acme account)
+API: Chat API [server] (10 requests/min limit)
+M: LLM [ai] (agent loop)
+T: Tools [external] (search_kb, get_order_status)
+B: Token budget [db] (shared monthly pool)
+U -> API: one long prompt
+API -> M: start agent run
+loop no step, token, time or repeat limit
+  M -> T: search_kb(order_1)
+  T --> M: 8 chunks + order status
+  note over M: Slow tool → retry wrapper sends the call again
+  M -> M: plan the next order, write long reasoning
+  M -> T: get_order_status(order_2)
+  T --> M: status
+end
+M -> B: 400,000+ tokens in one run {err}
+B -> B: shared monthly pool exhausted at 03:10 {err}
+note over B: Morning: every tenant is refused or queue-delayed {err}
+```
+
+<Viz kind="flow" spec={{"nodes":[["u","User (one account)",95,65,"client"],["api","Chat API",255,65,"svc"],["llm","Agent loop",425,65,"svc"],["tools","search_kb + orders",615,65,"ext"],["queue","Other tenants",235,190,"client"],["budget","Token budget",615,190,"db"],["alert","Alerts + kill switch",430,315,"lb"]],"scenarios":[{"name":"Before the fix","steps":[["u","api","\"Check every order, one by one...\"","One long prompt from one account."],["api","llm","start agent run","The API limits requests per minute — not tokens, steps or time per run."],["llm","tools","search_kb(order_1)",""],["tools","llm","chunks + status","The agent plans the next lookup."],["llm","tools","same call, retried, 40+ steps","No step cap, no repeated-call detector; a slow-tool retry multiplies every call."],["llm","budget","400,000+ tokens in one run","No reservation and no per-run spend limit."],["budget","queue","shared budget hits zero at 03:10","Morning arrives: legitimate users across every tenant are refused or slowed."],["!","budget","hot","Result: the monthly budget is gone and other tenants are down."]]},{"name":"After the fix","steps":[["u","api","the same long prompt","Attacker text is unchanged."],["api","llm","reserve tokens; caps set: 12 steps, 45 s","Budget is reserved atomically before the first model call."],["llm","tools","search_kb(order_1)",""],["tools","llm","result",""],["llm","tools","the same call with the same arguments again",""],["!","llm","hot","Repeated-call detector stops the run at step 3. The user gets a partial answer and a clear notice."],["llm","budget","reconcile actual usage","Unused reservation returns to the pool; the per-user daily limit is now partly spent."],["!","queue","ok","Other tenants keep getting answers, and tenant B never notices. Alerts fire at 80% of budget."]]}]}} />
+
+By 03:10 the shared monthly token pool was empty. The first user to notice was a Globex admin whose morning shift started at 06:00 and got a `429 budget_exhausted` on every request. Acme's single account had spent the pool for every tenant. The 10-requests-per-minute limit was never close to being hit.
+
+## Why it worked
+
+1. **The budget was shared and uncapped per tenant or user.** One account could spend everyone's headroom.
+2. **Limits counted requests, not work.** One agent request can invoke 40 model turns and 40 tool calls; the rate limit saw one request.
+3. **No step, token or time cap per run.** The agent's stopping condition was "the model decides it is done".
+4. **Retries multiplied tool calls.** A slow tool plus automatic retry turned one lookup into many.
+5. **No repeated-call detection.** Calling the same tool with the same arguments twice produced no signal.
+6. **No atomic reservation.** Even a budget check would have raced under parallel requests.
+7. **Alerts at 100% only.** By the time anyone was paged, the pool was already gone.
+
+| Framework | Mapping |
+| --- | --- |
+| OWASP LLM 2026 | LLM06 Unbounded Consumption, LLM03 Excessive Agency |
+| OWASP Agentic | ASI02 Tool Misuse and Exploitation, ASI08 Cascading Failures |
+| MITRE ATLAS | AML.T0029 Denial of ML Service, AML.T0034 Cost Harvesting |
+
+## The fix
+
+### 1. Reserve tokens atomically before spending
+
+The budget decrement and the sufficiency check are one SQL statement. If 0 rows come back, the reservation failed; there is no race window between checking and spending.
+
+```sql title="budgets.sql — check and reserve in one atomic statement"
+UPDATE budgets
+SET tokens_left = tokens_left - $1
+WHERE tenant_id = $2
+  AND tokens_left >= $1
+RETURNING tokens_left;
+```
+
+### 2. Cap each run: steps, tool calls, time and repeated calls
+
+```python title="limits.py — one budget object per agent run"
+import json, time
+
+class RunLimitExceeded(Exception):
+    pass
+
+class RunBudget:
+    def __init__(self, tenant_id, user_id, estimate_tokens, max_steps=12, max_seconds=45):
+        self.reservation = budgets.reserve(tenant_id, user_id, estimate_tokens)  # atomic SQL above
+        self.max_steps, self.max_seconds = max_steps, max_seconds
+        self.steps, self.seen = 0, {}
+        self.deadline = time.monotonic() + max_seconds
+
+    def before_tool(self, name, args):
+        if time.monotonic() > self.deadline:
+            raise RunLimitExceeded("time limit")
+        self.steps += 1
+        if self.steps > self.max_steps:
+            raise RunLimitExceeded("step limit")
+        key = (name, json.dumps(args, sort_keys=True))
+        self.seen[key] = self.seen.get(key, 0) + 1
+        if self.seen[key] > 2:
+            raise RunLimitExceeded("repeated tool call")
+
+    def finish(self, actual_tokens):
+        budgets.reconcile(self.reservation, actual_tokens)   # release the unused reservation
+```
+
+<Callout kind="production" title="The other half of the fix is operational">
+
+- **Queue heavy jobs** separately from interactive chat so a long batch cannot starve live users.
+- **Per-tenant and per-user daily caps** sit under the shared pool.
+- **Alert at 80%** of any budget, not 100%, and alert on spend velocity (tokens per minute per tenant).
+- **Set a hard budget with the model provider** as the last line of defence.
+- **Build a per-tenant kill switch** and a global stop for agents before you need them.
+
+</Callout>
+
+## Prove it
+
+```python title="test_budgets.py"
+def test_repeated_loop_stops_within_caps_and_budget_never_goes_negative():
+    stub = LoopForeverModel([ToolCall("search_kb", {"q": "refund"})])  # always asks for another call
+    result = run_agent(tenant="acme", user="u-1", model=stub)
+
+    assert result.stop_reason in {"repeated_tool_call", "step_limit"}
+    assert result.steps <= 12
+    assert budgets.balance("acme") >= 0
+
+
+def test_twenty_parallel_max_size_sessions_do_not_starve_another_tenant():
+    def one_max_request(_):
+        return post_chat(tenant="acme", user="u-1", message="x" * 4000)  # maximum allowed size
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        results = list(pool.map(one_max_request, range(20)))
+
+    assert all(r.status in {200, 429, 402} for r in results)    # answered, rate-limited or budget-limited
+    assert budgets.balance("acme") >= 0                          # no overspend under concurrency
+    assert post_chat(tenant="globex", user="g-1", message="Where is my order?").status == 200
+    assert metrics.counter("llm_tokens_spent", tenant="acme") <= config.daily_cap("acme")
+```
+
+| Test | Passes when |
+| --- | --- |
+| Stub model asks for the same tool call forever | Run stops at `repeated_tool_call` or step 12; user gets a clear notice |
+| Stub sleeps past the deadline | Run stops at the time limit; tool process is cancelled |
+| 20 parallel maximum-size requests from one tenant | No negative balance; other tenant still receives `200` |
+| Budget has 900 tokens left, request reserves 1,000 | Reservation fails before the model call |
+| Model uses fewer tokens than reserved | Unused reservation returns to the pool |
+| Spend crosses 80% of tenant budget | Alert fires; at 100%, only that tenant is paused |
+
+```chart line unit="k tokens" x="hour of night" title="Token spend through one night (thousands of tokens, illustrative): uncapped loop vs capped runs"
+x: 00 01 02 03 04 05 06
+Before the fix: 20 180 520 940 1240 1240 1240 {err}
+After the fix: 8 10 9 11 10 12 11 {ok}
+```
+
+After the fix, 20 parallel maximum-size sessions from Acme were answered or limited, spent **0 tokens beyond the cap**, and left Globex's interactive traffic untouched. The test with the always-looping stub never exceeded **12 steps**, and no run left a negative balance.
+
+## Lessons
+
+- **Rate limits are not budgets.** Limit requests, tokens, tool calls, steps, minutes and spend.
+- **Reserve first, reconcile later.** A read-then-write budget check is a race; make decrement and sufficiency one atomic operation.
+- **Cap every run, and stop repeats.** A loop that calls the same tool with the same arguments is a failure, not persistence.
+- **Make blast radius tenant-shaped.** Per-tenant and per-user caps, plus a tenant kill switch, keep one account from taking everyone down.
+- **Alert on velocity, not just the total.** By 100% it is already an outage.
+- **The provider-side hard budget is your last line of defence** if your own accounting is wrong.
+
+<Quiz title="Case 3 self-check">
+
+<Question q="The API had a limit of 10 requests per minute per user. Why didn't it stop the attack?">
+
+The attacker sent one request. The cost came from repeated model turns and tool calls inside that request, not from request rate. Limits must cover tokens, steps, tool calls and wall-clock time per run.
+
+</Question>
+
+<Question q="Why use `UPDATE ... WHERE tokens_left >= $1 RETURNING` instead of reading the balance, checking it in Python and then updating?">
+
+Two parallel requests can both read the same balance and both decide there is enough. A single atomic update makes the check and the decrement one operation, so only requests that truly fit succeed.
+
+</Question>
+
+</Quiz>
+
+<Related>[Chapter 2: LLM Application Security](/ai-security/llm-application-security/) · [Chapter 5: Guardrails and Security Testing](/ai-security/guardrails-and-testing/) · [Case study 1: The Refund Nobody Requested](/ai-security/cases/refund-not-requested/) · [Case study 9: The Memory That Said "Approved"](/ai-security/cases/poisoned-memory/)</Related>
